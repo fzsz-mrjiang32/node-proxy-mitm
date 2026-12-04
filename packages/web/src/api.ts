@@ -1,6 +1,19 @@
 import { hmacSha256Hex, randomNonce, sha256Hex } from './utils/hmac';
 import { CONSOLE_BASE, withBase } from './base';
-import type { ReplayInput, ReplayResult } from './types';
+import type {
+  DnsRecord,
+  DnsRecordInput,
+  DnsZone,
+  GenerateStepInput,
+  IpIdentityRange,
+  IpIdentityRow,
+  JsonSample,
+  ReplayInput,
+  ReplayResult,
+  RewritePreview,
+  RuleAssetUploadResult,
+  StepPreview,
+} from './types';
 
 /**
  * 兼容旧引用：时间 / 字节格式化工具仍可从 api.ts 导入
@@ -203,8 +216,90 @@ export async function replayRequest(input: ReplayInput): Promise<ReplayResult> {
   return data as ReplayResult;
 }
 
-/** 复制文本：优先 Clipboard API，非 secure context 回退 execCommand */
-export async function copyText(text: string): Promise<void> {
+/* ---------------------------- 可视化改写工具 ---------------------------- */
+
+/** 取该规则最近一次命中的 JSON 响应作为样例（样例全部来自真实流量） */
+export async function ruleJsonSample(ruleId: string, pathContains?: string): Promise<JsonSample> {
+  const filter = typeof pathContains === 'string' ? pathContains.trim() : '';
+  const data = await gql<{ ruleJsonSample: JsonSample }>(
+    `query RuleJsonSample($ruleId: ID!, $pathContains: String) {
+      ruleJsonSample(ruleId: $ruleId, pathContains: $pathContains) {
+        ok body contentType capturedAt trafficId
+      }
+    }`,
+    { ruleId, pathContains: filter === '' ? null : filter },
+  );
+  return data.ruleJsonSample;
+}
+
+/** 按样例 + 点路径生成一条 jsonPath 改写步骤（服务端纯计算，不落库） */
+export async function generateRewriteStep(input: GenerateStepInput): Promise<StepPreview> {
+  const data = await gql<{ generateRewriteStep: StepPreview }>(
+    `mutation GenerateRewriteStep($input: JsonStepInput!) {
+      generateRewriteStep(input: $input) { ok step patched error }
+    }`,
+    {
+      input: {
+        jsonSample: input.jsonSample,
+        path: input.path,
+        valueMode: input.valueMode || 'literal',
+        value: input.value ?? '',
+      },
+    },
+  );
+  return data.generateRewriteStep;
+}
+
+/**
+ * 追加一条改写步骤到规则。
+ * mode='replace' 表示整组替换；服务端会把 rewriteMode 提升为 STEPS。
+ */
+export async function appendRewriteStep(
+  ruleId: string,
+  step: string,
+  mode: 'append' | 'replace' = 'append',
+): Promise<boolean> {
+  const data = await gql<{ appendRewriteStep: boolean }>(
+    `mutation AppendRewriteStep($ruleId: ID!, $step: String!, $mode: String) {
+      appendRewriteStep(ruleId: $ruleId, step: $step, mode: $mode)
+    }`,
+    { ruleId, step, mode },
+  );
+  return data.appendRewriteStep;
+}
+
+/** 用给定样例跑一遍整组步骤，返回改写前后的 JSON 文本 */
+export async function previewRewrite(ruleId: string, jsonSample: string): Promise<RewritePreview> {
+  const data = await gql<{ previewRewrite: RewritePreview }>(
+    `mutation PreviewRewrite($ruleId: ID!, $jsonSample: String!) {
+      previewRewrite(ruleId: $ruleId, jsonSample: $jsonSample) { ok before after stepsApplied error }
+    }`,
+    { ruleId, jsonSample },
+  );
+  return data.previewRewrite;
+}
+
+/**
+ * 上传规则响应文件（base64）。
+ * 路径为相对控制台根，authFetch 内部已拼 withBase，因此不要再自己加前缀。
+ */
+export async function uploadRuleAsset(filename: string, base64: string): Promise<RuleAssetUploadResult> {
+  const res = await authFetch('/rule-asset/upload', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ filename, base64 }),
+  });
+  const data = (await res.json().catch(() => ({}))) as Partial<RuleAssetUploadResult> & { msg?: string };
+  if (!res.ok) throw new ApiError(data.msg ?? `HTTP ${res.status}`, res.status);
+  return {
+    ok: data.ok === true,
+    name: typeof data.name === 'string' ? data.name : '',
+    size: typeof data.size === 'number' ? data.size : 0,
+    contentType: typeof data.contentType === 'string' ? data.contentType : '',
+  };
+}
+
+/** 复制文本：优先 Clipboard API，非 secure context 回退 execCommand */export async function copyText(text: string): Promise<void> {
   try {
     await navigator.clipboard.writeText(text);
   } catch {
@@ -228,4 +323,90 @@ export function downloadText(filename: string, content: string, type = 'applicat
   a.download = filename;
   a.click();
   URL.revokeObjectURL(a.href);
+}
+
+/* ---------------------------- IP 身份 ---------------------------- */
+
+/** IP 身份列表（聚合在后端完成，前端只负责展示） */
+export async function fetchIpIdentities(params: {
+  range?: IpIdentityRange;
+  keyword?: string;
+  onlyBound?: boolean;
+  take?: number;
+}): Promise<IpIdentityRow[]> {
+  const data = await gql<{ ipIdentities: IpIdentityRow[] }>(
+    `query IpIdentities($range: String, $keyword: String, $onlyBound: Boolean, $take: Int) {
+      ipIdentities(range: $range, keyword: $keyword, onlyBound: $onlyBound, take: $take) {
+        ip count lastSeen geo userName accountKey banned banExpiresAt
+      }
+    }`,
+    {
+      range: params.range ?? null,
+      keyword: params.keyword && params.keyword.trim() ? params.keyword.trim() : null,
+      onlyBound: params.onlyBound === true,
+      take: typeof params.take === 'number' ? params.take : null,
+    },
+  );
+  return data.ipIdentities;
+}
+
+/** 封禁 IP（复用网关页已有的 banIp mutation） */
+export async function banIp(ip: string, reason?: string): Promise<boolean> {
+  const data = await gql<{ banIp: { id: string } | null }>(
+    `mutation BanIp($ip: String!, $reason: String) { banIp(ip: $ip, reason: $reason) { id } }`,
+    { ip, reason: reason && reason.trim() ? reason.trim() : null },
+  );
+  return Boolean(data.banIp);
+}
+
+/** 解封 IP */
+export async function unbanIp(ip: string): Promise<boolean> {
+  const data = await gql<{ unbanIp: boolean }>(`mutation UnbanIp($ip: String!) { unbanIp(ip: $ip) }`, { ip });
+  return data.unbanIp;
+}
+
+/* ---------------------------- DNS（Cloudflare） ---------------------------- */
+
+const DNS_RECORD_FIELDS = 'id type name content ttl proxied modifiedOn';
+
+export async function fetchDnsZones(accountId: string): Promise<DnsZone[]> {
+  const data = await gql<{ dnsZones: DnsZone[] }>(
+    `query DnsZones($accountId: String!) { dnsZones(accountId: $accountId) { id name status } }`,
+    { accountId },
+  );
+  return data.dnsZones;
+}
+
+export async function fetchDnsRecords(accountId: string, zoneId: string): Promise<DnsRecord[]> {
+  const data = await gql<{ dnsRecords: DnsRecord[] }>(
+    `query DnsRecords($accountId: String!, $zoneId: String!) {
+      dnsRecords(accountId: $accountId, zoneId: $zoneId) { ${DNS_RECORD_FIELDS} }
+    }`,
+    { accountId, zoneId },
+  );
+  return data.dnsRecords;
+}
+
+export async function upsertDnsRecord(
+  accountId: string,
+  zoneId: string,
+  input: DnsRecordInput,
+): Promise<DnsRecord> {
+  const data = await gql<{ upsertDnsRecord: DnsRecord }>(
+    `mutation UpsertDnsRecord($accountId: String!, $zoneId: String!, $input: DnsRecordInput!) {
+      upsertDnsRecord(accountId: $accountId, zoneId: $zoneId, input: $input) { ${DNS_RECORD_FIELDS} }
+    }`,
+    { accountId, zoneId, input },
+  );
+  return data.upsertDnsRecord;
+}
+
+export async function deleteDnsRecord(accountId: string, zoneId: string, recordId: string): Promise<boolean> {
+  const data = await gql<{ deleteDnsRecord: boolean }>(
+    `mutation DeleteDnsRecord($accountId: String!, $zoneId: String!, $recordId: String!) {
+      deleteDnsRecord(accountId: $accountId, zoneId: $zoneId, recordId: $recordId)
+    }`,
+    { accountId, zoneId, recordId },
+  );
+  return data.deleteDnsRecord;
 }

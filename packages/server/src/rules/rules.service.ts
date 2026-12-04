@@ -26,7 +26,10 @@ export class RulesService {
   /**
    * 读取规则。Prisma 默认 select 返回全部标量字段，因此
    * rewriteMode / rewriteReqHeaders / rewriteResHeaders / rewriteSteps /
-   * rewriteVariables / ruleGroupId / userGroupScope 都会随 Rule 一起载入。
+   * rewriteVariables / ruleGroupId / userGroupScope 以及阶段 B 新增的
+   * dropMode / redirectTo / redirectStatus / overrideStatus / condition /
+   * responseFile / responseFileType / smartContentType 都会随 Rule 一起载入。
+   * 一旦改成显式 select，必须把上面这些字段补齐，否则代理层读不到动作配置。
    */
   private loadRules(): Promise<Rule[]> {
     return this.prisma.rule.findMany({

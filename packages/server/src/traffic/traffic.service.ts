@@ -72,6 +72,60 @@ const MAX_BODY_BYTES = Number(process.env.BODY_LIMIT_BYTES ?? 1024 * 1024);
 /** 错误率可信所需的最小样本数，环境变量 MIN_ERROR_SAMPLES 可覆盖 */
 const MIN_SAMPLES_FOR_ERROR_RATE = Number(process.env.MIN_ERROR_SAMPLES ?? 20);
 
+/** 按小时分桶最多返回的桶数（概览面板只展示一天） */
+const MAX_HOURLY_BUCKETS = 24;
+
+/** 状态码分布 */
+export interface StatusBuckets {
+  s2xx: number;
+  s3xx: number;
+  s4xx: number;
+  s5xx: number;
+}
+
+/** 按小时聚合（hour 为 ISO 字符串，前端自行本地化展示） */
+export interface HourlyBucket {
+  hour: string;
+  total: number;
+  matched: number;
+  p95: number;
+}
+
+export interface StatsSnapshot {
+  rangeHours: number;
+  total: number;
+  matched: number;
+  avgDurationMs: number;
+  errorRate: number;
+  errorRateReady: boolean;
+  /** 延迟分位（ms），空样本返回 0 */
+  p50: number;
+  p95: number;
+  p99: number;
+  /** 窗口内平均吞吐（请求数 / 秒） */
+  reqPerSec: number;
+  statusBuckets: StatusBuckets;
+  series: Array<{ hour: Date; total: number; matched: number }>;
+  hourly: HourlyBucket[];
+  topPaths: Array<{ path: string; count: number }>;
+}
+
+/**
+ * 分位数：升序数组按索引取，不做插值（口径简单可复现）。
+ * 空数组返回 0；索引上限 n-1，q=1 时也能安全取到最后一项。
+ */
+export function quantile(sorted: number[], q: number): number {
+  const n = sorted.length;
+  if (n === 0) return 0;
+  const ratio = Number.isFinite(q) ? Math.min(Math.max(q, 0), 1) : 0;
+  return sorted[Math.min(n - 1, Math.max(0, Math.floor(n * ratio)))];
+}
+
+/** 保留 2 位小数（接口对外一律用 number，避免长尾浮点） */
+function round2(v: number): number {
+  return Math.round(v * 100) / 100;
+}
+
 @Injectable()
 export class TrafficService implements OnModuleInit {
   private readonly logger = new Logger(TrafficService.name);
@@ -265,16 +319,7 @@ export class TrafficService implements OnModuleInit {
     };
   }
 
-  async stats(rangeHours = 24): Promise<{
-    rangeHours: number;
-    total: number;
-    matched: number;
-    avgDurationMs: number;
-    errorRate: number;
-    errorRateReady: boolean;
-    series: Array<{ hour: Date; total: number; matched: number }>;
-    topPaths: Array<{ path: string; count: number }>;
-  }> {
+  async stats(rangeHours = 24): Promise<StatsSnapshot> {
     const from = new Date(Date.now() - rangeHours * 3600 * 1000);
     const logs = await this.prisma.trafficLog.findMany({
       where: { ts: { gte: from } },
@@ -287,11 +332,32 @@ export class TrafficService implements OnModuleInit {
     const errors = logs.filter((l) => l.status >= 400).length;
     const avg = total ? logs.reduce((s, l) => s + l.durationMs, 0) / total : 0;
 
-    const buckets = new Map<number, { hour: Date; total: number; matched: number }>();
+    // ---- 延迟分位：一次排序复用三个分位，O(n log n) ----
+    const durations = logs.map((l) => l.durationMs).sort((a, b) => a - b);
+    const p50 = round2(quantile(durations, 0.5));
+    const p95 = round2(quantile(durations, 0.95));
+    const p99 = round2(quantile(durations, 0.99));
+
+    // ---- 状态码分布 ----
+    const statusBuckets: StatusBuckets = { s2xx: 0, s3xx: 0, s4xx: 0, s5xx: 0 };
+    for (const l of logs) {
+      if (l.status >= 200 && l.status < 300) statusBuckets.s2xx += 1;
+      else if (l.status >= 300 && l.status < 400) statusBuckets.s3xx += 1;
+      else if (l.status >= 400 && l.status < 500) statusBuckets.s4xx += 1;
+      else if (l.status >= 500) statusBuckets.s5xx += 1;
+      // 0 / 1xx 属于未完成态，不计入任何桶（errorRateReady 会一并标记为不可信）
+    }
+
+    // ---- 吞吐：窗口内平均每秒请求数 ----
+    const seconds = Math.max(1, rangeHours * 3600);
+    const reqPerSec = Math.round((total / seconds) * 1000) / 1000;
+
+    // ---- 按小时分桶（内存聚合，数据量受 rangeHours 限制，够用且简单） ----
+    const buckets = new Map<number, { hour: Date; total: number; matched: number; durations: number[] }>();
     for (let i = rangeHours - 1; i >= 0; i--) {
       const d = new Date(Date.now() - i * 3600 * 1000);
       d.setMinutes(0, 0, 0);
-      buckets.set(d.getTime(), { hour: d, total: 0, matched: 0 });
+      buckets.set(d.getTime(), { hour: d, total: 0, matched: 0, durations: [] });
     }
     for (const l of logs) {
       const d = new Date(l.ts);
@@ -300,8 +366,23 @@ export class TrafficService implements OnModuleInit {
       if (b) {
         b.total += 1;
         if (l.matchedRuleId) b.matched += 1;
+        b.durations.push(l.durationMs);
       }
     }
+
+    const series = Array.from(buckets.values()).map((b) => ({ hour: b.hour, total: b.total, matched: b.matched }));
+    // 最多 24 桶：rangeHours > 24 时只保留最近的 24 个小时
+    const hourly: HourlyBucket[] = Array.from(buckets.values())
+      .slice(-MAX_HOURLY_BUCKETS)
+      .map((b) => {
+        const sorted = [...b.durations].sort((a, c) => a - c);
+        return {
+          hour: b.hour.toISOString(),
+          total: b.total,
+          matched: b.matched,
+          p95: round2(quantile(sorted, 0.95)),
+        };
+      });
 
     const pathCount = new Map<string, number>();
     for (const l of logs) pathCount.set(l.path, (pathCount.get(l.path) ?? 0) + 1);
@@ -318,7 +399,13 @@ export class TrafficService implements OnModuleInit {
       // 样本不足时错误率按 0 展示，并由 errorRateReady=false 告知前端显示「样本不足」
       errorRate: total >= MIN_SAMPLES_FOR_ERROR_RATE ? Math.round((errors / total) * 10000) / 10000 : 0,
       errorRateReady: total >= MIN_SAMPLES_FOR_ERROR_RATE && logs.every((l) => l.status > 0),
-      series: Array.from(buckets.values()),
+      p50,
+      p95,
+      p99,
+      reqPerSec,
+      statusBuckets,
+      series,
+      hourly,
       topPaths,
     };
   }

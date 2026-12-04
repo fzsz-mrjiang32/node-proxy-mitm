@@ -71,6 +71,22 @@ export interface Rule {
   rewriteVariables: string | null;
   ruleGroupId: string | null;
   userGroupScope: string;
+  /** drop 动作的断开方式：silent=直接销毁｜reset=RST 复位后关闭 */
+  dropMode: string;
+  /** redirect 动作的目标，支持 {{path}} {{query}} {{host}} 模板 */
+  redirectTo: string | null;
+  /** redirect 动作状态码，仅 301/302/307/308 */
+  redirectStatus: number;
+  /** 覆盖上游响应码，null=不覆盖 */
+  overrideStatus: number | null;
+  /** 触发条件 DSL JSON 文本，''=恒真 */
+  condition: string;
+  /** 响应文件资产名（rule-assets 目录下由服务端生成） */
+  responseFile: string | null;
+  /** 响应文件声明的 content-type（smartContentType=false 时生效） */
+  responseFileType: string | null;
+  /** 是否按扩展名智能推断 content-type */
+  smartContentType: boolean;
 }
 
 /** 规则组 */
@@ -155,6 +171,22 @@ export interface StatsBucket {
   matched: number;
 }
 
+/** 状态码分布（2xx / 3xx / 4xx / 5xx 计数） */
+export interface StatusBuckets {
+  s2xx: number;
+  s3xx: number;
+  s4xx: number;
+  s5xx: number;
+}
+
+/** 按小时明细（hour 为 ISO 字符串） */
+export interface HourlyBucket {
+  hour: string;
+  total: number;
+  matched: number;
+  p95: number;
+}
+
 export interface Stats {
   total: number;
   matched: number;
@@ -163,7 +195,16 @@ export interface Stats {
   /** 样本是否足够；false 时前端应显示「样本不足」 */
   errorRateReady: boolean;
   rangeHours: number;
+  /** 延迟分位（ms） */
+  p50: number;
+  p95: number;
+  p99: number;
+  /** 平均吞吐（请求数 / 秒） */
+  reqPerSec: number;
+  statusBuckets: StatusBuckets;
   series: StatsBucket[];
+  /** 按小时明细，最多 24 桶 */
+  hourly: HourlyBucket[];
   topPaths: Array<{ path: string; count: number }>;
 }
 
@@ -233,6 +274,16 @@ export interface Site {
   identityModuleId: string | null;
   extraHeaders: string;
   isConsole: boolean;
+  /** 网络选项：拦截常见漏洞探测（.git/.env/wp-admin 等） */
+  blockExploits: boolean;
+  /** 网络选项：拒绝 WebSocket 升级 */
+  blockWebsocket: boolean;
+  /** 网络选项：HTTP/2（已保存，当前运行时未启用） */
+  http2: boolean;
+  /** 网络选项：响应缓存 */
+  cacheEnabled: boolean;
+  /** 响应缓存 TTL（秒） */
+  cacheTtl: number;
   orderNo: number;
   note: string | null;
   publicUrls: string[];
@@ -252,6 +303,8 @@ export interface CertificateRow {
   expiresAt: string | null;
   lastError: string | null;
   dnsAccountId: string | null;
+  /** 私钥类型：ec-256 | ec-384 | rsa-2048 */
+  keyType: string;
   autoRenew: boolean;
   hasKey: boolean;
   daysLeft: number | null;
@@ -304,4 +357,108 @@ export interface PortStatus {
   console: boolean;
   listening: boolean;
   error: string | null;
+}
+
+/* ---------------------------- 可视化改写（rewrite tools） ---------------------------- */
+
+/** 规则最近一次命中的 JSON 响应样例 */
+export interface JsonSample {
+  ok: boolean;
+  body: string | null;
+  contentType: string | null;
+  capturedAt: string | null;
+  trafficId: string | null;
+}
+
+/** 单步改写生成结果：step 可直接贴进 rewriteSteps */
+export interface StepPreview {
+  ok: boolean;
+  step: string | null;
+  patched: string | null;
+  error: string | null;
+}
+
+/** 整组改写预览：before / after 为 JSON 文本 */
+export interface RewritePreview {
+  ok: boolean;
+  before: string | null;
+  after: string | null;
+  stepsApplied: number | null;
+  error: string | null;
+}
+
+/** 生成改写步骤的入参（与 GraphQL JsonStepInput 对齐） */
+export interface GenerateStepInput {
+  jsonSample: string;
+  path: string;
+  /** literal=按字面量写入｜type-preserve=按样例原类型转换 */
+  valueMode: 'literal' | 'type-preserve';
+  value: string;
+}
+
+/* ---------------------------- 规则响应文件上传 ---------------------------- */
+
+/** POST /rule-asset/upload 的返回 */
+export interface RuleAssetUploadResult {
+  ok: boolean;
+  name: string;
+  size: number;
+  contentType: string;
+}
+
+/* ---------------------------- WAF 预设组 ---------------------------- */
+
+/** 一个 WAF 预设的启用状态（GraphQL WafPresetInfo） */
+export interface WafPresetInfo {
+  key: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  ruleCount: number;
+}
+
+/* ---------------------------- IP 身份 ---------------------------- */
+
+/** 时间范围（与后端 range 参数一致） */
+export type IpIdentityRange = '1h' | '24h' | '7d' | '30d';
+
+/** IP 身份视图一行（GraphQL IpIdentity） */
+export interface IpIdentityRow {
+  ip: string;
+  count: number;
+  lastSeen: string;
+  /** 归属地文本，未知为空串 */
+  geo: string;
+  userName: string | null;
+  accountKey: string | null;
+  banned: boolean;
+  banExpiresAt: string | null;
+}
+
+/* ---------------------------- DNS（Cloudflare） ---------------------------- */
+
+export interface DnsZone {
+  id: string;
+  name: string;
+  status: string;
+}
+
+export interface DnsRecord {
+  id: string;
+  type: string;
+  name: string;
+  content: string;
+  /** 1 = Auto */
+  ttl: number;
+  proxied: boolean;
+  modifiedOn: string | null;
+}
+
+export interface DnsRecordInput {
+  id?: string | null;
+  type: string;
+  name: string;
+  content: string;
+  ttl?: number;
+  proxied?: boolean;
 }

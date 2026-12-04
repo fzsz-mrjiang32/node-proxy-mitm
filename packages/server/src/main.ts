@@ -64,6 +64,8 @@ async function bootstrap(): Promise<void> {
   app.use(`${consolePath}/graphql`, jsonParser);
   app.use(`${consolePath}/replay`, jsonParser);
   app.use(`${consolePath}/ota`, jsonParser);
+  // 规则响应文件上传（base64 JSON body，独立解析器）
+  app.use(`${consolePath}/rule-asset`, jsonParser);
 
   // HMAC 全字段验签：必须在 body parser 之后、任何路由之前
   app.use(createHmacMiddleware(app));
@@ -94,7 +96,9 @@ async function bootstrap(): Promise<void> {
       if (!cached) cached = readFileSync(indexFile, 'utf8');
       return cached;
     };
-    const API_SUBPATHS = ['/graphql', '/auth', '/raw', '/tools', '/ota', '/replay'];
+    // /events 是 SSE 长连接（无扩展名的 GET），必须在 SPA 回退之前被排除，
+    // 否则会被当成前端路由返回 index.html
+    const API_SUBPATHS = ['/graphql', '/auth', '/raw', '/tools', '/ota', '/replay', '/events'];
     app.use(consolePath, (req: Request, res: Response, next: NextFunction) => {
       if (req.method !== 'GET' && req.method !== 'HEAD') return next();
       if (path.extname(req.path)) return next();

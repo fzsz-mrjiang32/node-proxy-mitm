@@ -27,6 +27,20 @@ export class RuleModel {
   @Field(() => String, { nullable: true }) rewriteVariables?: string | null;
   @Field(() => String, { nullable: true }) ruleGroupId?: string | null;
   @Field() userGroupScope!: string;
+  /** silent | reset：drop 动作的断开方式 */
+  @Field() dropMode!: string;
+  /** redirect 动作的目标（支持 {{var}} 模板） */
+  @Field(() => String, { nullable: true }) redirectTo?: string | null;
+  /** redirect 动作的状态码，仅 301/302/307/308 */
+  @Field(() => Int) redirectStatus!: number;
+  /** 响应状态码覆盖，null=不改写 */
+  @Field(() => Int, { nullable: true }) overrideStatus?: number | null;
+  /** 条件 DSL JSON，'' = 恒真 */
+  @Field() condition!: string;
+  /** rule-assets 下的响应文件名 */
+  @Field(() => String, { nullable: true }) responseFile?: string | null;
+  @Field(() => String, { nullable: true }) responseFileType?: string | null;
+  @Field() smartContentType!: boolean;
   @Field(() => Date) createdAt!: Date;
   @Field(() => Date) updatedAt!: Date;
 }
@@ -163,6 +177,24 @@ export class PathCountModel {
   @Field(() => Int) count!: number;
 }
 
+/** 状态码分布（2xx/3xx/4xx/5xx 计数） */
+@ObjectType('StatusBuckets')
+export class StatusBucketsModel {
+  @Field(() => Int) s2xx!: number;
+  @Field(() => Int) s3xx!: number;
+  @Field(() => Int) s4xx!: number;
+  @Field(() => Int) s5xx!: number;
+}
+
+/** 按小时聚合：hour 为 ISO 字符串，前端本地化展示 */
+@ObjectType('HourlyBucket')
+export class HourlyBucketModel {
+  @Field() hour!: string;
+  @Field(() => Int) total!: number;
+  @Field(() => Int) matched!: number;
+  @Field(() => Float) p95!: number;
+}
+
 @ObjectType('Stats')
 export class StatsModel {
   @Field(() => Int) rangeHours!: number;
@@ -172,7 +204,16 @@ export class StatsModel {
   @Field(() => Float) errorRate!: number;
   /** 是否有足够样本让错误率可信；前端据此显示「样本不足」 */
   @Field() errorRateReady!: boolean;
+  /** 延迟分位（ms）；无样本时为 0 */
+  @Field(() => Float) p50!: number;
+  @Field(() => Float) p95!: number;
+  @Field(() => Float) p99!: number;
+  /** 窗口内平均吞吐（请求数 / 秒） */
+  @Field(() => Float) reqPerSec!: number;
+  @Field(() => StatusBucketsModel) statusBuckets!: StatusBucketsModel;
   @Field(() => [StatsBucketModel]) series!: StatsBucketModel[];
+  /** 按小时明细，最多 24 桶 */
+  @Field(() => [HourlyBucketModel]) hourly!: HourlyBucketModel[];
   @Field(() => [PathCountModel]) topPaths!: PathCountModel[];
 }
 
@@ -269,6 +310,14 @@ export class CreateRuleInput {
   @Field(() => String, { nullable: true }) rewriteVariables?: string;
   @Field(() => String, { nullable: true }) ruleGroupId?: string;
   @Field(() => String, { nullable: true }) userGroupScope?: string;
+  @Field(() => String, { nullable: true }) dropMode?: string;
+  @Field(() => String, { nullable: true }) redirectTo?: string;
+  @Field(() => Int, { nullable: true }) redirectStatus?: number;
+  @Field(() => Int, { nullable: true }) overrideStatus?: number;
+  @Field(() => String, { nullable: true }) condition?: string;
+  @Field(() => String, { nullable: true }) responseFile?: string;
+  @Field(() => String, { nullable: true }) responseFileType?: string;
+  @Field(() => Boolean, { nullable: true }) smartContentType?: boolean;
 }
 
 @InputType()
@@ -295,6 +344,14 @@ export class UpdateRuleInput {
   @Field(() => String, { nullable: true }) rewriteVariables?: string;
   @Field(() => String, { nullable: true }) ruleGroupId?: string;
   @Field(() => String, { nullable: true }) userGroupScope?: string;
+  @Field(() => String, { nullable: true }) dropMode?: string;
+  @Field(() => String, { nullable: true }) redirectTo?: string;
+  @Field(() => Int, { nullable: true }) redirectStatus?: number;
+  @Field(() => Int, { nullable: true }) overrideStatus?: number;
+  @Field(() => String, { nullable: true }) condition?: string;
+  @Field(() => String, { nullable: true }) responseFile?: string;
+  @Field(() => String, { nullable: true }) responseFileType?: string;
+  @Field(() => Boolean, { nullable: true }) smartContentType?: boolean;
 }
 
 @InputType()
@@ -302,4 +359,44 @@ export class UpdateConfigInput {
   @Field(() => String, { nullable: true }) upstreamBase?: string;
   @Field(() => Int, { nullable: true }) loginExpiredStatus?: number;
   @Field(() => String, { nullable: true }) loginExpiredMessage?: string;
+}
+
+/** 规则最近一次 JSON 响应样例（改写工具入参来源） */
+@ObjectType('JsonSample')
+export class JsonSampleModel {
+  @Field() ok!: boolean;
+  @Field(() => String, { nullable: true }) body?: string | null;
+  @Field(() => String, { nullable: true }) contentType?: string | null;
+  @Field(() => Date, { nullable: true }) capturedAt?: Date | null;
+  @Field(() => ID, { nullable: true }) trafficId?: string | null;
+}
+
+/** 单步改写预览：step 是可粘贴进 rewriteSteps 的 JSON 文本 */
+@ObjectType('StepPreview')
+export class StepPreviewModel {
+  @Field() ok!: boolean;
+  @Field(() => String, { nullable: true }) step?: string | null;
+  @Field(() => String, { nullable: true }) patched?: string | null;
+  @Field(() => String, { nullable: true }) error?: string | null;
+}
+
+/** 整组改写预览：before/after 为 JSON 文本 */
+@ObjectType('RewritePreview')
+export class RewritePreviewModel {
+  @Field() ok!: boolean;
+  @Field(() => String, { nullable: true }) before?: string | null;
+  @Field(() => String, { nullable: true }) after?: string | null;
+  @Field(() => Int, { nullable: true }) stepsApplied?: number | null;
+  @Field(() => String, { nullable: true }) error?: string | null;
+}
+
+@InputType()
+export class JsonStepInput {
+  /** 响应样例 JSON 文本 */
+  @Field() jsonSample!: string;
+  /** 点路径，如 data.status */
+  @Field() path!: string;
+  /** literal=按字面量字符串写入｜type-preserve=按样例原类型转换 */
+  @Field(() => String, { nullable: true, defaultValue: 'literal' }) valueMode?: string;
+  @Field(() => String, { nullable: true }) value?: string;
 }

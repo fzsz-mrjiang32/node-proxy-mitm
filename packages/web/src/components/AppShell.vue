@@ -2,11 +2,14 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterView, useRoute, useRouter } from 'vue-router';
 import {
+  Aim,
+  Cloudy,
   Connection,
   DataLine,
   Filter,
   Grid,
   Moon,
+  MoreFilled,
   Odometer,
   Setting,
   Sunny,
@@ -14,7 +17,7 @@ import {
 } from '@element-plus/icons-vue';
 import { locale, setLocale, t, type Locale } from '../i18n';
 import { useAuthStore } from '../stores/auth';
-import { useThemeStore } from '../stores/theme';
+import { resolveDockHidden, useThemeStore } from '../stores/theme';
 
 const route = useRoute();
 const router = useRouter();
@@ -33,9 +36,29 @@ const navItems: NavItem[] = [
   { path: '/rules', key: 'nav.rules', icon: Filter },
   { path: '/gateway', key: 'nav.gateway', icon: Connection },
   { path: '/sessions', key: 'nav.sessions', icon: User },
+  { path: '/ip-identities', key: 'nav.ipIdentities', icon: Aim },
+  { path: '/dns', key: 'nav.dns', icon: Cloudy },
   { path: '/plugins', key: 'nav.plugins', icon: Grid },
   { path: '/settings', key: 'nav.settings', icon: Setting },
 ];
+
+/**
+ * 移动端底栏只放 5 个高频入口，其余收进「更多」。
+ * 9 项平铺在 390px 宽度下每项只有 ~40px，中文标签会被截断；
+ * 收到 5 + 更多（共 6 格 + 主题 = 7 格）后每格 ~50px，可读性稳定。
+ */
+const dockPrimary = computed(() => navItems.slice(0, 5));
+const dockMore = computed(() => navItems.slice(5));
+const moreOpen = ref(false);
+
+function isMoreActive(): boolean {
+  return dockMore.value.some((item) => isActive(item.path));
+}
+
+function goMore(path: string): void {
+  moreOpen.value = false;
+  void router.push(path);
+}
 
 const locales: Locale[] = ['zh', 'en'];
 
@@ -59,17 +82,23 @@ function onScroll(): void {
   const y = window.scrollY;
   const delta = y - lastY;
   if (theme.tabbar === 'auto' && Math.abs(delta) > 6) {
-    if (delta > 0 && y > 80) theme.tabbarHidden = true;
-    else if (delta < 0) theme.tabbarHidden = false;
+    if (delta > 0 && y > 80) {
+      // 向下滚：收起底栏，同时撤销「临时唤出」，否则会一直悬在页面上
+      theme.tabbarHidden = true;
+      theme.tabbarRevealed = false;
+    } else if (delta < 0) {
+      theme.tabbarHidden = false;
+    }
   }
   scrolled.value = y > 8;
   lastY = y;
 }
 
+/* 路由切换：底栏回到默认态（不用 route.path，query 变化同样应复位） */
 watch(
-  () => route.path,
+  () => route.fullPath,
   () => {
-    theme.tabbarHidden = false;
+    theme.resetDock();
   },
 );
 
@@ -79,13 +108,46 @@ onMounted(() => {
 });
 onUnmounted(() => window.removeEventListener('scroll', onScroll));
 
-const dockHidden = computed(() => theme.tabbar === 'hidden' || theme.tabbarHidden);
+/**
+ * 三态状态机：临时唤出 > float 常显 > hidden 常隐 > auto 跟随滚动。
+ * 详见 stores/theme.ts 的 resolveDockHidden（同一逻辑，单测覆盖）。
+ */
+const dockHidden = computed(() => resolveDockHidden(theme.tabbar, theme.tabbarHidden, theme.tabbarRevealed));
+
+/** 把手 / 底部热区点击：临时唤出，不改变持久化的 tabbar 模式 */
+function revealDock(): void {
+  theme.revealDock();
+}
+
+/** 点底栏导航项后立刻撤销「临时唤出」，避免隐藏模式下滑走后残留 */
+function onDockNav(): void {
+  theme.tabbarRevealed = false;
+}
 
 /* 弹窗打开时收起底栏：否则它会浮在遮罩上方，看起来像两个层级 */
 const modalOpen = ref(false);
 let observer: MutationObserver | null = null;
+
+/**
+ * 判断弹窗节点是否「真的在屏幕上」。
+ *
+ * 历史 bug：只判断节点存在、不看可见性。Element Plus 的 el-drawer / el-dialog
+ * 关闭后 DOM 仍留在 body 里（只是 display:none 或被 v-show 隐藏），于是
+ * modalOpen 恒为 true，底栏永远带 is-hidden —— 表现为「无论什么模式都唤不出来」。
+ * 这里用 getClientRects() 判真实布局占位，并额外检查外层遮罩是否 display:none。
+ */
+function isModalVisible(node: Element): boolean {
+  const el = node as HTMLElement;
+  if (el.getClientRects().length === 0) return false;
+  const overlay = el.closest('.el-overlay');
+  if (overlay && getComputedStyle(overlay).display === 'none') return false;
+  const style = getComputedStyle(el);
+  return style.display !== 'none' && style.visibility !== 'hidden';
+}
+
 function syncModal(): void {
-  modalOpen.value = Boolean(document.querySelector('.el-overlay-dialog, .el-overlay-message-box, .el-drawer'));
+  const nodes = document.querySelectorAll('.el-overlay-dialog, .el-overlay-message-box, .el-drawer');
+  modalOpen.value = Array.from(nodes).some(isModalVisible);
 }
 onMounted(() => {
   syncModal();
@@ -156,16 +218,51 @@ onUnmounted(() => observer?.disconnect());
     <div class="dock-wrap" :class="{ 'is-hidden': dockHidden || modalOpen }">
       <nav class="dock" :class="{ 'is-scrolled': scrolled }" aria-label="primary">
         <RouterLink
-          v-for="item in navItems"
+          v-for="item in dockPrimary"
           :key="item.path"
           :to="item.path"
           class="dock-item"
           :class="{ active: isActive(item.path) }"
+          @click="onDockNav"
         >
           <span class="dock-pill" aria-hidden="true"></span>
           <el-icon :size="19"><component :is="item.icon" /></el-icon>
           <span class="dock-label">{{ t(item.key) }}</span>
         </RouterLink>
+
+        <!-- 低频入口收进「更多」，避免 9 项在 390px 宽度下被截断 -->
+        <el-popover
+          v-model:visible="moreOpen"
+          placement="top"
+          :width="186"
+          trigger="click"
+          popper-class="dock-more-pop"
+        >
+          <template #reference>
+            <button
+              class="dock-item dock-item--more"
+              type="button"
+              :class="{ active: isMoreActive() }"
+              @click="onDockNav"
+            >
+              <el-icon :size="19"><MoreFilled /></el-icon>
+              <span class="dock-label">{{ t('nav.more') }}</span>
+            </button>
+          </template>
+          <div class="more-list">
+            <button
+              v-for="item in dockMore"
+              :key="item.path"
+              type="button"
+              class="more-item"
+              :class="{ active: isActive(item.path) }"
+              @click="goMore(item.path)"
+            >
+              <el-icon :size="15"><component :is="item.icon" /></el-icon>
+              <span>{{ t(item.key) }}</span>
+            </button>
+          </div>
+        </el-popover>
 
         <span class="dock-sep" aria-hidden="true"></span>
 
@@ -176,16 +273,20 @@ onUnmounted(() => observer?.disconnect());
       </nav>
     </div>
 
-    <!-- 完全收起时的唤出把手 -->
+    <!-- 收起状态下的唤出把手（任何模式都可用，不再限定 hidden 模式） -->
     <button
-      v-if="theme.tabbar === 'hidden'"
+      v-show="dockHidden"
       class="dock-handle"
       type="button"
       :aria-expanded="!dockHidden"
-      @click="theme.tabbarHidden = !theme.tabbarHidden"
+      aria-label="展开底部导航"
+      @click="revealDock"
     >
       <span></span>
     </button>
+
+    <!-- 底部边缘热区兜底：把手被内容 / 弹窗遮挡时，点屏幕最下沿也能唤出 -->
+    <div class="dock-hotzone" v-show="dockHidden" aria-hidden="true" @click="revealDock" />
   </div>
 </template>
 
@@ -438,6 +539,47 @@ onUnmounted(() => observer?.disconnect());
 .dock-item--theme {
   color: var(--ink-2);
 }
+.dock-item--more {
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 9.5px;
+  font-weight: 600;
+}
+
+/* 「更多」气泡列表：teleport 到 body，样式必须走 :global */
+:global(.dock-more-pop) {
+  padding: 6px !important;
+  border-radius: 14px !important;
+}
+:global(.dock-more-pop .more-list) {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+:global(.dock-more-pop .more-item) {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 38px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--ink-2);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+:global(.dock-more-pop .more-item:hover) {
+  background: var(--field);
+}
+:global(.dock-more-pop .more-item.active) {
+  background: var(--accent-8, rgba(47, 92, 246, 0.08));
+  color: var(--accent);
+  font-weight: 600;
+}
 
 /* 收起状态下的唤出把手 */
 .dock-handle {
@@ -462,6 +604,23 @@ onUnmounted(() => observer?.disconnect());
   border-radius: 999px;
   background: var(--line);
   opacity: 0.9;
+}
+
+/* 底部边缘热区：透明，只负责接收点击，防止把手被内容 / 弹窗盖住时彻底无法唤出 */
+.dock-hotzone {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 18px;
+  z-index: 28;
+  background: transparent;
+}
+/* 桌面端没有底栏，热区会白吃底部点击，直接关掉 */
+@media (min-width: 900px) {
+  .dock-hotzone {
+    display: none;
+  }
 }
 
 @media (max-width: 899px) {

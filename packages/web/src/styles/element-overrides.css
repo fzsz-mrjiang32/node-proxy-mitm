@@ -576,6 +576,11 @@
 .el-overlay {
   background: rgba(15, 23, 42, 0.4);
 }
+/* 深色背景下 40% 的黑几乎看不出遮罩，弹窗打开时背后表格仍然清晰，
+   容易被误读成"弹窗内容被表格盖住"。深色单独加深到 72%。 */
+html.dark .el-overlay {
+  background: rgba(2, 4, 10, 0.72);
+}
 .el-divider {
   border-color: var(--line-soft);
 }

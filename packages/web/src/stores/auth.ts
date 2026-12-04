@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
 import { loginRequest, logoutRequest, meRequest, setSessionHooks } from '../api';
+import { withBase } from '../base';
 
 /** sessionStorage 中存放签名密钥的键名（仅当前标签页可见） */
 const SIGN_KEY_STORAGE_KEY = 'cloudctl_signKey';
@@ -72,7 +73,10 @@ export const useAuthStore = defineStore('auth', () => {
     getSignKey: () => signKey.value,
     onUnauthorized: () => {
       clearSession();
-      if (!location.pathname.startsWith('/login')) location.href = '/login';
+      // 登录页同样挂在控制台前缀下（如 /_console/login），
+      // 直接写死 /login 会跳到根路径 404 或落到别的服务上，必须走 withBase。
+      const loginPath = withBase('/login');
+      if (!location.pathname.startsWith(loginPath)) location.href = loginPath;
     },
   });
 
