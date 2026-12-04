@@ -1,0 +1,325 @@
+import { Injectable, Logger, NotFoundException, type OnModuleInit } from '@nestjs/common';
+import type { Prisma, TrafficLog } from '@prisma/client';
+import { PrismaService } from '../prisma/prisma.service';
+import { redactBody, redactHeaders } from '../common/redact';
+import { decodeStoredBody, encodeStoredBody, looksBinary } from '../common/body';
+import { toJsonText } from '../common/json-field';
+import { lookupGeo } from '../common/ip-geo';
+import { ProtocolService } from '../protocol/protocol.service';
+
+export interface RecordInput {
+  method: string;
+  path: string;
+  query: string | null;
+  reqHeaders: Record<string, unknown>;
+  reqBody: Buffer | null;
+  reqContentType: string | null;
+  status: number;
+  respHeaders: Record<string, string>;
+  respBody: Buffer;
+  respContentType: string | null;
+  durationMs: number;
+  matchedRuleId: string | null;
+  upstreamUrl: string | null;
+  note?: string;
+  timingRuleMs?: number | null;
+  timingUpstreamMs?: number | null;
+  timingBodyMs?: number | null;
+  reqSize?: number | null;
+  respSize?: number | null;
+  errorType?: string | null;
+  errorMessage?: string | null;
+  // ---- 网络层 ----
+  clientIp?: string | null;
+  clientIpGeo?: string | null;
+  upstreamIp?: string | null;
+  upstreamPort?: number | null;
+  httpVersion?: string | null;
+  tlsVersion?: string | null;
+  timingDnsMs?: number | null;
+  timingTcpMs?: number | null;
+  timingTlsMs?: number | null;
+  timingTtfbMs?: number | null;
+  timingDownloadMs?: number | null;
+  // ---- 身份关联 ----
+  userName?: string | null;
+  accountKey?: string | null;
+  deviceKey?: string | null;
+  tokenHash?: string | null;
+  // ---- 请求分类：api / log / auth ----
+  kind?: string | null;
+  // ---- 命中的站点 ----
+  siteId?: string | null;
+  siteName?: string | null;
+}
+
+export interface TrafficFilter {
+  path?: string;
+  method?: string;
+  status?: number;
+  from?: Date;
+  to?: Date;
+  userName?: string;
+  userNames?: string[];
+  deviceKey?: string;
+  kind?: string;
+  limit?: number;
+  offset?: number;
+}
+
+/** 1MB 截断阈值（文本），二进制同样按字节截断后再 base64 */
+const MAX_BODY_BYTES = Number(process.env.BODY_LIMIT_BYTES ?? 1024 * 1024);
+/** 错误率可信所需的最小样本数，环境变量 MIN_ERROR_SAMPLES 可覆盖 */
+const MIN_SAMPLES_FOR_ERROR_RATE = Number(process.env.MIN_ERROR_SAMPLES ?? 20);
+
+@Injectable()
+export class TrafficService implements OnModuleInit {
+  private readonly logger = new Logger(TrafficService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly protocol: ProtocolService,
+  ) {}
+
+  /** 流量保留 30 天（用户要求可回溯近 30 天）；每小时检查一次，只删过期数据 */
+  onModuleInit(): void {
+    const timer = setInterval(() => {
+      void this.pruneOlderThan(30)
+        .then((n) => {
+          if (n > 0) this.logger.log(`已清理 ${n} 条超过 30 天的流量记录`);
+        })
+        .catch((e) => this.logger.warn(`流量清理失败: ${String(e)}`));
+    }, 3600_000);
+    timer.unref?.();
+  }
+
+  /** 判断是否二进制：content-type 命中文本关键字 → 文本；否则按二进制处理 */
+  private isBinary(contentType: string | null, buf: Buffer): boolean {
+    return looksBinary(contentType, buf, (ct) => this.protocol.isTextualContentType(ct));
+  }
+
+  async record(input: RecordInput): Promise<TrafficLog | null> {
+    try {
+      // 归属查询失败静默；ip-geo 模块自带 24h 缓存与 in-flight 去重，不会拖慢落库
+      const geo = process.env.IP_GEO_ENABLED === '0' || !input.clientIp ? null : await lookupGeo(input.clientIp);
+      const clientIpGeo = geo
+        ? `${geo.country}${geo.region ? ' ' + geo.region : ''}${geo.city ? ' ' + geo.city : ''}`.trim()
+        : (input.clientIpGeo ?? '');
+      const reqText = input.reqBody ? input.reqBody.toString('utf8') : null;
+      const reqRedacted = reqText
+        ? redactBody(input.reqContentType ?? '', reqText).slice(0, MAX_BODY_BYTES)
+        : null;
+
+      const binary = this.isBinary(input.respContentType, input.respBody);
+      const { stored, truncated } = encodeStoredBody(input.respBody, binary, MAX_BODY_BYTES);
+
+      let respBody: string | null = stored;
+      if (!binary) {
+        respBody = redactBody(input.respContentType ?? '', stored);
+        if (truncated) respBody = respBody + '\n…[truncated]';
+      }
+
+      const row = await this.prisma.trafficLog.create({
+        data: {
+          method: input.method,
+          path: input.path,
+          query: input.query,
+          reqHeaders: toJsonText(redactHeaders(input.reqHeaders)),
+          reqBody: reqRedacted,
+          status: input.status,
+          respHeaders: toJsonText(redactHeaders(input.respHeaders)),
+          respBody,
+          durationMs: Math.round(input.durationMs),
+          matchedRuleId: input.matchedRuleId,
+          upstreamUrl: input.upstreamUrl,
+          contentType: input.respContentType,
+          bodyIsBinary: binary,
+          timingRuleMs: input.timingRuleMs ?? null,
+          timingUpstreamMs: input.timingUpstreamMs ?? null,
+          timingBodyMs: input.timingBodyMs ?? null,
+          reqSize: input.reqSize ?? null,
+          respSize: input.respSize ?? null,
+          errorType: input.errorType ?? null,
+          errorMessage: input.errorMessage ?? null,
+          clientIp: input.clientIp ?? null,
+          clientIpGeo,
+          upstreamIp: input.upstreamIp ?? null,
+          upstreamPort: input.upstreamPort ?? null,
+          httpVersion: input.httpVersion ?? null,
+          tlsVersion: input.tlsVersion ?? null,
+          timingDnsMs: input.timingDnsMs ?? null,
+          timingTcpMs: input.timingTcpMs ?? null,
+          timingTlsMs: input.timingTlsMs ?? null,
+          timingTtfbMs: input.timingTtfbMs ?? null,
+          timingDownloadMs: input.timingDownloadMs ?? null,
+          reqContentType: input.reqContentType ?? null,
+          userName: input.userName ?? null,
+          accountKey: input.accountKey ?? null,
+          deviceKey: input.deviceKey ?? null,
+          tokenHash: input.tokenHash ?? null,
+          kind: input.kind ?? null,
+          siteId: input.siteId ?? null,
+          siteName: input.siteName ?? null,
+        },
+      });
+
+      if (input.note) this.logger.debug(`[${input.note}] ${input.method} ${input.path} -> ${input.status}`);
+      return row;
+    } catch (e) {
+      // 记录失败绝不能影响转发
+      this.logger.error(`写入 TrafficLog 失败: ${String(e)}`);
+      return null;
+    }
+  }
+
+  private buildWhere(f: TrafficFilter): Prisma.TrafficLogWhereInput {
+    const where: Prisma.TrafficLogWhereInput = {};
+    // SQLite 的 LIKE 对 ASCII 本身不区分大小写，且 SQLite 连接器不支持 mode 参数
+    if (f.path) where.path = { contains: f.path };
+    if (f.method) where.method = f.method.toUpperCase();
+    if (typeof f.status === 'number') where.status = f.status;
+    if (f.from || f.to) where.ts = { gte: f.from, lte: f.to };
+    if (f.userName) where.userName = { contains: f.userName };
+    if (Array.isArray(f.userNames) && f.userNames.length > 0) {
+      const names = f.userNames.filter((n) => typeof n === 'string' && n.length > 0);
+      if (names.length > 0) where.userName = { in: names };
+    }
+    if (f.deviceKey) where.deviceKey = f.deviceKey;
+    if (f.kind) where.kind = f.kind;
+    return where;
+  }
+
+  async query(f: TrafficFilter): Promise<{ items: TrafficLog[]; total: number; hasMore: boolean }> {
+    const limit = Math.min(Math.max(f.limit ?? 50, 1), 500);
+    const offset = Math.max(f.offset ?? 0, 0);
+    const where = this.buildWhere(f);
+    const [items, total] = await Promise.all([
+      this.prisma.trafficLog.findMany({ where, orderBy: { ts: 'desc' }, take: limit, skip: offset }),
+      this.prisma.trafficLog.count({ where }),
+    ]);
+    return { items, total, hasMore: offset + items.length < total };
+  }
+
+  async findById(id: string): Promise<TrafficLog> {
+    const row = await this.prisma.trafficLog.findUnique({ where: { id } });
+    if (!row) throw new NotFoundException(`TrafficLog ${id} 不存在`);
+    return row;
+  }
+
+  /**
+   * 单点回溯：以某条请求为锚点，取它前后各 radius 条同路径请求。
+   * 用于在详情抽屉里直接看"这条接口历史上长什么样"。
+   */
+  async near(id: string, radius = 15): Promise<{ anchor: TrafficLog; items: TrafficLog[]; index: number }> {
+    const anchor = await this.findById(id);
+    const n = Math.min(Math.max(radius, 1), 100);
+    const [before, after] = await Promise.all([
+      this.prisma.trafficLog.findMany({
+        where: { path: anchor.path, method: anchor.method, ts: { lt: anchor.ts } },
+        orderBy: { ts: 'desc' },
+        take: n,
+      }),
+      this.prisma.trafficLog.findMany({
+        where: { path: anchor.path, method: anchor.method, ts: { gte: anchor.ts } },
+        orderBy: { ts: 'asc' },
+        take: n + 1,
+      }),
+    ]);
+    const items = [...before.reverse(), ...after];
+    return { anchor, items, index: Math.max(0, items.findIndex((x) => x.id === anchor.id)) };
+  }
+
+  /** 保留最近 N 天，返回删除条数（每天定时跑一次） */
+  async pruneOlderThan(days = 30): Promise<number> {
+    const cutoff = new Date(Date.now() - days * 86400_000);
+    const r = await this.prisma.trafficLog.deleteMany({ where: { ts: { lt: cutoff } } });
+    return r.count;
+  }
+
+  /** /raw/:id 用：二进制还原为原始字节，文本按原编码返回 */
+  /** 用户筛选下拉：DISTINCT userName，模糊搜索，最多 50 条 */
+  async distinctUsers(search?: string): Promise<string[]> {
+    const q = typeof search === 'string' ? search.trim() : '';
+    const rows = await this.prisma.trafficLog.findMany({
+      where: {
+        userName: { not: null, ...(q ? { contains: q } : {}) },
+      },
+      select: { userName: true },
+      distinct: ['userName'],
+      orderBy: { userName: 'asc' },
+      take: 50,
+    });
+    return rows.map((r) => r.userName).filter((n): n is string => typeof n === 'string' && n.length > 0);
+  }
+
+  async rawBody(id: string): Promise<{ buf: Buffer; contentType: string; binary: boolean; filename: string }> {
+    const row = await this.findById(id);
+    const binary = row.bodyIsBinary;
+    const buf = decodeStoredBody(row.respBody, binary);
+    const ext = binary ? 'bin' : 'txt';
+    return {
+      buf,
+      contentType: row.contentType ?? (binary ? 'application/octet-stream' : 'text/plain; charset=utf-8'),
+      binary,
+      filename: `traffic-${row.id}.${ext}`,
+    };
+  }
+
+  async stats(rangeHours = 24): Promise<{
+    rangeHours: number;
+    total: number;
+    matched: number;
+    avgDurationMs: number;
+    errorRate: number;
+    errorRateReady: boolean;
+    series: Array<{ hour: Date; total: number; matched: number }>;
+    topPaths: Array<{ path: string; count: number }>;
+  }> {
+    const from = new Date(Date.now() - rangeHours * 3600 * 1000);
+    const logs = await this.prisma.trafficLog.findMany({
+      where: { ts: { gte: from } },
+      select: { ts: true, matchedRuleId: true, durationMs: true, status: true, path: true },
+      orderBy: { ts: 'asc' },
+    });
+
+    const total = logs.length;
+    const matched = logs.filter((l) => !!l.matchedRuleId).length;
+    const errors = logs.filter((l) => l.status >= 400).length;
+    const avg = total ? logs.reduce((s, l) => s + l.durationMs, 0) / total : 0;
+
+    const buckets = new Map<number, { hour: Date; total: number; matched: number }>();
+    for (let i = rangeHours - 1; i >= 0; i--) {
+      const d = new Date(Date.now() - i * 3600 * 1000);
+      d.setMinutes(0, 0, 0);
+      buckets.set(d.getTime(), { hour: d, total: 0, matched: 0 });
+    }
+    for (const l of logs) {
+      const d = new Date(l.ts);
+      d.setMinutes(0, 0, 0);
+      const b = buckets.get(d.getTime());
+      if (b) {
+        b.total += 1;
+        if (l.matchedRuleId) b.matched += 1;
+      }
+    }
+
+    const pathCount = new Map<string, number>();
+    for (const l of logs) pathCount.set(l.path, (pathCount.get(l.path) ?? 0) + 1);
+    const topPaths = Array.from(pathCount.entries())
+      .map(([path, count]) => ({ path, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 10);
+
+    return {
+      rangeHours,
+      total,
+      matched,
+      avgDurationMs: Math.round(avg * 100) / 100,
+      // 样本不足时错误率按 0 展示，并由 errorRateReady=false 告知前端显示「样本不足」
+      errorRate: total >= MIN_SAMPLES_FOR_ERROR_RATE ? Math.round((errors / total) * 10000) / 10000 : 0,
+      errorRateReady: total >= MIN_SAMPLES_FOR_ERROR_RATE && logs.every((l) => l.status > 0),
+      series: Array.from(buckets.values()),
+      topPaths,
+    };
+  }
+}

@@ -1,0 +1,208 @@
+# ------------------------------------------------------
+# THIS FILE WAS AUTOMATICALLY GENERATED (DO NOT MODIFY)
+# ------------------------------------------------------
+
+type BannedDevice {
+  createdAt: DateTime!
+  deviceKey: String!
+  reason: String
+}
+
+type Config {
+  loginExpiredMessage: String
+  loginExpiredStatus: Int
+  upstreamBase: String!
+}
+
+input CreateRuleInput {
+  action: String!
+  delayMs: Int
+  enabled: Boolean
+  matchMethod: String
+  matchPath: String!
+  mockBody: String
+  mockStatus: Int
+  name: String!
+  note: String
+  priority: Int
+  rewriteJsonPatch: String
+  rewritePatch: String
+  rewriteReqBody: String
+}
+
+"""
+A date-time string at UTC, such as 2019-12-03T09:54:33Z, compliant with the date-time format.
+"""
+scalar DateTime
+
+type Mutation {
+  banDevice(deviceKey: String!, reason: String): Boolean!
+  banSession(id: ID!, reason: String): Boolean!
+  createRule(input: CreateRuleInput!): Rule!
+  createRuleFromTraffic(action: String!, id: ID!): Rule!
+  deleteRule(id: ID!): Boolean!
+  reorderRules(items: [PriorityInput!]!): Boolean!
+  revokeSession(id: ID!): Boolean!
+  toggleRule(enabled: Boolean!, id: ID!): Rule!
+  unbanDevice(deviceKey: String!): Boolean!
+  unbanSession(id: ID!): Boolean!
+  updateConfig(input: UpdateConfigInput!): Config!
+  updateRule(input: UpdateRuleInput!): Rule!
+}
+
+type PathCount {
+  count: Int!
+  path: String!
+}
+
+input PriorityInput {
+  id: ID!
+  priority: Int!
+}
+
+type Query {
+  bannedDevices: [BannedDevice!]!
+  config: Config!
+  rules: [Rule!]!
+  sessions(limit: Int, offset: Int): SessionPage!
+  stats(range: Int): Stats!
+  traffic(filter: TrafficFilterInput): TrafficPage!
+}
+
+type Rule {
+  action: String!
+  createdAt: DateTime!
+  delayMs: Int
+  enabled: Boolean!
+  id: ID!
+  matchMethod: String
+  matchPath: String!
+  mockBody: String
+  mockStatus: Int
+  name: String!
+  note: String
+  priority: Int!
+  rewriteJsonPatch: String
+  rewritePatch: String
+  rewriteReqBody: String
+  updatedAt: DateTime!
+}
+
+type Session {
+  accountKey: String!
+  active: Boolean!
+  banReason: String
+  banned: Boolean!
+  createdAt: DateTime!
+  deviceKey: String
+  id: ID!
+  lastSeenAt: DateTime!
+  source: String!
+  token: String
+  userName: String
+}
+
+type SessionPage {
+  hasMore: Boolean!
+  items: [Session!]!
+  total: Int!
+}
+
+type Stats {
+  avgDurationMs: Float!
+  errorRate: Float!
+  matched: Int!
+  rangeHours: Int!
+  series: [StatsBucket!]!
+  topPaths: [PathCount!]!
+  total: Int!
+}
+
+type StatsBucket {
+  hour: DateTime!
+  matched: Int!
+  total: Int!
+}
+
+input TrafficFilterInput {
+  deviceKey: String
+  from: DateTime
+  kind: String
+  limit: Int
+  method: String
+  offset: Int
+  path: String
+  status: Int
+  to: DateTime
+  userName: String
+}
+
+type TrafficLog {
+  accountKey: String
+  bodyIsBinary: Boolean!
+  clientIp: String
+  contentType: String
+  deviceKey: String
+  durationMs: Int!
+  errorMessage: String
+  errorType: String
+  httpVersion: String
+  id: ID!
+  kind: String
+  matchedRuleId: String
+  method: String!
+  path: String!
+  query: String
+  reqBody: String
+  reqContentType: String
+  reqHeaders: String!
+  reqSize: Int
+  respBody: String
+  respHeaders: String!
+  respSize: Int
+  status: Int!
+  timingBodyMs: Int
+  timingDnsMs: Int
+  timingDownloadMs: Int
+  timingRuleMs: Int
+  timingTcpMs: Int
+  timingTlsMs: Int
+  timingTtfbMs: Int
+  timingUpstreamMs: Int
+  tlsVersion: String
+  tokenHash: String
+  ts: DateTime!
+  upstreamIp: String
+  upstreamPort: Int
+  upstreamUrl: String
+  userName: String
+}
+
+type TrafficPage {
+  hasMore: Boolean!
+  items: [TrafficLog!]!
+  total: Int!
+}
+
+input UpdateConfigInput {
+  loginExpiredMessage: String
+  loginExpiredStatus: Int
+  upstreamBase: String
+}
+
+input UpdateRuleInput {
+  action: String
+  delayMs: Int
+  enabled: Boolean
+  id: ID!
+  matchMethod: String
+  matchPath: String
+  mockBody: String
+  mockStatus: Int
+  name: String
+  note: String
+  priority: Int
+  rewriteJsonPatch: String
+  rewritePatch: String
+  rewriteReqBody: String
+}

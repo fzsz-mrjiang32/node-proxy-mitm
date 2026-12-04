@@ -1,0 +1,476 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue';
+import { ElMessage, ElMessageBox } from 'element-plus';
+import { Refresh } from '@element-plus/icons-vue';
+import PageHeader from '../components/PageHeader.vue';
+import { copyText, gql } from '../api';
+import { t } from '../i18n';
+import { useIsMobile } from '../composables/useMedia';
+import { formatRelative, formatTime } from '../utils/time';
+import type { BatchResult, ExportResult, KickResult, SessionRow, UserGroup } from '../types';
+
+const rows = ref<SessionRow[]>([]);
+const total = ref(0);
+const loading = ref(false);
+const busyId = ref<string | null>(null);
+
+const isMobile = useIsMobile();
+
+const QUERY = `query Sessions($limit: Int) {
+  sessions(limit: $limit) {
+    total
+    items { id accountKey userName deviceKey source token lastSeenAt active banned banReason userGroupId }
+  }
+  userGroups { id name }
+}`;
+
+const selected = ref<SessionRow[]>([]);
+const userGroups = ref<UserGroup[]>([]);
+
+async function load(): Promise<void> {
+  loading.value = true;
+  try {
+    const data = await gql<{ sessions: { total: number; items: SessionRow[] }; userGroups: UserGroup[] }>(QUERY, {
+      limit: 100,
+    });
+    rows.value = data.sessions.items;
+    total.value = data.sessions.total;
+    userGroups.value = data.userGroups ?? [];
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  } finally {
+    loading.value = false;
+  }
+}
+
+function account(row: SessionRow): string {
+  return row.userName || row.accountKey || t('common.none');
+}
+
+function statusText(row: SessionRow): string {
+  if (row.banned) return t('sessions.banned');
+  if (row.active) return t('sessions.online');
+  return t('sessions.offline');
+}
+
+function statusClass(row: SessionRow): string {
+  if (row.banned) return 'pill--bad';
+  if (row.active) return 'pill--ok';
+  return '';
+}
+
+async function copyKey(row: SessionRow): Promise<void> {
+  if (!row.deviceKey) return;
+  await copyText(row.deviceKey);
+  ElMessage.success(t('common.copied'));
+}
+
+async function ban(row: SessionRow): Promise<void> {
+  if (!row.deviceKey) return;
+  let reason = '';
+  try {
+    const res = await ElMessageBox.prompt(t('sessions.confirmBan'), t('sessions.banReason'), {
+      confirmButtonText: t('sessions.ban'),
+      cancelButtonText: t('common.cancel'),
+      inputPlaceholder: t('sessions.banReason'),
+      inputValue: '',
+    });
+    reason = res.value ?? '';
+  } catch {
+    return;
+  }
+  busyId.value = row.id;
+  try {
+    await gql(`mutation($deviceKey: String!, $reason: String) { banDevice(deviceKey: $deviceKey, reason: $reason) }`, {
+      deviceKey: row.deviceKey,
+      reason: reason || null,
+    });
+    ElMessage.success(t('sessions.bannedOk'));
+    await load();
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  } finally {
+    busyId.value = null;
+  }
+}
+
+async function unban(row: SessionRow): Promise<void> {
+  if (!row.deviceKey) return;
+  try {
+    await ElMessageBox.confirm(`${t('sessions.unban')} ${row.deviceKey}?`, t('sessions.unban'), { type: 'warning' });
+  } catch {
+    return;
+  }
+  busyId.value = row.id;
+  try {
+    await gql(`mutation($deviceKey: String!) { unbanDevice(deviceKey: $deviceKey) }`, { deviceKey: row.deviceKey });
+    ElMessage.success(t('sessions.unbannedOk'));
+    await load();
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  } finally {
+    busyId.value = null;
+  }
+}
+
+async function revoke(row: SessionRow): Promise<void> {
+  try {
+    await ElMessageBox.confirm(`${t('sessions.revoke')} ${account(row)}?`, t('sessions.revoke'), { type: 'warning' });
+  } catch {
+    return;
+  }
+  busyId.value = row.id;
+  try {
+    await gql(`mutation($id: ID!) { revokeSession(id: $id) }`, { id: row.id });
+    ElMessage.success(t('sessions.revokedOk'));
+    await load();
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  } finally {
+    busyId.value = null;
+  }
+}
+
+/* ---------------------------- 批量与踢人 ---------------------------- */
+const selectedIds = computed(() => selected.value.map((r) => r.id));
+
+function onGroupChange(g: string | null): void {
+  if (g) void batch('moveSessionsToGroup', { groupId: g });
+}
+
+function onSelectionChange(rows: SessionRow[]): void {
+  selected.value = rows;
+}
+
+async function batch(action: string, extra: Record<string, unknown> = {}): Promise<void> {
+  if (selectedIds.value.length === 0) {
+    ElMessage.warning(t('batch.selectFirst'));
+    return;
+  }
+  try {
+    const data = await gql<{ result: BatchResult }>(
+      `mutation($ids: [ID!]!, $reason: String, $groupId: ID) {
+        result: ${action}(ids: $ids, reason: $reason, groupId: $groupId) { count }
+      }`,
+      { ids: selectedIds.value, reason: null, groupId: null, ...extra },
+    );
+    ElMessage.success(t('batch.done', { n: data.result.count }));
+    selected.value = [];
+    await load();
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  }
+}
+
+async function kickSelected(): Promise<void> {
+  if (selectedIds.value.length === 0) {
+    ElMessage.warning(t('batch.selectFirst'));
+    return;
+  }
+  try {
+    await ElMessageBox.confirm(t('batch.kickConfirm'), t('batch.kickTitle'), {
+      type: 'warning',
+      confirmButtonText: t('batch.kickConfirmBtn'),
+    });
+  } catch {
+    return;
+  }
+  try {
+    const data = await gql<{ kickSessions: KickResult[] }>(
+      `mutation($ids: [ID!]!) { kickSessions(ids: $ids) { id ok reason } }`,
+      { ids: selectedIds.value },
+    );
+    const ok = data.kickSessions.filter((r) => r.ok).length;
+    const failed = data.kickSessions.filter((r) => !r.ok);
+    ElMessage.success(t('batch.kickDone', { n: ok }));
+    if (failed.length > 0) ElMessage.warning(`${failed.length} ${t('batch.kickFailed')}: ${failed[0]?.reason ?? ''}`);
+    await load();
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  }
+}
+
+async function exportSelected(): Promise<void> {
+  if (selectedIds.value.length === 0) {
+    ElMessage.warning(t('batch.selectFirst'));
+    return;
+  }
+  try {
+    const data = await gql<{ result: ExportResult }>(
+      `mutation($ids: [ID!]!) { result: exportSessions(ids: $ids) { json } }`,
+      { ids: selectedIds.value },
+    );
+    const blob = new Blob([data.result.json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'sessions-export.json';
+    a.click();
+    URL.revokeObjectURL(url);
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  }
+}
+
+onMounted(load);
+</script>
+
+<template>
+  <div>
+    <PageHeader :title="t('sessions.title')" :subtitle="t('sessions.hint')">
+      <template #actions>
+        <span class="pill">{{ t('sessions.totalCount', { n: total }) }}</span>
+        <button class="btn" :disabled="loading" @click="load">
+          <el-icon :size="14" :class="{ spin: loading }"><Refresh /></el-icon>
+          {{ t('common.refresh') }}
+        </button>
+      </template>
+    </PageHeader>
+
+    <!-- 批量工具条 -->
+    <div class="card batch-card">
+      <div class="batch-bar">
+        <span class="label">{{ t('batch.title') }} ({{ selectedIds.length }})</span>
+        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="batch('batchBanSessions', { reason: 'batch' })">
+          {{ t('sessions.ban') }}
+        </button>
+        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="batch('batchUnbanSessions')">
+          {{ t('sessions.unban') }}
+        </button>
+        <button class="btn btn--sm btn--danger" :disabled="!selectedIds.length" @click="kickSelected">
+          {{ t('batch.kick') }}
+        </button>
+        <el-select
+          :placeholder="t('batch.moveToGroup')"
+          clearable
+          class="batch-select"
+          @change="onGroupChange"
+        >
+          <el-option v-for="g in userGroups" :key="g.id" :label="g.name" :value="g.id" />
+        </el-select>
+        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="batch('moveSessionsToGroup', { groupId: null })">
+          {{ t('batch.moveOut') }}
+        </button>
+        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="exportSelected">{{ t('batch.export') }}</button>
+      </div>
+    </div>
+
+    <!-- 桌面表格 -->
+    <div v-if="!isMobile" class="card table-card">
+      <el-table :data="rows" @selection-change="onSelectionChange">
+        <el-table-column type="selection" width="44" />
+        <!-- 全部列用 min-width：总和小于容器时按比例铺满，大于容器时出横向滚动条 -->
+        <el-table-column :label="t('sessions.account')" min-width="150">
+          <template #default="{ row }">
+            <div class="acc">
+              <span class="acc-name ellipsis">{{ account(row) }}</span>
+              <span v-if="row.userName && row.accountKey" class="mono muted acc-sub">{{ row.accountKey }}</span>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column :label="t('sessions.deviceKey')" min-width="200">
+          <template #default="{ row }">
+            <button v-if="row.deviceKey" class="key-btn mono ellipsis" :title="t('sessions.copyKey')" @click="copyKey(row)">
+              {{ row.deviceKey }}
+            </button>
+            <span v-else class="muted">{{ t('common.none') }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column :label="t('sessions.source')" min-width="84">
+          <template #default="{ row }"><span class="pill">{{ row.source }}</span></template>
+        </el-table-column>
+        <el-table-column :label="t('sessions.token')" min-width="76">
+          <template #default>
+            <span class="mono muted">***</span>
+          </template>
+        </el-table-column>
+        <el-table-column :label="t('sessions.lastSeen')" min-width="106">
+          <template #default="{ row }">
+            <span class="mono" :title="formatTime(row.lastSeenAt)">{{ formatRelative(row.lastSeenAt) }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column :label="t('sessions.status')" min-width="96">
+          <template #default="{ row }">
+            <span class="pill" :class="statusClass(row)">{{ statusText(row) }}</span>
+            <span v-if="row.banReason" class="mono muted ban-reason ellipsis" :title="row.banReason">
+              {{ row.banReason }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column :label="t('sessions.actions')" min-width="172" align="right">
+          <template #default="{ row }">
+            <el-button
+              v-if="!row.banned"
+              link
+              type="danger"
+              :disabled="!row.deviceKey || busyId === row.id"
+              @click="ban(row)"
+            >
+              {{ t('sessions.ban') }}
+            </el-button>
+            <el-button v-else link type="primary" :disabled="busyId === row.id" @click="unban(row)">
+              {{ t('sessions.unban') }}
+            </el-button>
+            <el-button link :disabled="busyId === row.id" @click="revoke(row)">{{ t('sessions.revoke') }}</el-button>
+          </template>
+        </el-table-column>
+        <template #empty>
+          <div class="empty">{{ t('sessions.empty') }}</div>
+        </template>
+      </el-table>
+    </div>
+
+    <!-- 移动卡片 -->
+    <div v-else class="cards">
+      <div v-if="rows.length === 0 && !loading" class="card card--tight empty">{{ t('sessions.empty') }}</div>
+      <article v-for="row in rows" :key="row.id" class="s-card">
+        <div class="s-head">
+          <span class="s-account ellipsis">{{ account(row) }}</span>
+          <span class="pill" :class="statusClass(row)">{{ statusText(row) }}</span>
+        </div>
+        <div class="s-kv">
+          <span class="label">{{ t('sessions.deviceKey') }}</span>
+          <button v-if="row.deviceKey" class="key-btn mono ellipsis" @click="copyKey(row)">{{ row.deviceKey }}</button>
+          <span v-else class="mono muted">{{ t('common.none') }}</span>
+        </div>
+        <div class="s-kv">
+          <span class="label">{{ t('sessions.source') }}</span>
+          <span class="mono">{{ row.source }}</span>
+        </div>
+        <div class="s-kv">
+          <span class="label">{{ t('sessions.token') }}</span>
+          <span class="mono muted">***</span>
+        </div>
+        <div class="s-kv">
+          <span class="label">{{ t('sessions.lastSeen') }}</span>
+          <span class="mono" :title="formatTime(row.lastSeenAt)">{{ formatRelative(row.lastSeenAt) }}</span>
+        </div>
+        <div v-if="row.banReason" class="s-reason mono">{{ row.banReason }}</div>
+        <div class="s-actions">
+          <button v-if="!row.banned" class="btn btn--sm btn--danger" :disabled="!row.deviceKey" @click="ban(row)">
+            {{ t('sessions.ban') }}
+          </button>
+          <button v-else class="btn btn--sm" @click="unban(row)">{{ t('sessions.unban') }}</button>
+          <button class="btn btn--sm" @click="revoke(row)">{{ t('sessions.revoke') }}</button>
+        </div>
+      </article>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.batch-card {
+  padding: 10px 14px;
+  margin-bottom: 12px;
+}
+.batch-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.batch-select {
+  width: 150px;
+}
+.table-card {
+  padding: 6px 18px 10px;
+  /* 极端窄屏：宁可让卡片横向滚动，也不要把末列裁掉 */
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+.acc {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.acc-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.acc-sub {
+  font-size: 10.5px;
+  margin-top: 2px;
+}
+.key-btn {
+  max-width: 100%;
+  padding: 3px 6px;
+  margin-left: -6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  cursor: pointer;
+  text-align: left;
+}
+.key-btn:hover {
+  background: #f4f6fb;
+  color: var(--accent);
+}
+.ban-reason {
+  display: block;
+  font-size: 10.5px;
+  margin-top: 3px;
+  max-width: 120px;
+}
+.cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.s-card {
+  background: var(--surface);
+  border: 1px solid rgba(15, 23, 42, 0.06);
+  border-radius: 16px;
+  padding: 13px 14px;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
+}
+.s-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.s-account {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.s-kv {
+  display: grid;
+  grid-template-columns: 78px minmax(0, 1fr);
+  gap: 10px;
+  align-items: center;
+  padding: 3px 0;
+}
+.s-kv .mono {
+  font-size: 11.5px;
+  color: var(--ink-2);
+  min-width: 0;
+}
+.s-reason {
+  margin-top: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: #fef3f2;
+  color: #a13a33;
+  font-size: 11px;
+  word-break: break-all;
+}
+.s-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+.spin {
+  animation: spin 0.9s linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+</style>

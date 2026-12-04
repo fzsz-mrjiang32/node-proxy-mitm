@@ -1,0 +1,119 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { tryResolveRepoPath } from '../common/paths';
+
+/** 与 ota.controller.ts 的 OTA 脚本 BASE / sharecode 完全一致 */
+const OTA_BASE = 'https://a1662ff231508e89b.app.workbuddy.host';
+const OTA_QUERY = 'sharecode=IQFSRUZ6T3';
+const CACHE_TTL_MS = 60 * 60 * 1000;
+const DEFAULT_VERSION = '0.4.0';
+
+export interface VersionInfo {
+  current: string;
+  latest: string | null;
+  updateAvailable: boolean;
+  changelog: string;
+  checkedAt: Date | null;
+}
+
+interface RemoteVersion {
+  version?: string;
+  changelog?: string;
+}
+
+/**
+ * 版本信息：current 读本地 version.json，latest 走 OTA 接口，1h 缓存。
+ * 远端失败一律静默返回 null，绝不阻塞控制台。
+ */
+@Injectable()
+export class VersionService {
+  private readonly logger = new Logger(VersionService.name);
+  private cache: { value: RemoteVersion | null; at: number } | null = null;
+  private inflight: Promise<RemoteVersion | null> | null = null;
+
+  private versionFile(): string {
+    return tryResolveRepoPath('version.json') ?? path.resolve(process.cwd(), 'version.json');
+  }
+
+  current(): string {
+    const file = this.versionFile();
+    if (!existsSync(file)) {
+      try {
+        writeFileSync(file, JSON.stringify({ version: DEFAULT_VERSION }, null, 2) + '\n', 'utf8');
+      } catch (e) {
+        this.logger.warn(`创建 version.json 失败: ${String(e)}`);
+      }
+      return DEFAULT_VERSION;
+    }
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8')) as { version?: string };
+      return typeof parsed.version === 'string' && parsed.version.trim() ? parsed.version.trim() : DEFAULT_VERSION;
+    } catch {
+      return DEFAULT_VERSION;
+    }
+  }
+
+  private async fetchLatest(): Promise<RemoteVersion | null> {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4000);
+      let res: Response;
+      try {
+        res = await fetch(`${OTA_BASE}/version?${OTA_QUERY}`, { signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+      if (!res.ok) return null;
+      const data = (await res.json()) as RemoteVersion;
+      return typeof data.version === 'string' && data.version.trim() ? data : null;
+    } catch (e) {
+      this.logger.warn(`检查版本失败: ${String(e)}`);
+      return null;
+    }
+  }
+
+  async latest(): Promise<string | null> {
+    const value = await this.fetchCached();
+    return value?.version ?? null;
+  }
+
+  private fetchCached(): Promise<RemoteVersion | null> {
+    if (this.cache && Date.now() - this.cache.at < CACHE_TTL_MS) return Promise.resolve(this.cache.value);
+    if (this.inflight) return this.inflight;
+    this.inflight = this.fetchLatest()
+      .then((value) => {
+        this.cache = { value, at: Date.now() };
+        return value;
+      })
+      .catch(() => null)
+      .finally(() => {
+        this.inflight = null;
+      });
+    return this.inflight;
+  }
+
+  async info(): Promise<VersionInfo> {
+    const remote = await this.fetchCached();
+    const current = this.current();
+    const latest = remote?.version ?? null;
+    return {
+      current,
+      latest,
+      updateAvailable: !!latest && compareVersions(latest, current) > 0,
+      changelog: typeof remote?.changelog === 'string' ? remote.changelog : '',
+      checkedAt: remote ? new Date() : null,
+    };
+  }
+}
+
+/** 简单语义化版本比较：0.4.1 > 0.4.0；无法解析时按字符串比较 */
+function compareVersions(a: string, b: string): number {
+  const pa = a.split('.').map((x) => Number.parseInt(x, 10) || 0);
+  const pb = b.split('.').map((x) => Number.parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
