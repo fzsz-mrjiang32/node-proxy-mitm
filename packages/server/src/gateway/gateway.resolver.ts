@@ -5,7 +5,7 @@ import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { PrismaService } from '../prisma/prisma.service';
 import { SiteService, normalizePrefix, sitePublicUrls, siteUpstreamDisplay, splitNames } from './site.service';
 import { TlsService, readCertExpiry } from './tls.service';
-import { AcmeService } from './acme.service';
+import { AcmeService, normalizeKeyType } from './acme.service';
 import { CloudflareService } from './cloudflare.service';
 import { IdentityModuleService } from './identity-module.service';
 import { ListenerManager } from './listener.manager';
@@ -45,6 +45,11 @@ function toSiteModel(s: Site): SiteModel {
     identityModuleId: s.identityModuleId,
     extraHeaders: s.extraHeaders,
     isConsole: s.isConsole,
+    blockExploits: s.blockExploits,
+    blockWebsocket: s.blockWebsocket,
+    http2: s.http2,
+    cacheEnabled: s.cacheEnabled,
+    cacheTtl: s.cacheTtl,
     orderNo: s.orderNo,
     note: s.note,
     publicUrls: sitePublicUrls(s),
@@ -236,6 +241,7 @@ export class GatewayResolver {
         expiresAt: r.expiresAt,
         lastError: r.lastError,
         dnsAccountId: r.dnsAccountId,
+        keyType: r.keyType,
         autoRenew: r.autoRenew,
         hasKey: Boolean(r.keyPem),
         daysLeft: daysLeft(r.expiresAt),
@@ -249,15 +255,27 @@ export class GatewayResolver {
     @Args('domain') domain: string,
     @Args('altNames', { nullable: true }) altNames?: string,
     @Args('dnsAccountId', { nullable: true }) dnsAccountId?: string,
+    @Args('keyType', { nullable: true }) keyType?: string,
+    @Args('challenge', { nullable: true }) challenge?: string,
   ): Promise<CertificateModel> {
+    const cleanDomain = domain.trim().toLowerCase();
+    const cleanAlt = String(altNames ?? '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean)
+      .join(',');
+    // 通配符证书只能走 DNS-01（ACME 规范），这里强制纠正，避免前端漏判
+    const wantsWildcard = [cleanDomain, ...cleanAlt.split(',')].some((n) => n.startsWith('*.'));
+    const mode = wantsWildcard ? 'dns-01' : challenge === 'http-01' ? 'http-01' : 'dns-01';
     const row = await this.prisma.certificate.create({
       data: {
-        domain: domain.trim().toLowerCase(),
-        altNames: altNames ?? '',
+        domain: cleanDomain,
+        altNames: cleanAlt,
         provider: 'letsencrypt',
-        challenge: 'dns-01',
+        challenge: mode,
         status: 'pending',
         dnsAccountId: dnsAccountId ?? null,
+        keyType: normalizeKeyType(keyType),
         autoRenew: true,
       },
     });
@@ -271,6 +289,7 @@ export class GatewayResolver {
       expiresAt: null,
       lastError: null,
       dnsAccountId: row.dnsAccountId,
+      keyType: row.keyType,
       autoRenew: true,
       hasKey: false,
       daysLeft: null,
@@ -312,6 +331,7 @@ export class GatewayResolver {
       expiresAt: row.expiresAt,
       lastError: null,
       dnsAccountId: null,
+      keyType: row.keyType,
       autoRenew: false,
       hasKey: true,
       daysLeft: daysLeft(row.expiresAt),
@@ -347,6 +367,7 @@ export class GatewayResolver {
       expiresAt: row.expiresAt ?? readCertExpiry(certPem),
       lastError: null,
       dnsAccountId: null,
+      keyType: row.keyType,
       autoRenew: false,
       hasKey: true,
       daysLeft: daysLeft(row.expiresAt),
@@ -674,8 +695,22 @@ function toSiteData(input: SiteInput): Prisma.SiteUncheckedCreateInput {
     preserveHost: input.preserveHost,
     identityModuleId: input.identityModuleId ?? null,
     extraHeaders: input.extraHeaders ?? '{}',
+    blockExploits: input.blockExploits === true,
+    blockWebsocket: input.blockWebsocket === true,
+    http2: input.http2 !== false,
+    cacheEnabled: input.cacheEnabled === true,
+    cacheTtl: clampCacheTtl(input.cacheTtl),
     orderNo: input.orderNo ?? 100,
     note: input.note ?? null,
   };
+}
+
+/** 缓存 TTL 兜底：1s ~ 1 天，非法值回落到 60s */
+export function clampCacheTtl(raw: number | null | undefined): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return 60;
+  const n = Math.trunc(raw);
+  if (n < 1) return 1;
+  if (n > 86_400) return 86_400;
+  return n;
 }
 

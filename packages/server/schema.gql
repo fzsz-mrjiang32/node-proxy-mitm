@@ -2,10 +2,37 @@
 # THIS FILE WAS AUTOMATICALLY GENERATED (DO NOT MODIFY)
 # ------------------------------------------------------
 
+type AuditLog {
+  action: String!
+  createdAt: DateTime!
+  detail: String!
+  id: ID!
+  operator: String!
+  sourceIp: String
+  target: String
+}
+
+type AuditLogPage {
+  items: [AuditLog!]!
+  total: Int!
+}
+
 type BannedDevice {
   createdAt: DateTime!
   deviceKey: String!
   reason: String
+}
+
+type BannedIp {
+  createdAt: DateTime!
+  expiresAt: DateTime
+  id: ID!
+  ip: String!
+  reason: String
+}
+
+type BatchResult {
+  count: Int!
 }
 
 type Certificate {
@@ -19,6 +46,7 @@ type Certificate {
   expiresAt: DateTime
   hasKey: Boolean!
   id: ID!
+  keyType: String!
   lastError: String
   note: String
   provider: String!
@@ -38,7 +66,9 @@ type Config {
 
 input CreateRuleInput {
   action: String!
+  condition: String
   delayMs: Int
+  dropMode: String
   enabled: Boolean
   matchMethod: String
   matchPath: String!
@@ -46,11 +76,24 @@ input CreateRuleInput {
   mockStatus: Int
   name: String!
   note: String
+  overrideStatus: Int
   priority: Int
+  redirectStatus: Int
+  redirectTo: String
+  responseFile: String
+  responseFileType: String
   rewriteJsonPatch: String
+  rewriteMode: String
   rewritePatch: String
   rewriteReqBody: String
+  rewriteReqHeaders: String
+  rewriteResHeaders: String
+  rewriteSteps: String
+  rewriteVariables: String
+  ruleGroupId: String
   scopeSiteIds: String
+  smartContentType: Boolean
+  userGroupScope: String
 }
 
 """
@@ -70,6 +113,42 @@ type DnsAccount {
   zoneId: String!
 }
 
+type DnsRecord {
+  content: String!
+  id: String!
+  modifiedOn: String
+  name: String!
+  proxied: Boolean!
+  ttl: Int!
+  type: String!
+}
+
+input DnsRecordInput {
+  content: String!
+  id: String
+  name: String!
+  proxied: Boolean
+  ttl: Int
+  type: String!
+}
+
+type DnsZone {
+  id: String!
+  name: String!
+  status: String!
+}
+
+type ExportResult {
+  json: String!
+}
+
+type HourlyBucket {
+  hour: String!
+  matched: Int!
+  p95: Float!
+  total: Int!
+}
+
 type IdentityModule {
   config: String!
   createdAt: DateTime!
@@ -81,42 +160,100 @@ type IdentityModule {
   siteIds: [String!]!
 }
 
+type IpIdentity {
+  accountKey: String
+  banExpiresAt: DateTime
+  banned: Boolean!
+  count: Int!
+  geo: String!
+  ip: String!
+  lastSeen: DateTime!
+  userName: String
+}
+
+type JsonSample {
+  body: String
+  capturedAt: DateTime
+  contentType: String
+  ok: Boolean!
+  trafficId: ID
+}
+
+input JsonStepInput {
+  jsonSample: String!
+  path: String!
+  value: String
+  valueMode: String = "literal"
+}
+
+type KickResult {
+  id: ID!
+  ok: Boolean!
+  reason: String
+}
+
 type Mutation {
+  appendRewriteStep(mode: String = "append", ruleId: ID!, step: String!): Boolean!
   banDevice(deviceKey: String!, reason: String): Boolean!
+  banIp(expiresAt: DateTime, ip: String!, reason: String): BannedIp!
   banSession(id: ID!, reason: String): Boolean!
-  createCertificate(altNames: String, dnsAccountId: String, domain: String!): Certificate!
+  batchBanSessions(ids: [ID!]!, reason: String): BatchResult!
+  batchDeleteRules(ids: [ID!]!): BatchResult!
+  batchSetPriority(ids: [ID!]!, start: Int!, step: Int!): BatchResult!
+  batchToggleRules(enabled: Boolean!, ids: [ID!]!): BatchResult!
+  batchUnbanSessions(ids: [ID!]!): BatchResult!
+  createCertificate(altNames: String, challenge: String, dnsAccountId: String, domain: String!, keyType: String): Certificate!
   createIdentityModule(config: String, kind: String!, name: String!, note: String): IdentityModule!
   createRule(input: CreateRuleInput!): Rule!
   createRuleFromTraffic(action: String!, id: ID!): Rule!
+  createRuleGroup(name: String!): RuleGroup!
   createSelfSignedCert(altNames: String, domain: String!): Certificate!
   createSite(input: SiteInput!): Site!
   createSiteFromDomain(dnsAccountId: String, domain: String!, issueCert: Boolean, listenPort: Int, protocols: String, sourcePath: String, targetHost: String!, targetPath: String, targetPort: Int!, targetScheme: String, tlsPort: Int): Site!
+  createUserGroup(name: String!): UserGroup!
   deleteCertificate(id: ID!): Boolean!
   deleteDnsAccount(id: ID!): Boolean!
+  deleteDnsRecord(accountId: String!, recordId: String!, zoneId: String!): Boolean!
   deleteIdentityModule(id: ID!): Boolean!
   deleteRule(id: ID!): Boolean!
+  deleteRuleGroup(id: ID!): Boolean!
   deleteSite(id: ID!): Boolean!
+  deleteUserGroup(id: ID!): Boolean!
   detectPublicIp: String!
+  disableWafPreset(key: String!): Int!
+  enableWafPreset(key: String!): Int!
+  exportRules(ids: [ID!]!): ExportResult!
+  exportSessions(ids: [ID!]!): ExportResult!
+  generateRewriteStep(input: JsonStepInput!): StepPreview!
   issueCertificate(id: ID!, staging: Boolean): String!
+  kickSessions(ids: [ID!]!): [KickResult!]!
+  moveRulesToGroup(groupId: ID, ids: [ID!]!): BatchResult!
+  moveSessionsToGroup(groupId: ID, ids: [ID!]!): BatchResult!
+  previewRewrite(jsonSample: String!, ruleId: ID!): RewritePreview!
+  renameRuleGroup(id: ID!, name: String!): RuleGroup!
+  renameUserGroup(id: ID!, name: String!): UserGroup!
   reorderRules(items: [PriorityInput!]!): Boolean!
   restartGateway: String!
   revokeSession(id: ID!): Boolean!
-  saveDnsAccount(apiToken: String, autoDns: Boolean, id: String, name: String, publicIp: String, zoneId: String): DnsAccount!
+  saveDnsAccount(apiToken: String, autoDns: Boolean, domain: String, id: String, name: String, publicIp: String, zoneId: String): DnsAccount!
   savePluginConfig(config: String!, id: ID!): [Plugin!]!
   saveProcessConfig(consoleEnabled: Boolean, consolePath: String, consolePort: Int): String!
   saveRuntimeConfig(defaultProxy: Boolean, theme: String, upstreamBase: String): String!
   setIdentityModuleScope(id: ID!, siteIds: [String!]!): Boolean!
+  setRulesUserGroupScope(ids: [ID!]!, scope: String!): BatchResult!
   testDnsToken(apiToken: String!): [String!]!
   togglePlugin(enabled: Boolean!, id: ID!): [Plugin!]!
   toggleRule(enabled: Boolean!, id: ID!): Rule!
   toggleSite(enabled: Boolean!, id: ID!): Site!
   unbanDevice(deviceKey: String!): Boolean!
+  unbanIp(ip: String!): Boolean!
   unbanSession(id: ID!): Boolean!
   updateConfig(input: UpdateConfigInput!): Config!
   updateIdentityModule(config: String, enabled: Boolean, id: ID!, kind: String, name: String, note: String): IdentityModule!
   updateRule(input: UpdateRuleInput!): Rule!
   updateSite(id: ID!, input: SiteInput!): Site!
   uploadCertificate(altNames: String, certPem: String!, domain: String!, keyPem: String!): Certificate!
+  upsertDnsRecord(accountId: String!, input: DnsRecordInput!, zoneId: String!): DnsRecord!
 }
 
 type PathCount {
@@ -150,25 +287,46 @@ input PriorityInput {
 }
 
 type Query {
+  auditLogs(limit: Int, offset: Int): AuditLogPage!
   bannedDevices: [BannedDevice!]!
+  bannedIps: [BannedIp!]!
   certificates: [Certificate!]!
   config: Config!
   dnsAccounts: [DnsAccount!]!
+  dnsRecords(accountId: String!, zoneId: String!): [DnsRecord!]!
+  dnsZones(accountId: String!): [DnsZone!]!
   identityModules: [IdentityModule!]!
+  ipIdentities(keyword: String, onlyBound: Boolean, range: String, take: Int): [IpIdentity!]!
   plugins: [Plugin!]!
   ports: [PortStatus!]!
+  ruleGroups: [RuleGroup!]!
+  ruleJsonSample(pathContains: String, ruleId: ID!): JsonSample!
   rules: [Rule!]!
   sessions(limit: Int, offset: Int): SessionPage!
   sites: [Site!]!
   stats(range: Int): Stats!
   traffic(filter: TrafficFilterInput): TrafficPage!
   trafficNear(id: ID!, radius: Int): TrafficPage!
+  trafficUserOptions(search: String): [String!]!
+  userGroups: [UserGroup!]!
+  versionInfo: VersionInfo!
+  wafPresets: [WafPresetInfo!]!
+}
+
+type RewritePreview {
+  after: String
+  before: String
+  error: String
+  ok: Boolean!
+  stepsApplied: Int
 }
 
 type Rule {
   action: String!
+  condition: String!
   createdAt: DateTime!
   delayMs: Int
+  dropMode: String!
   enabled: Boolean!
   id: ID!
   matchMethod: String
@@ -177,12 +335,31 @@ type Rule {
   mockStatus: Int
   name: String!
   note: String
+  overrideStatus: Int
   priority: Int!
+  redirectStatus: Int!
+  redirectTo: String
+  responseFile: String
+  responseFileType: String
   rewriteJsonPatch: String
+  rewriteMode: String!
   rewritePatch: String
   rewriteReqBody: String
+  rewriteReqHeaders: String
+  rewriteResHeaders: String
+  rewriteSteps: String
+  rewriteVariables: String
+  ruleGroupId: String
   scopeSiteIds: String
+  smartContentType: Boolean!
   updatedAt: DateTime!
+  userGroupScope: String!
+}
+
+type RuleGroup {
+  createdAt: DateTime!
+  id: ID!
+  name: String!
 }
 
 type Session {
@@ -196,6 +373,7 @@ type Session {
   lastSeenAt: DateTime!
   source: String!
   token: String
+  userGroupId: String
   userName: String
 }
 
@@ -206,10 +384,15 @@ type SessionPage {
 }
 
 type Site {
+  blockExploits: Boolean!
+  blockWebsocket: Boolean!
+  cacheEnabled: Boolean!
+  cacheTtl: Int!
   certificateId: String
   createdAt: DateTime!
   enabled: Boolean!
   extraHeaders: String!
+  http2: Boolean!
   id: ID!
   identityModuleId: String
   isConsole: Boolean!
@@ -234,9 +417,14 @@ type Site {
 
 input SiteInput {
   autoCert: Boolean
+  blockExploits: Boolean
+  blockWebsocket: Boolean
+  cacheEnabled: Boolean
+  cacheTtl: Int
   certificateId: String
   enabled: Boolean!
   extraHeaders: String
+  http2: Boolean
   identityModuleId: String
   listenPort: Int!
   name: String!
@@ -257,9 +445,16 @@ input SiteInput {
 type Stats {
   avgDurationMs: Float!
   errorRate: Float!
+  errorRateReady: Boolean!
+  hourly: [HourlyBucket!]!
   matched: Int!
+  p50: Float!
+  p95: Float!
+  p99: Float!
   rangeHours: Int!
+  reqPerSec: Float!
   series: [StatsBucket!]!
+  statusBuckets: StatusBuckets!
   topPaths: [PathCount!]!
   total: Int!
 }
@@ -268,6 +463,20 @@ type StatsBucket {
   hour: DateTime!
   matched: Int!
   total: Int!
+}
+
+type StatusBuckets {
+  s2xx: Int!
+  s3xx: Int!
+  s4xx: Int!
+  s5xx: Int!
+}
+
+type StepPreview {
+  error: String
+  ok: Boolean!
+  patched: String
+  step: String
 }
 
 input TrafficFilterInput {
@@ -281,12 +490,14 @@ input TrafficFilterInput {
   status: Int
   to: DateTime
   userName: String
+  userNames: [String!]
 }
 
 type TrafficLog {
   accountKey: String
   bodyIsBinary: Boolean!
   clientIp: String
+  clientIpGeo: String!
   contentType: String
   deviceKey: String
   durationMs: Int!
@@ -341,7 +552,9 @@ input UpdateConfigInput {
 
 input UpdateRuleInput {
   action: String
+  condition: String
   delayMs: Int
+  dropMode: String
   enabled: Boolean
   id: ID!
   matchMethod: String
@@ -350,9 +563,44 @@ input UpdateRuleInput {
   mockStatus: Int
   name: String
   note: String
+  overrideStatus: Int
   priority: Int
+  redirectStatus: Int
+  redirectTo: String
+  responseFile: String
+  responseFileType: String
   rewriteJsonPatch: String
+  rewriteMode: String
   rewritePatch: String
   rewriteReqBody: String
+  rewriteReqHeaders: String
+  rewriteResHeaders: String
+  rewriteSteps: String
+  rewriteVariables: String
+  ruleGroupId: String
   scopeSiteIds: String
+  smartContentType: Boolean
+  userGroupScope: String
+}
+
+type UserGroup {
+  createdAt: DateTime!
+  id: ID!
+  name: String!
+}
+
+type VersionInfo {
+  changelog: String!
+  checkedAt: DateTime
+  current: String!
+  latest: String
+  updateAvailable: Boolean!
+}
+
+type WafPresetInfo {
+  description: String!
+  enabled: Boolean!
+  key: String!
+  name: String!
+  ruleCount: Int!
 }

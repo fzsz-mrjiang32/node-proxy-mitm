@@ -18,13 +18,19 @@ import { RawController } from './traffic/raw.controller';
 import { ToolsController } from './tools/tools.controller';
 import { OtaController } from './ota/ota.controller';
 import { ReplayController } from './replay/replay.controller';
+import { EventsController } from './events/events.controller';
 import { RulesResolver } from './graphql/rules.resolver';
+import { RewriteToolResolver } from './graphql/rewrite-tool.resolver';
 import { TrafficResolver } from './graphql/traffic.resolver';
 import { SessionsResolver } from './graphql/sessions.resolver';
 import { ConfigResolver } from './graphql/config.resolver';
 import { RuleGroupResolver } from './graphql/rule-group.resolver';
 import { AuditResolver } from './graphql/audit.resolver';
 import { KickResolver } from './graphql/kick.resolver';
+import { WafResolver } from './graphql/waf.resolver';
+import { IpIdentityResolver } from './graphql/ip-identity.resolver';
+import { DnsResolver } from './graphql/dns.resolver';
+import { IpIdentityService } from './traffic/ip-identity.service';
 
 import { SiteService } from './gateway/site.service';
 import { TlsService } from './gateway/tls.service';
@@ -37,6 +43,8 @@ import { SystemService } from './gateway/system.service';
 import { GatewayResolver } from './gateway/gateway.resolver';
 import { PluginService } from './plugins/plugin.service';
 import { RuleGroupService } from './rules/rule-group.service';
+import { AssetService } from './rules/asset.service';
+import { AssetController } from './rules/asset.controller';
 import { UserGroupService } from './traffic/user-group.service';
 import { BannedIpService } from './traffic/banned-ip.service';
 import { KickService } from './kick/kick.service';
@@ -61,7 +69,7 @@ const CONSOLE_PATH = normalizeConsolePath(process.env.CONSOLE_PATH);
     PrismaModule,
     AuthModule,
   ],
-  controllers: [RawController, ToolsController, OtaController, ReplayController],
+  controllers: [RawController, ToolsController, OtaController, ReplayController, EventsController, AssetController],
   providers: [
     ProtocolService,
     AppConfigService,
@@ -71,8 +79,11 @@ const CONSOLE_PATH = normalizeConsolePath(process.env.CONSOLE_PATH);
     BannedService,
     IdentityService,
     RuleGroupService,
+    AssetService,
     UserGroupService,
     BannedIpService,
+    // IP 身份视图（聚合 + 绑定 + 封禁，最多 4 条查询）
+    IpIdentityService,
     KickService,
     VersionService,
     AuditService,
@@ -89,12 +100,18 @@ const CONSOLE_PATH = normalizeConsolePath(process.env.CONSOLE_PATH);
     PluginService,
     // ---- GraphQL ----
     RulesResolver,
+    RewriteToolResolver,
     TrafficResolver,
     SessionsResolver,
     ConfigResolver,
     RuleGroupResolver,
     AuditResolver,
     KickResolver,
+    // WAF 预设组：把预设展开成普通 block 规则，规则页可继续微调
+    WafResolver,
+    // IP 身份页 / DNS 页
+    IpIdentityResolver,
+    DnsResolver,
     GatewayResolver,
   ],
 })

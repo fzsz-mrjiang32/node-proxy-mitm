@@ -4,10 +4,16 @@ import type { Prisma, Rule } from '@prisma/client';
 import { RulesService } from '../rules/rules.service';
 import { TrafficService } from '../traffic/traffic.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { validateCondition } from '../common/rewrite/conditions';
+import { hasControlChar } from '../common/text-guard';
 import { BatchResultModel, CreateRuleInput, ExportResultModel, RuleModel, UpdateRuleInput } from './types';
 
 /** 二进制响应无法直接当 mockBody，退回一个标准成功信封 */
 const DEFAULT_MOCK_BODY = JSON.stringify({ status: 200, msg: 'success', data: null });
+/** redirect 只接受这四个状态码，其余落 302 */
+const REDIRECT_STATUSES = new Set([301, 302, 307, 308]);
+/** 条件 DSL 文本上限，防止把库当草稿纸 */
+const MAX_CONDITION_TEXT = 8 * 1024;
 
 @InputType()
 export class PriorityInput {
@@ -39,9 +45,67 @@ export function toRuleModel(r: Rule): RuleModel {
     rewriteVariables: r.rewriteVariables ?? '{}',
     ruleGroupId: r.ruleGroupId ?? null,
     userGroupScope: r.userGroupScope ?? '',
+    dropMode: r.dropMode ?? 'silent',
+    redirectTo: r.redirectTo ?? null,
+    redirectStatus: r.redirectStatus ?? 302,
+    overrideStatus: r.overrideStatus ?? null,
+    condition: r.condition ?? '',
+    responseFile: r.responseFile ?? null,
+    responseFileType: r.responseFileType ?? null,
+    smartContentType: r.smartContentType ?? true,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
   };
+}
+
+/** dropMode 只允许 silent / reset，其余按 silent */
+function normalizeDropMode(raw: string | null | undefined): string {
+  const text = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return text === 'reset' ? 'reset' : 'silent';
+}
+
+/** redirectStatus 只允许 301/302/307/308，其余落 302 */
+function normalizeRedirectStatus(raw: number | null | undefined): number {
+  const n = Number(raw);
+  return REDIRECT_STATUSES.has(n) ? n : 302;
+}
+
+/**
+ * 条件 DSL 落库前的归一化：空 → ''；非法 JSON / 超限 / 白名单不通过 → 400。
+ * 这里是唯一"拒绝坏条件"的地方，运行期一律 fail-open。
+ */
+function normalizeCondition(raw: string | null | undefined): string {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!text) return '';
+  if (text.length > MAX_CONDITION_TEXT) {
+    throw new BadRequestException({ status: 400, msg: 'condition 过长', data: null });
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text) as unknown;
+  } catch {
+    throw new BadRequestException({ status: 400, msg: 'condition 不是合法 JSON', data: null });
+  }
+  const checked = validateCondition(parsed);
+  if (!checked.ok) {
+    throw new BadRequestException({ status: 400, msg: `condition 非法: ${checked.error}`, data: null });
+  }
+  return JSON.stringify(parsed);
+}
+
+/** 响应文件名（只存服务端生成的 cuid.ext，非法形状直接置空） */
+function normalizeAssetName(raw: string | null | undefined): string | null {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!text) return null;
+  return /^[a-z0-9]{20,40}\.[a-z0-9]{1,8}$/i.test(text) ? text : null;
+}
+
+/** 响应文件 content-type：只做粗略合法性检查（不含控制字符、长度可控） */
+function normalizeContentType(raw: string | null | undefined): string | null {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!text) return null;
+  if (text.length > 128 || hasControlChar(text)) return null;
+  return text;
 }
 
 /** 校验并返回 JSON 文本（SQLite 无 Json 类型，统一以 TEXT 落库） */
@@ -132,6 +196,14 @@ export class RulesResolver {
       rewriteVariables: normalizeJsonObject(input.rewriteVariables, 'rewriteVariables', '{}'),
       ruleGroupId: input.ruleGroupId ?? null,
       userGroupScope: input.userGroupScope ?? '',
+      dropMode: normalizeDropMode(input.dropMode),
+      redirectTo: input.redirectTo ?? null,
+      redirectStatus: normalizeRedirectStatus(input.redirectStatus),
+      overrideStatus: input.overrideStatus ?? null,
+      condition: normalizeCondition(input.condition),
+      responseFile: normalizeAssetName(input.responseFile),
+      responseFileType: normalizeContentType(input.responseFileType),
+      smartContentType: input.smartContentType ?? true,
     } as Prisma.RuleCreateInput);
     return toRuleModel(rule);
   }
@@ -168,6 +240,14 @@ export class RulesResolver {
     }
     if (input.ruleGroupId !== undefined) data.ruleGroupId = input.ruleGroupId;
     if (input.userGroupScope !== undefined) data.userGroupScope = input.userGroupScope;
+    if (input.dropMode !== undefined) data.dropMode = normalizeDropMode(input.dropMode);
+    if (input.redirectTo !== undefined) data.redirectTo = input.redirectTo ?? null;
+    if (input.redirectStatus !== undefined) data.redirectStatus = normalizeRedirectStatus(input.redirectStatus);
+    if (input.overrideStatus !== undefined) data.overrideStatus = input.overrideStatus ?? null;
+    if (input.condition !== undefined) data.condition = normalizeCondition(input.condition);
+    if (input.responseFile !== undefined) data.responseFile = normalizeAssetName(input.responseFile);
+    if (input.responseFileType !== undefined) data.responseFileType = normalizeContentType(input.responseFileType);
+    if (input.smartContentType !== undefined) data.smartContentType = input.smartContentType ?? true;
     const rule = await this.rulesService.update(input.id, data);
     return toRuleModel(rule);
   }

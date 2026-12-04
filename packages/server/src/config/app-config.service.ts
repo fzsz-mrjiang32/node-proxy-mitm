@@ -1,5 +1,31 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import { PrismaService } from '../prisma/prisma.service';
+
+/**
+ * 数据目录（存规则响应文件、临时产物等）。
+ * 优先 DATA_DIR 环境变量；否则按「容器 / 仓库根 / 单包目录」三种形态猜测。
+ * 不抛错：目录不存在时返回最可能的默认值，由调用方 mkdirSync 创建。
+ */
+export function resolveDataDir(): string {
+  const fromEnv = typeof process.env.DATA_DIR === 'string' ? process.env.DATA_DIR.trim() : '';
+  if (fromEnv) return path.resolve(fromEnv);
+  const candidates = [
+    // 容器：cwd=/app
+    path.resolve(process.cwd(), 'data'),
+    // 仓库根启动
+    path.resolve(process.cwd(), 'packages/server/data'),
+    // src|dist/config -> packages/server/data
+    path.resolve(__dirname, '..', '..', 'data'),
+    // 单目录部署：dist/src/config -> 项目根
+    path.resolve(__dirname, '..', '..', '..', 'data'),
+  ];
+  for (const dir of candidates) {
+    if (existsSync(dir)) return dir;
+  }
+  return candidates[2];
+}
 
 export interface AppConfigView {
   upstreamBase: string;
@@ -38,6 +64,11 @@ export class AppConfigService implements OnModuleInit {
 
   async onModuleInit(): Promise<void> {
     await this.ensureInitialized();
+  }
+
+  /** 数据目录（DATA_DIR 优先，缺省 packages/server/data） */
+  dataDir(): string {
+    return resolveDataDir();
   }
 
   private envConfig(): AppConfigView {

@@ -45,6 +45,16 @@ model Site {
   extraHeaders String @default("{}")
   /// 是否为主控台入口
   isConsole Boolean @default(false)
+  /// 网络选项：拦截常见漏洞探测路径（.git/.env/wp-admin 等）
+  blockExploits Boolean @default(false)
+  /// 网络选项：拒绝该端口上的 WebSocket 升级请求
+  blockWebsocket Boolean @default(false)
+  /// 网络选项：启用 HTTP/2（当前运行时未启用，字段仅存储 + 下发）
+  http2 Boolean @default(true)
+  /// 网络选项：启用响应缓存（仅 GET + 200 + 无 set-cookie）
+  cacheEnabled Boolean @default(false)
+  /// 响应缓存 TTL（秒）
+  cacheTtl Int @default(60)
   /// 排序，仅影响展示
   orderNo   Int     @default(100)
   note      String?
@@ -74,6 +84,8 @@ model Certificate {
   lastError String?
   /// 签发时使用的 DNS 账号（CF）
   dnsAccountId String?
+  /// 私钥类型：ec-256 | ec-384 | rsa-2048
+  keyType String @default("ec-256")
   autoRenew Boolean @default(true)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -148,6 +160,22 @@ model Rule {
   ruleGroupId String?
   /// 用户组作用域：include/exclude + id 列表（JSON 文本）
   userGroupScope String @default("")
+  /// drop 动作的断开方式：silent=直接 destroy｜reset=RST 复位后关闭
+  dropMode        String  @default("silent")
+  /// redirect 动作的目标（支持 {{var}} 模板；只允许 http/https 绝对地址或 / 开头相对路径）
+  redirectTo      String?
+  /// redirect 动作的状态码，仅允许 301/302/307/308，其余按 302 处理
+  redirectStatus  Int     @default(302)
+  /// 响应状态码覆盖（任意动作均可携带），null=不改写
+  overrideStatus  Int?
+  /// 条件 DSL JSON 文本，''=恒真
+  condition       String  @default("")
+  /// 响应文件资产名（rule-assets 目录下的 cuid.ext，由服务端生成）
+  responseFile    String?
+  /// 响应文件声明的 content-type（smartContentType=false 时生效）
+  responseFileType String?
+  /// 响应文件是否按扩展名智能推断 content-type
+  smartContentType Boolean @default(true)
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 }

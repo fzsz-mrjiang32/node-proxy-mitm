@@ -51,7 +51,30 @@ export class ConfigResolver {
 
   @Query(() => StatsModel)
   async stats(@Args('range', { type: () => Int, nullable: true }) range?: number): Promise<StatsModel> {
-    return this.trafficService.stats(range ?? 24);
+    const s = await this.trafficService.stats(range ?? 24);
+    // 显式映射：Service 的返回结构不直接暴露给 GraphQL Schema，
+    // 以后 Service 内部字段调整（例如新增内部诊断字段）不会破坏对外的 GraphQL 契约。
+    return {
+      rangeHours: s.rangeHours,
+      total: s.total,
+      matched: s.matched,
+      avgDurationMs: s.avgDurationMs,
+      errorRate: s.errorRate,
+      errorRateReady: s.errorRateReady,
+      p50: s.p50,
+      p95: s.p95,
+      p99: s.p99,
+      reqPerSec: s.reqPerSec,
+      statusBuckets: {
+        s2xx: s.statusBuckets.s2xx,
+        s3xx: s.statusBuckets.s3xx,
+        s4xx: s.statusBuckets.s4xx,
+        s5xx: s.statusBuckets.s5xx,
+      },
+      series: s.series,
+      hourly: s.hourly,
+      topPaths: s.topPaths,
+    };
   }
 
   @Query(() => VersionInfoModel)

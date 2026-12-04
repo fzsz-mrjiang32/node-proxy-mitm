@@ -1,5 +1,6 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { generateKeyPairSync } from 'node:crypto';
 import path from 'node:path';
 import type { Certificate, DnsAccount } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -13,7 +14,11 @@ interface AcmeModule {
   };
   crypto: {
     createPrivateKey: () => Promise<string | Buffer>;
-    createCsr: (opts: Record<string, unknown>) => Promise<[string | Buffer, string | Buffer]>;
+    /** 第二个参数是预生成的私钥 PEM（用来控制 ec / rsa） */
+    createCsr: (
+      opts: Record<string, unknown>,
+      keyPem?: string | Buffer,
+    ) => Promise<[string | Buffer, string | Buffer]>;
   };
   directory: { letsencrypt: { production: string; staging: string }; buypass: { production: string } };
 }
@@ -158,6 +163,11 @@ export class AcmeService implements OnModuleInit {
       .filter(Boolean);
     const allNames = [domain, ...altNames];
 
+    // 通配符证书只能走 DNS-01（ACME 规范），没有 Cloudflare 账号时直接给出明确错误
+    if (!account && allNames.some((n) => n.startsWith('*.'))) {
+      throw new Error('通配符证书必须使用 DNS-01 验证，请先配置 Cloudflare 账号');
+    }
+
     // 1) 有 CF 账号时：顺手把 A 记录指向本机（用户要求"配了 CF 就顺手分配域名"）
     let zoneId = '';
     if (account) {
@@ -179,10 +189,16 @@ export class AcmeService implements OnModuleInit {
     await client.createAccount({ termsOfServiceAgreed: true });
 
     // acme-client 返回 [私钥 PEM, CSR PEM]
-    const [certKeyPem, csr] = await acme.crypto.createCsr({
-      commonName: domain,
-      altNames: allNames,
-    });
+    // 私钥类型由证书的 keyType 决定（默认 ec-256）：先把私钥生成好再交给 createCsr，
+    // 这样既复用了 acme-client 的 CSR 封装，又能控制密钥算法。
+    const keyType = normalizeKeyType(cert.keyType);
+    const [certKeyPem, csr] = await acme.crypto.createCsr(
+      {
+        commonName: domain,
+        altNames: allNames,
+      },
+      generatePrivateKeyPem(keyType),
+    );
 
     const created: Array<{ zoneId: string; id: string }> = [];
     const httpTokens: string[] = [];
@@ -220,7 +236,7 @@ export class AcmeService implements OnModuleInit {
           return;
         }
         for (const rec of created.splice(0)) {
-          if (account) await this.cf.deleteRecord(account.apiToken, rec.zoneId, rec.id);
+          if (account) await this.cf.deleteRecordQuiet(account.apiToken, rec.zoneId, rec.id);
         }
       },
     });
@@ -265,6 +281,41 @@ export class AcmeService implements OnModuleInit {
     if (due.length > 0) this.logger.log(`续期扫描：${due.length} 张待处理，成功 ${n} 张`);
     return n;
   }
+}
+
+/** 支持的私钥类型（与前端下拉一致） */
+export const KEY_TYPES = ['ec-256', 'ec-384', 'rsa-2048'] as const;
+export type KeyType = (typeof KEY_TYPES)[number];
+
+/** 归一化 keyType：未知值回落到默认 ec-256 */
+export function normalizeKeyType(raw: string | null | undefined): KeyType {
+  const t = String(raw ?? '').trim().toLowerCase();
+  return (KEY_TYPES as readonly string[]).includes(t) ? (t as KeyType) : 'ec-256';
+}
+
+/**
+ * 按 keyType 生成私钥 PEM。
+ * ec 走 namedCurve（P-256 / P-384），rsa 固定 2048 位——只影响密钥算法与长度，
+ * 不改动 acme-client 的 CSR 组装与签名流程。
+ */
+export function generatePrivateKeyPem(keyType: string): string {
+  const type = normalizeKeyType(keyType);
+  const privateKeyEncoding = { type: 'pkcs8', format: 'pem' } as const;
+  const publicKeyEncoding = { type: 'spki', format: 'pem' } as const;
+  if (type === 'rsa-2048') {
+    const { privateKey } = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      privateKeyEncoding,
+      publicKeyEncoding,
+    });
+    return String(privateKey);
+  }
+  const { privateKey } = generateKeyPairSync('ec', {
+    namedCurve: type === 'ec-384' ? 'P-384' : 'P-256',
+    privateKeyEncoding,
+    publicKeyEncoding,
+  });
+  return String(privateKey);
 }
 
 /** 把 acme-client 返回的 "cert + key" 拼接 PEM 拆开 */

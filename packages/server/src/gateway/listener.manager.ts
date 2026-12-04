@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
-import { createServer as createHttpServer, type RequestListener, type Server } from 'node:http';
+import { createServer as createHttpServer, type IncomingMessage, type RequestListener, type Server } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
+import type { Duplex } from 'node:stream';
 import type { Site } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { SiteService, siteUsesTlsOn } from './site.service';
@@ -45,6 +46,8 @@ export class ListenerManager implements OnModuleDestroy {
   private wiring: ListenerWiring | null = null;
   private syncing = false;
   private pending = false;
+  /** HTTP/2 只存不生效，提示一次即可，避免每次 sync 刷日志 */
+  private http2Warned = false;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -171,6 +174,12 @@ export class ListenerManager implements OnModuleDestroy {
     };
     this.statuses.set(port, status);
 
+    // WebSocket 升级：本站点未实现 WS 代理，一律断开连接。
+    // 站点开启 blockWebsocket 时额外打一条 warn，便于运维知道「是策略拦的」。
+    server.on('upgrade', (req: IncomingMessage, socket: Duplex) => {
+      void this.handleUpgrade(port, req, socket);
+    });
+
     await new Promise<void>((resolve) => {
       let settled = false;
       const done = (): void => {
@@ -197,6 +206,51 @@ export class ListenerManager implements OnModuleDestroy {
 
     if (status.listening) this.servers.set(port, server);
     else server.close();
+  }
+
+  /**
+   * WebSocket 升级处理。
+   *
+   * 当前网关不实现 WS 反向代理（没有 upstream upgrade 通道），
+   * 所以升级请求一律断开；站点开启「阻止 WebSocket」时打 warn 便于区分是策略拦截
+   * 还是"本来就不支持"。判定异常也按断开处理，绝不把 socket 悬在那里。
+   */
+  private async handleUpgrade(port: number, req: IncomingMessage, socket: Duplex): Promise<void> {
+    const urlPath = (req.url ?? '/').split('?')[0];
+    try {
+      const hit = await this.sites.resolve(port, req.headers.host, urlPath);
+      if (hit?.site.blockWebsocket) {
+        this.logger.warn(
+          `站点「${hit.site.name}」已开启阻止 WebSocket，断开升级请求 ${String(req.headers.host ?? '')}${urlPath}`,
+        );
+      } else {
+        this.logger.debug(`WebSocket 升级请求无代理实现，已断开 ${String(req.headers.host ?? '')}${urlPath}`);
+      }
+    } catch (e) {
+      this.logger.warn(`WebSocket 升级判定失败，按断开处理: ${String(e)}`);
+    } finally {
+      try {
+        socket.destroy();
+      } catch {
+        /* 忽略 */
+      }
+    }
+  }
+
+  /**
+   * HTTP/2 只做存储：运行时仍是 https.createServer（HTTP/1.1）。
+   * 改造为 http2.createSecureServer 会影响 setSecureContext 证书热更新与控制台共用端口的分发，
+   * 风险高于收益，因此这里只提示一次。
+   */
+  private warnHttp2Unsupported(byPort: Map<number, Site[]>): void {
+    if (this.http2Warned) return;
+    let count = 0;
+    for (const sites of byPort.values()) {
+      for (const site of sites) if (site.http2) count += 1;
+    }
+    if (count === 0) return;
+    this.http2Warned = true;
+    this.logger.warn(`HTTP/2 配置已保存（${count} 个站点），当前运行时未启用，仍以 HTTP/1.1 + TLS 提供服务`);
   }
 
   private closePort(port: number): void {
@@ -250,6 +304,7 @@ export class ListenerManager implements OnModuleDestroy {
       );
       if (bindings.some((b) => b.tls)) tlsPorts.add(port);
     }
+    this.warnHttp2Unsupported(byPort);
 
     const desired = new Set<number>([w.mainPort, ...byPort.keys()]);
     if (w.httpsPort && w.httpsPort > 0) desired.add(w.httpsPort);

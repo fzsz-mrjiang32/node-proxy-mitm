@@ -22,6 +22,16 @@ export class SiteModel {
   @Field(() => String, { nullable: true }) identityModuleId?: string | null;
   @Field() extraHeaders!: string;
   @Field() isConsole!: boolean;
+  /** 网络选项：拦截常见漏洞探测路径 */
+  @Field() blockExploits!: boolean;
+  /** 网络选项：拒绝 WebSocket 升级 */
+  @Field() blockWebsocket!: boolean;
+  /** 网络选项：HTTP/2（当前运行时未启用，仅存储） */
+  @Field() http2!: boolean;
+  /** 网络选项：响应缓存 */
+  @Field() cacheEnabled!: boolean;
+  /** 响应缓存 TTL（秒） */
+  @Field(() => Int) cacheTtl!: number;
   @Field(() => Int) orderNo!: number;
   @Field(() => String, { nullable: true }) note?: string | null;
   /** 计算字段：对外可访问地址 */
@@ -43,6 +53,8 @@ export class CertificateModel {
   @Field(() => Date, { nullable: true }) expiresAt?: Date | null;
   @Field(() => String, { nullable: true }) lastError?: string | null;
   @Field(() => String, { nullable: true }) dnsAccountId?: string | null;
+  /** 私钥类型：ec-256 | ec-384 | rsa-2048 */
+  @Field() keyType!: string;
   @Field() autoRenew!: boolean;
   @Field() hasKey!: boolean;
   @Field(() => Int, { nullable: true }) daysLeft?: number | null;
@@ -120,6 +132,12 @@ export class SiteInput {
   @Field() preserveHost!: boolean;
   @Field(() => String, { nullable: true }) identityModuleId?: string | null;
   @Field(() => String, { nullable: true }) extraHeaders?: string;
+  /** 网络选项；不传表示沿用后端默认（false/false/true/false/60） */
+  @Field(() => Boolean, { nullable: true }) blockExploits?: boolean;
+  @Field(() => Boolean, { nullable: true }) blockWebsocket?: boolean;
+  @Field(() => Boolean, { nullable: true }) http2?: boolean;
+  @Field(() => Boolean, { nullable: true }) cacheEnabled?: boolean;
+  @Field(() => Int, { nullable: true }) cacheTtl?: number;
   @Field(() => Int, { nullable: true }) orderNo?: number;
   @Field(() => String, { nullable: true }) note?: string | null;
   /** 保存后自动申请 Let's Encrypt 证书（仅当站点要求 HTTPS 且还没有证书） */

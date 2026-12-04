@@ -40,7 +40,7 @@ function hasForbiddenSegment(name: string): boolean {
 }
 
 /** 点路径安全读取：中途遇到非对象即返回 undefined；跳过危险键 */
-function getByPath(root: unknown, path: string): unknown {
+export function getByPath(root: unknown, path: string): unknown {
   const parts = path.split('.').filter((p) => p.length > 0);
   if (parts.length === 0) return root;
   let cur: unknown = root;
