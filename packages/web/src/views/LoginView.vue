@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { t } from '../i18n';
 import { ApiError } from '../api';
 import { useAuthStore } from '../stores/auth';
+import BrandLogo from '../components/BrandLogo.vue';
 
 const password = ref('');
 const error = ref('');
@@ -35,12 +36,8 @@ async function submit(): Promise<void> {
     </div>
 
     <div class="login-card">
-      <div class="login-logo" aria-hidden="true">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-          <path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5v-9Z" stroke="currentColor" stroke-width="1.7" />
-          <path d="M8 10.2h8M8 13.8h5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
-        </svg>
-      </div>
+      <!-- 品牌标识：内联 SVG，颜色走 currentColor + var(--accent)，随主题自动适配 -->
+      <BrandLogo :size="44" class="login-brand" :title="t('app.name')" />
 
       <h1 class="login-title">{{ t('login.title') }}</h1>
 
@@ -65,8 +62,16 @@ async function submit(): Promise<void> {
 </template>
 
 <style scoped>
-.login-logo {
+/* 登录页背景/卡片一律走令牌：dark / oled 下自动跟随，不再出现浅色硬编码残留 */
+.login-page {
+  background: var(--bg);
+  color: var(--ink);
+}
+.login-brand {
   margin-bottom: 20px;
+  /* currentColor 取 --ink：浅色主题深墨、dark/oled 主题浅墨，无需分支 */
+  color: var(--ink);
+  filter: drop-shadow(0 8px 18px var(--accent-16));
 }
 .login-title {
   margin: 0 0 20px;

@@ -362,12 +362,20 @@ onMounted(load);
 .batch-card {
   padding: 10px 14px;
   margin-bottom: 12px;
+  /* 操作栏吸顶：不透出下方表格内容，避免文字重叠 */
+  position: sticky;
+  top: 8px;
+  z-index: 6;
+  background: var(--surface);
+  box-shadow: 0 8px 16px -12px rgba(0, 0, 0, 0.5);
 }
 .batch-bar {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  background: var(--surface);
+  border-radius: 12px;
 }
 .batch-select {
   width: 150px;

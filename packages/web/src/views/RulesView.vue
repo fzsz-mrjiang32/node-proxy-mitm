@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, reactive, ref } from 'vue';
+import { computed, defineAsyncComponent, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { ArrowDown, ArrowUp, Plus } from '@element-plus/icons-vue';
 import PageHeader from '../components/PageHeader.vue';
 // Monaco 按需加载（打开规则弹窗时才拉取编辑器 chunk）
 const CodeEditor = defineAsyncComponent(() => import('../components/CodeEditor.vue'));
-import { gql } from '../api';
+import ConditionEditor from '../components/rewrite/ConditionEditor.vue';
+import RewriteToolsPanel from '../components/rewrite/RewriteToolsPanel.vue';
+import { formatBytes, gql, uploadRuleAsset } from '../api';
 import { t } from '../i18n';
 import { useIsCoarsePointer, useIsMobile } from '../composables/useMedia';
 import type { BatchResult, ExportResult, Rule, RuleGroup, UserGroup } from '../types';
@@ -25,7 +27,8 @@ const touchUI = computed(() => isMobile.value || coarse.value);
 
 const RULE_FIELDS = `id name enabled priority matchMethod matchPath action mockStatus mockBody
   rewritePatch rewriteJsonPatch rewriteReqBody delayMs note scopeSiteIds
-  rewriteMode rewriteResHeaders rewriteReqHeaders rewriteSteps rewriteVariables ruleGroupId userGroupScope`;
+  rewriteMode rewriteResHeaders rewriteReqHeaders rewriteSteps rewriteVariables ruleGroupId userGroupScope
+  dropMode redirectTo redirectStatus overrideStatus condition responseFile responseFileType smartContentType`;
 
 /** 站点列表：作用域下拉用 */
 const sites = ref<Array<{ id: string; name: string; listenPort: number }>>([]);
@@ -54,10 +57,41 @@ const form = reactive({
   rewriteSteps: '[]',
   ruleGroupId: '' as string,
   userGroupScope: '',
+  // ---- 阶段 B 新增动作字段 ----
+  dropMode: 'silent',
+  redirectTo: '',
+  redirectStatus: 302,
+  /** 空串表示不覆盖；提交时转 null */
+  overrideStatus: '' as number | '',
+  condition: '',
+  responseFile: '',
+  responseFileType: '',
+  smartContentType: true,
 });
 
 const isMock = computed(() => form.action === 'mock');
 const isRewrite = computed(() => form.action === 'rewrite');
+const isDrop = computed(() => form.action === 'drop');
+const isRedirect = computed(() => form.action === 'redirect');
+const isBlock = computed(() => form.action === 'block');
+/** 响应文件只对 mock / rewrite 有意义 */
+const showFile = computed(() => isMock.value || isRewrite.value);
+
+/** 弹窗标签页：rewrite 页仅 rewrite 动作存在 */
+const dialogTab = ref<'basic' | 'condition' | 'rewrite'>('basic');
+
+watch(
+  () => form.action,
+  (next) => {
+    if (next !== 'rewrite' && dialogTab.value === 'rewrite') dialogTab.value = 'basic';
+  },
+);
+
+/** 上传状态（文件大小 / 原始文件名只用于展示，不落库） */
+const uploading = ref(false);
+const fileSize = ref<number | null>(null);
+const fileName = ref('');
+const fileInput = ref<HTMLInputElement | null>(null);
 
 function parseScope(raw: string | null): string[] {
   if (!raw) return [];
@@ -114,7 +148,18 @@ function openCreate(): void {
     rewriteSteps: '[]',
     ruleGroupId: '',
     userGroupScope: '',
+    dropMode: 'silent',
+    redirectTo: '',
+    redirectStatus: 302,
+    overrideStatus: '',
+    condition: '',
+    responseFile: '',
+    responseFileType: '',
+    smartContentType: true,
   });
+  fileSize.value = null;
+  fileName.value = '';
+  dialogTab.value = 'basic';
   dialogOpen.value = true;
 }
 
@@ -142,13 +187,52 @@ function openEdit(rule: Rule): void {
     rewriteSteps: rule.rewriteSteps || '[]',
     ruleGroupId: rule.ruleGroupId ?? '',
     userGroupScope: rule.userGroupScope || '',
+    dropMode: rule.dropMode === 'reset' ? 'reset' : 'silent',
+    redirectTo: rule.redirectTo ?? '',
+    redirectStatus: rule.redirectStatus || 302,
+    overrideStatus: rule.overrideStatus ?? '',
+    condition: rule.condition ?? '',
+    responseFile: rule.responseFile ?? '',
+    responseFileType: rule.responseFileType ?? '',
+    smartContentType: rule.smartContentType !== false,
   });
+  fileSize.value = null;
+  fileName.value = '';
+  dialogTab.value = 'basic';
   dialogOpen.value = true;
+}
+
+/** 条件编辑器给的是 JSON 文本，保存前先确认能被后端接受 */
+function conditionIsValid(): boolean {
+  const text = form.condition.trim();
+  if (!text) return true;
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 覆盖码：空 → null；非法数字 → null（避免给 GraphQL Int 传 NaN） */
+function overrideStatusValue(): number | null {
+  if (form.overrideStatus === '') return null;
+  const num = Number(form.overrideStatus);
+  return Number.isFinite(num) ? num : null;
 }
 
 async function save(): Promise<void> {
   if (!form.name.trim() || !form.matchPath.trim()) {
     ElMessage.warning(t('rules.invalid'));
+    return;
+  }
+  if (!conditionIsValid()) {
+    ElMessage.warning(t('condition.jsonInvalid'));
+    dialogTab.value = 'condition';
+    return;
+  }
+  if (isRedirect.value && !form.redirectTo.trim()) {
+    ElMessage.warning(t('rules.redirectRequired'));
     return;
   }
   saving.value = true;
@@ -173,6 +257,14 @@ async function save(): Promise<void> {
     rewriteSteps: form.rewriteSteps || '[]',
     ruleGroupId: form.ruleGroupId || null,
     userGroupScope: form.userGroupScope || '',
+    dropMode: form.dropMode === 'reset' ? 'reset' : 'silent',
+    redirectTo: isRedirect.value ? form.redirectTo.trim() : null,
+    redirectStatus: Number(form.redirectStatus) || 302,
+    overrideStatus: overrideStatusValue(),
+    condition: form.condition,
+    responseFile: showFile.value ? form.responseFile || null : null,
+    responseFileType: showFile.value && !form.smartContentType ? form.responseFileType.trim() || null : null,
+    smartContentType: form.smartContentType,
   };
 
   try {
@@ -195,6 +287,56 @@ async function save(): Promise<void> {
   } finally {
     saving.value = false;
   }
+}
+
+/* ---------------------------- 响应文件上传 ---------------------------- */
+function pickFile(): void {
+  fileInput.value?.click();
+}
+
+function readAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const raw = typeof reader.result === 'string' ? reader.result : '';
+      const comma = raw.indexOf(',');
+      resolve(comma >= 0 ? raw.slice(comma + 1) : raw);
+    };
+    reader.onerror = () => reject(new Error(t('common.failed')));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function onFileChange(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0] ?? null;
+  input.value = '';
+  if (!file) return;
+  uploading.value = true;
+  try {
+    const base64 = await readAsBase64(file);
+    const result = await uploadRuleAsset(file.name, base64);
+    form.responseFile = result.name;
+    form.responseFileType = result.contentType;
+    fileSize.value = result.size;
+    fileName.value = file.name;
+    ElMessage.success(t('rules.responseFileUploaded'));
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  } finally {
+    uploading.value = false;
+  }
+}
+
+function clearFile(): void {
+  form.responseFile = '';
+  form.responseFileType = '';
+  fileSize.value = null;
+  fileName.value = '';
+}
+
+function onStepsUpdate(value: string): void {
+  form.rewriteSteps = value;
 }
 
 async function removeRule(): Promise<void> {
@@ -372,12 +514,17 @@ async function setUserGroupScope(): Promise<void> {
 function actionClass(action: string): string {
   if (action === 'mock') return 'pill--accent';
   if (action === 'rewrite') return 'pill--warn';
+  if (action === 'block' || action === 'drop') return 'pill--bad';
+  if (action === 'redirect') return 'pill--warn';
   return '';
 }
 
 function actionLabel(action: string): string {
   if (action === 'mock') return t('rules.mock');
   if (action === 'rewrite') return t('rules.rewrite');
+  if (action === 'drop') return t('rules.actionDrop');
+  if (action === 'redirect') return t('rules.actionRedirect');
+  if (action === 'block') return t('rules.actionBlock');
   return t('rules.passthrough');
 }
 
@@ -477,6 +624,7 @@ onMounted(load);
             <span class="rule-name ellipsis">{{ rule.name }}</span>
             <span class="pill" :class="actionClass(rule.action)">{{ actionLabel(rule.action) }}</span>
             <span class="pill">{{ rule.enabled ? t('rules.enabled') : t('rules.disabled') }}</span>
+            <span v-if="rule.condition" class="pill pill--mono" :title="rule.condition">{{ t('condition.title') }}</span>
           </div>
           <div class="rule-meta">
             <span class="mono rule-path">{{ rule.matchMethod || '*' }} /{{ rule.matchPath }}</span>
@@ -497,135 +645,232 @@ onMounted(load);
     <el-dialog
       v-model="dialogOpen"
       :title="editingId ? t('rules.editTitle') : t('rules.createTitle')"
-      :width="isMobile ? '100%' : '680px'"
+      :width="isMobile ? '100%' : '720px'"
       :fullscreen="isMobile"
       align-center
     >
-      <div class="form">
-        <div class="field">
-          <div class="label">{{ t('rules.name') }}</div>
-          <el-input v-model="form.name" />
-        </div>
-
-        <div class="grid-2">
-          <div class="field">
-            <div class="label">{{ t('rules.method') }}</div>
-            <el-select v-model="form.matchMethod">
-              <el-option label="*" value="*" />
-              <el-option v-for="m in ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']" :key="m" :label="m" :value="m" />
-            </el-select>
-          </div>
-          <div class="field">
-            <div class="label">{{ t('rules.path') }}</div>
-            <el-input v-model="form.matchPath" :placeholder="t('rules.pathPlaceholder')" />
-          </div>
-        </div>
-
-        <div class="field">
-          <div class="label">{{ t('rules.scope') }}</div>
-          <el-select v-model="form.scopeSiteIds" multiple clearable :placeholder="t('rules.scopeGlobal')">
-            <el-option v-for="s in sites" :key="s.id" :label="`${s.name} (:${s.listenPort})`" :value="s.id" />
-          </el-select>
-          <div class="hint">{{ t('rules.scopeHint') }}</div>
-        </div>
-
-        <div class="grid-2">
-          <div class="field">
-            <div class="label">{{ t('rules.rewriteMode') }}</div>
-            <el-select v-model="form.rewriteMode">
-              <el-option label="LEGACY" value="LEGACY" />
-              <el-option label="HEADERS" value="HEADERS" />
-              <el-option label="STEPS" value="STEPS" />
-            </el-select>
-          </div>
-          <div class="field">
-            <div class="label">{{ t('rules.ruleGroup') }}</div>
-            <el-select v-model="form.ruleGroupId" clearable :placeholder="t('rules.noGroup')">
-              <el-option v-for="g in ruleGroups" :key="g.id" :label="g.name" :value="g.id" />
-            </el-select>
-          </div>
-        </div>
-
-        <div class="field">
-          <div class="label">{{ t('rules.userGroupScope') }}</div>
-          <el-select v-model="form.userGroupScope" clearable :placeholder="t('rules.userScopeNone')">
-            <el-option v-for="g in userGroups" :key="g.id" :label="`${t('rules.include')} ${g.name}`" :value="`include:${g.id}`" />
-            <el-option v-for="g in userGroups" :key="`x-${g.id}`" :label="`${t('rules.exclude')} ${g.name}`" :value="`exclude:${g.id}`" />
-          </el-select>
-        </div>
-
-        <div class="grid-2">
-          <div class="field">
-            <div class="label">{{ t('rules.action') }}</div>
-            <el-select v-model="form.action">
-              <el-option :label="t('rules.mock')" value="mock" />
-              <el-option :label="t('rules.rewrite')" value="rewrite" />
-              <el-option :label="t('rules.passthrough')" value="passthrough" />
-            </el-select>
-          </div>
-          <div class="field">
-            <div class="label">{{ t('rules.delay') }}</div>
-            <el-input v-model.number="form.delayMs" type="number" />
-          </div>
-        </div>
-
-        <template v-if="isMock">
-          <div class="field">
-            <div class="label">{{ t('rules.mockStatus') }}</div>
-            <el-input v-model.number="form.mockStatus" type="number" />
-          </div>
-          <div class="field">
-            <div class="label">{{ t('rules.mockBody') }}</div>
-            <CodeEditor v-model="form.mockBody" language="json" :min-height="150" :max-height="300" />
-          </div>
-        </template>
-
-        <template v-if="isRewrite">
-          <div class="field">
-            <div class="label">{{ t('rules.rewritePatch') }}</div>
-            <CodeEditor v-model="form.rewritePatch" language="json" :min-height="120" :max-height="240" />
-          </div>
-          <div class="field">
-            <div class="label">{{ t('rules.rewriteJsonPatch') }}</div>
-            <CodeEditor v-model="form.rewriteJsonPatch" language="json" :min-height="110" :max-height="220" />
-          </div>
-          <div class="field">
-            <div class="label">{{ t('rules.rewriteReqBody') }}</div>
-            <el-input v-model="form.rewriteReqBody" type="textarea" :rows="2" />
-          </div>
-          <div class="grid-2">
+      <el-tabs v-model="dialogTab" class="rule-tabs">
+        <!-- ============ 基础设置 ============ -->
+        <el-tab-pane :label="t('rules.tabBasic')" name="basic">
+          <div class="form">
             <div class="field">
-              <div class="label">{{ t('rules.reqHeaders') }}</div>
-              <CodeEditor v-model="form.rewriteReqHeaders" language="json" :min-height="100" :max-height="200" />
+              <div class="label">{{ t('rules.name') }}</div>
+              <el-input v-model="form.name" />
+            </div>
+
+            <div class="grid-2">
+              <div class="field">
+                <div class="label">{{ t('rules.method') }}</div>
+                <el-select v-model="form.matchMethod">
+                  <el-option label="*" value="*" />
+                  <el-option v-for="m in ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']" :key="m" :label="m" :value="m" />
+                </el-select>
+              </div>
+              <div class="field">
+                <div class="label">{{ t('rules.path') }}</div>
+                <el-input v-model="form.matchPath" :placeholder="t('rules.pathPlaceholder')" />
+              </div>
+            </div>
+
+            <div class="field">
+              <div class="label">{{ t('rules.scope') }}</div>
+              <el-select v-model="form.scopeSiteIds" multiple clearable :placeholder="t('rules.scopeGlobal')">
+                <el-option v-for="s in sites" :key="s.id" :label="`${s.name} (:${s.listenPort})`" :value="s.id" />
+              </el-select>
+              <div class="hint">{{ t('rules.scopeHint') }}</div>
+            </div>
+
+            <div class="grid-2">
+              <div class="field">
+                <div class="label">{{ t('rules.rewriteMode') }}</div>
+                <el-select v-model="form.rewriteMode">
+                  <el-option label="LEGACY" value="LEGACY" />
+                  <el-option label="HEADERS" value="HEADERS" />
+                  <el-option label="STEPS" value="STEPS" />
+                </el-select>
+              </div>
+              <div class="field">
+                <div class="label">{{ t('rules.ruleGroup') }}</div>
+                <el-select v-model="form.ruleGroupId" clearable :placeholder="t('rules.noGroup')">
+                  <el-option v-for="g in ruleGroups" :key="g.id" :label="g.name" :value="g.id" />
+                </el-select>
+              </div>
+            </div>
+
+            <div class="field">
+              <div class="label">{{ t('rules.userGroupScope') }}</div>
+              <el-select v-model="form.userGroupScope" clearable :placeholder="t('rules.userScopeNone')">
+                <el-option v-for="g in userGroups" :key="g.id" :label="`${t('rules.include')} ${g.name}`" :value="`include:${g.id}`" />
+                <el-option v-for="g in userGroups" :key="`x-${g.id}`" :label="`${t('rules.exclude')} ${g.name}`" :value="`exclude:${g.id}`" />
+              </el-select>
+            </div>
+
+            <div class="grid-2">
+              <div class="field">
+                <div class="label">{{ t('rules.action') }}</div>
+                <el-select v-model="form.action">
+                  <el-option :label="t('rules.mock')" value="mock" />
+                  <el-option :label="t('rules.rewrite')" value="rewrite" />
+                  <el-option :label="t('rules.passthrough')" value="passthrough" />
+                  <el-option :label="t('rules.actionDrop')" value="drop" />
+                  <el-option :label="t('rules.actionRedirect')" value="redirect" />
+                  <el-option :label="t('rules.actionBlock')" value="block" />
+                </el-select>
+              </div>
+              <div class="field">
+                <div class="label">{{ t('rules.delay') }}</div>
+                <el-input v-model.number="form.delayMs" type="number" />
+              </div>
+            </div>
+
+            <!-- drop：断开方式 -->
+            <div v-if="isDrop" class="field">
+              <div class="label">{{ t('rules.dropMode') }}</div>
+              <el-radio-group v-model="form.dropMode">
+                <el-radio value="silent">{{ t('rules.dropModeSilent') }}</el-radio>
+                <el-radio value="reset">{{ t('rules.dropModeReset') }}</el-radio>
+              </el-radio-group>
+              <div class="hint">
+                {{ form.dropMode === 'reset' ? t('rules.dropModeResetHint') : t('rules.dropModeSilentHint') }}
+              </div>
+            </div>
+
+            <!-- redirect：目标 + 状态码 -->
+            <template v-else-if="isRedirect">
+              <div class="field">
+                <div class="label">{{ t('rules.redirectTo') }}</div>
+                <el-input v-model="form.redirectTo" :placeholder="t('rules.redirectToPlaceholder')" />
+                <div class="hint">{{ t('rules.redirectToHint') }}</div>
+              </div>
+              <div class="field">
+                <div class="label">{{ t('rules.redirectStatus') }}</div>
+                <el-select v-model="form.redirectStatus">
+                  <el-option :label="t('rules.redirect301')" :value="301" />
+                  <el-option :label="t('rules.redirect302')" :value="302" />
+                  <el-option :label="t('rules.redirect307')" :value="307" />
+                  <el-option :label="t('rules.redirect308')" :value="308" />
+                </el-select>
+              </div>
+            </template>
+
+            <!-- block：固定 403，无额外字段 -->
+            <p v-else-if="isBlock" class="hint block-hint">{{ t('rules.blockHint') }}</p>
+
+            <!-- 任意动作通用：覆盖响应码 -->
+            <div class="field">
+              <div class="label">{{ t('rules.overrideStatus') }}</div>
+              <el-input
+                v-model.number="form.overrideStatus"
+                type="number"
+                :placeholder="t('rules.overrideStatusPlaceholder')"
+              />
+              <div class="hint">{{ t('rules.overrideStatusHint') }}</div>
+            </div>
+
+            <template v-if="isMock">
+              <div class="field">
+                <div class="label">{{ t('rules.mockStatus') }}</div>
+                <el-input v-model.number="form.mockStatus" type="number" />
+              </div>
+              <div class="field">
+                <div class="label">{{ t('rules.mockBody') }}</div>
+                <CodeEditor v-model="form.mockBody" language="json" :min-height="150" :max-height="300" />
+              </div>
+            </template>
+
+            <!-- 响应文件：仅 mock / rewrite -->
+            <div v-if="showFile" class="field">
+              <div class="label">{{ t('rules.responseFile') }}</div>
+              <div class="upload-row">
+                <button class="btn btn--sm" type="button" :disabled="uploading" @click="pickFile">
+                  {{ uploading ? t('common.loading') : form.responseFile ? t('rules.responseFileReplace') : t('rules.responseFileUpload') }}
+                </button>
+                <span v-if="form.responseFile" class="file-chip mono" :title="form.responseFile">
+                  {{ fileName || form.responseFile }}
+                  <span class="muted">· {{ form.responseFileType || '—' }}</span>
+                  <span class="muted">· {{ t('rules.responseFileSize', { size: fileSize === null ? '—' : formatBytes(fileSize) }) }}</span>
+                </span>
+                <span v-else class="muted">{{ t('rules.responseFileNone') }}</span>
+                <button v-if="form.responseFile" class="btn btn--sm btn--danger" type="button" @click="clearFile">
+                  {{ t('rules.responseFileClear') }}
+                </button>
+              </div>
+              <div class="hint">{{ t('rules.responseFileHint') }}</div>
+              <div class="switch-row">
+                <span class="row-label">{{ t('rules.smartContentType') }}</span>
+                <el-switch v-model="form.smartContentType" />
+                <span class="hint">{{ t('rules.smartContentTypeHint') }}</span>
+              </div>
+              <div v-if="!form.smartContentType" class="field field--nested">
+                <div class="label">{{ t('rules.responseFileType') }}</div>
+                <el-input v-model="form.responseFileType" :placeholder="t('rules.responseFileTypePlaceholder')" />
+              </div>
+              <input ref="fileInput" type="file" class="hidden-file" @change="onFileChange" />
+            </div>
+
+            <div class="grid-2">
+              <div class="field">
+                <div class="label">{{ t('rules.note') }}</div>
+                <el-input v-model="form.note" />
+              </div>
+              <div class="field">
+                <div class="label">{{ t('rules.enabled') }}</div>
+                <el-switch v-model="form.enabled" />
+              </div>
+            </div>
+          </div>
+        </el-tab-pane>
+
+        <!-- ============ 触发条件 ============ -->
+        <el-tab-pane :label="t('rules.tabCondition')" name="condition">
+          <ConditionEditor v-model="form.condition" />
+        </el-tab-pane>
+
+        <!-- ============ 响应改写（仅 rewrite） ============ -->
+        <el-tab-pane v-if="isRewrite" :label="t('rules.tabRewrite')" name="rewrite">
+          <div class="form">
+            <RewriteToolsPanel
+              :rule-id="editingId ?? ''"
+              :steps="form.rewriteSteps"
+              @update:steps="onStepsUpdate"
+              @appended="form.rewriteMode = 'STEPS'"
+            />
+
+            <div class="field">
+              <div class="label">{{ t('rules.rewritePatch') }}</div>
+              <CodeEditor v-model="form.rewritePatch" language="json" :min-height="120" :max-height="240" />
             </div>
             <div class="field">
-              <div class="label">{{ t('rules.resHeaders') }}</div>
-              <CodeEditor v-model="form.rewriteResHeaders" language="json" :min-height="100" :max-height="200" />
-            </div>
-          </div>
-          <div class="grid-2">
-            <div class="field">
-              <div class="label">{{ t('rules.variables') }}</div>
-              <CodeEditor v-model="form.rewriteVariables" language="json" :min-height="90" :max-height="180" />
+              <div class="label">{{ t('rules.rewriteJsonPatch') }}</div>
+              <CodeEditor v-model="form.rewriteJsonPatch" language="json" :min-height="110" :max-height="220" />
             </div>
             <div class="field">
-              <div class="label">{{ t('rules.steps') }}</div>
-              <CodeEditor v-model="form.rewriteSteps" language="json" :min-height="90" :max-height="180" />
+              <div class="label">{{ t('rules.rewriteReqBody') }}</div>
+              <el-input v-model="form.rewriteReqBody" type="textarea" :rows="2" />
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <div class="label">{{ t('rules.reqHeaders') }}</div>
+                <CodeEditor v-model="form.rewriteReqHeaders" language="json" :min-height="100" :max-height="200" />
+              </div>
+              <div class="field">
+                <div class="label">{{ t('rules.resHeaders') }}</div>
+                <CodeEditor v-model="form.rewriteResHeaders" language="json" :min-height="100" :max-height="200" />
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <div class="label">{{ t('rules.variables') }}</div>
+                <CodeEditor v-model="form.rewriteVariables" language="json" :min-height="90" :max-height="180" />
+              </div>
+              <div class="field">
+                <div class="label">{{ t('rules.steps') }}</div>
+                <CodeEditor v-model="form.rewriteSteps" language="json" :min-height="90" :max-height="180" />
+              </div>
             </div>
           </div>
-        </template>
-
-        <div class="grid-2">
-          <div class="field">
-            <div class="label">{{ t('rules.note') }}</div>
-            <el-input v-model="form.note" />
-          </div>
-          <div class="field">
-            <div class="label">{{ t('rules.enabled') }}</div>
-            <el-switch v-model="form.enabled" />
-          </div>
-        </div>
-      </div>
+        </el-tab-pane>
+      </el-tabs>
 
       <template #footer>
         <div class="row">
@@ -645,6 +890,13 @@ onMounted(load);
 .batch-card {
   padding: 10px 14px;
   margin-bottom: 12px;
+  /* 操作栏吸顶：长列表滚动时按钮仍可达；必须有实心底 + 轻阴影，
+     否则下方卡片会从操作栏底部透出，文字重叠 */
+  position: sticky;
+  top: 8px;
+  z-index: 6;
+  background: var(--surface);
+  box-shadow: 0 8px 16px -12px rgba(0, 0, 0, 0.5);
 }
 .batch-bar {
   display: flex;
@@ -652,6 +904,8 @@ onMounted(load);
   gap: 8px;
   flex-wrap: wrap;
   margin-bottom: 8px;
+  background: var(--surface);
+  border-radius: 12px;
 }
 .batch-select {
   width: 150px;
@@ -723,6 +977,7 @@ onMounted(load);
   align-items: center;
   gap: 8px;
   min-width: 0;
+  flex-wrap: wrap;
 }
 .rule-name {
   font-size: 13.5px;
@@ -769,10 +1024,66 @@ onMounted(load);
   display: block;
   margin-bottom: 6px;
 }
+.field--nested {
+  margin-top: 10px;
+}
 .grid-2 {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+}
+.rule-tabs :deep(.el-tabs__header) {
+  margin-bottom: 16px;
+}
+.hint {
+  margin: 6px 0 0;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.block-hint {
+  padding: 8px 10px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  margin: 0;
+}
+.upload-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--field);
+  font-size: 11.5px;
+  color: var(--ink-2);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.switch-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.switch-row .row-label {
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.switch-row .hint {
+  margin: 0;
+}
+.hidden-file {
+  display: none;
 }
 
 @media (max-width: 899px) {

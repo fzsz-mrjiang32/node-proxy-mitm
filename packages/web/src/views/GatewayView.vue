@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Plus, Refresh } from '@element-plus/icons-vue';
@@ -24,9 +24,10 @@ const modules = ref<IdentityModule[]>([]);
 const ports = ref<PortStatus[]>([]);
 
 const SITE_FIELDS = `id name enabled listenPort tlsPort protocols serverNames sourcePath tls certificateId
-  targetScheme targetHost targetPort targetPath preserveHost identityModuleId extraHeaders isConsole orderNo note publicUrls upstream`;
+  targetScheme targetHost targetPort targetPath preserveHost identityModuleId extraHeaders isConsole orderNo note publicUrls upstream
+  blockExploits blockWebsocket http2 cacheEnabled cacheTtl`;
 
-const CERT_FIELDS = `id domain altNames provider challenge status expiresAt lastError dnsAccountId
+const CERT_FIELDS = `id domain altNames provider challenge status expiresAt lastError dnsAccountId keyType
   autoRenew hasKey daysLeft note createdAt`;
 
 const MODULE_FIELDS = `id name kind config enabled note siteIds createdAt`;
@@ -56,6 +57,11 @@ const siteForm = reactive({
   extraHeaders: '{}',
   note: '',
   autoCert: true,
+  blockExploits: false,
+  blockWebsocket: false,
+  http2: true,
+  cacheEnabled: false,
+  cacheTtl: 60,
 });
 
 function resetSiteForm(): void {
@@ -79,6 +85,11 @@ function resetSiteForm(): void {
     extraHeaders: '{}',
     note: '',
     autoCert: true,
+    blockExploits: false,
+    blockWebsocket: false,
+    http2: true,
+    cacheEnabled: false,
+    cacheTtl: 60,
   });
 }
 
@@ -108,6 +119,11 @@ function openEditSite(s: Site): void {
     extraHeaders: s.extraHeaders || '{}',
     note: s.note ?? '',
     autoCert: false,
+    blockExploits: s.blockExploits === true,
+    blockWebsocket: s.blockWebsocket === true,
+    http2: s.http2 !== false,
+    cacheEnabled: s.cacheEnabled === true,
+    cacheTtl: typeof s.cacheTtl === 'number' ? s.cacheTtl : 60,
   });
   siteDialog.value = true;
 }
@@ -150,6 +166,11 @@ const siteInput = computed(() => ({
   orderNo: 100,
   note: siteForm.note || null,
   autoCert: siteForm.autoCert,
+  blockExploits: siteForm.blockExploits,
+  blockWebsocket: siteForm.blockWebsocket,
+  http2: siteForm.http2,
+  cacheEnabled: siteForm.cacheEnabled,
+  cacheTtl: Number(siteForm.cacheTtl) || 60,
 }));
 
 async function submitSite(): Promise<void> {
@@ -253,7 +274,27 @@ async function runQuick(): Promise<void> {
 
 const certDialog = ref(false);
 const certMode = ref<'acme' | 'self' | 'upload'>('acme');
-const certForm = reactive({ domain: '', altNames: '', dnsAccountId: '', certPem: '', keyPem: '' });
+const certForm = reactive({
+  domain: '',
+  altNames: '',
+  dnsAccountId: '',
+  keyType: 'ec-256',
+  challenge: 'dns-01',
+  certPem: '',
+  keyPem: '',
+});
+
+/** 主域名或任一 SAN 是通配符 → 只能 DNS-01 */
+const certIsWildcard = computed(() => {
+  const names = [certForm.domain, ...certForm.altNames.split(',')]
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return names.some((n) => n.startsWith('*.'));
+});
+
+watch(certIsWildcard, (wild) => {
+  if (wild) certForm.challenge = 'dns-01';
+});
 
 function openCertDialog(mode: 'acme' | 'self' | 'upload'): void {
   certMode.value = mode;
@@ -261,10 +302,22 @@ function openCertDialog(mode: 'acme' | 'self' | 'upload'): void {
     domain: '',
     altNames: '',
     dnsAccountId: accounts.value[0]?.id ?? '',
+    keyType: 'ec-256',
+    challenge: 'dns-01',
     certPem: '',
     keyPem: '',
   });
   certDialog.value = true;
+}
+
+/** 证书下拉：域名 + 到期日，便于一眼分辨同域名的多张证书 */
+function certOptionLabel(c: CertificateRow): string {
+  if (!c.expiresAt) return c.domain;
+  const d = new Date(c.expiresAt);
+  if (Number.isNaN(d.getTime())) return c.domain;
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  const date = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  return `${c.domain} · ${t('gateway.certExpiresAt', { date })}`;
 }
 
 async function submitCert(): Promise<void> {
@@ -273,8 +326,16 @@ async function submitCert(): Promise<void> {
   try {
     if (certMode.value === 'acme') {
       const created = await gql<{ createCertificate: { id: string } }>(
-        `mutation($d: String!, $a: String, $acc: String) { createCertificate(domain: $d, altNames: $a, dnsAccountId: $acc) { id } }`,
-        { d: certForm.domain, a: certForm.altNames, acc: certForm.dnsAccountId || null },
+        `mutation($d: String!, $a: String, $acc: String, $kt: String, $ch: String) {
+          createCertificate(domain: $d, altNames: $a, dnsAccountId: $acc, keyType: $kt, challenge: $ch) { id }
+        }`,
+        {
+          d: certForm.domain,
+          a: certForm.altNames,
+          acc: certForm.dnsAccountId || null,
+          kt: certForm.keyType,
+          ch: certIsWildcard.value ? 'dns-01' : certForm.challenge,
+        },
       );
       // 签发耗时较长（DNS 传播），后台跑，前端轮询
       void gql(`mutation($id: ID!) { issueCertificate(id: $id) }`, { id: created.createCertificate.id }).catch(
@@ -777,9 +838,13 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
 
         <div class="grid-2">
           <el-form-item :label="t('gateway.certificate')">
-            <el-select v-model="siteForm.certificateId" clearable style="width: 100%">
-              <el-option v-for="c in certs" :key="c.id" :label="c.domain" :value="c.id" />
+            <el-select v-model="siteForm.certificateId" clearable style="width: 100%" :placeholder="t('gateway.certPick')">
+              <el-option v-for="c in certs" :key="c.id" :label="certOptionLabel(c)" :value="c.id" />
             </el-select>
+            <div v-if="certs.length === 0" class="hint">
+              {{ t('gateway.certNone') }} ·
+              <a href="#" @click.prevent="tab = 'certs'">{{ t('gateway.tabCerts') }}</a>
+            </div>
           </el-form-item>
           <el-form-item :label="t('gateway.identityModule')">
             <el-select v-model="siteForm.identityModuleId" clearable style="width: 100%">
@@ -804,6 +869,64 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
         <el-form-item :label="t('gateway.extraHeaders')">
           <el-input v-model="siteForm.extraHeaders" class="mono" placeholder='{"X-Foo":"bar"}' />
         </el-form-item>
+
+        <!-- 网络选项：4 个开关 + 缓存 TTL，折叠以免弹窗过长 -->
+        <el-collapse class="net-collapse">
+          <el-collapse-item name="net">
+            <template #title>
+              <span class="net-title">{{ t('gateway.networkOptions') }}</span>
+            </template>
+            <div class="net-grid">
+              <div class="net-item">
+                <el-switch v-model="siteForm.blockExploits" size="small" />
+                <div class="net-text">
+                  <div class="net-name">{{ t('gateway.blockExploits') }}</div>
+                  <div class="hint">{{ t('gateway.blockExploitsHint') }}</div>
+                </div>
+              </div>
+
+              <div class="net-item">
+                <el-switch v-model="siteForm.blockWebsocket" size="small" />
+                <div class="net-text">
+                  <div class="net-name">{{ t('gateway.blockWebsocket') }}</div>
+                  <div class="hint">{{ t('gateway.blockWebsocketHint') }}</div>
+                </div>
+              </div>
+
+              <div class="net-item">
+                <el-switch v-model="siteForm.http2" size="small" />
+                <div class="net-text">
+                  <div class="net-name">
+                    {{ t('gateway.http2') }}
+                    <span class="mini-tag">{{ t('gateway.http2Restart') }}</span>
+                  </div>
+                  <div class="hint">{{ t('gateway.http2Hint') }}</div>
+                </div>
+              </div>
+
+              <div class="net-item">
+                <el-switch v-model="siteForm.cacheEnabled" size="small" />
+                <div class="net-text">
+                  <div class="net-name">{{ t('gateway.cacheEnabled') }}</div>
+                  <div class="hint">{{ t('gateway.cacheEnabledHint') }}</div>
+                  <div v-if="siteForm.cacheEnabled" class="ttl-row">
+                    <el-input-number
+                      v-model="siteForm.cacheTtl"
+                      :min="1"
+                      :max="86400"
+                      size="small"
+                      controls-position="right"
+                      style="width: 120px"
+                    />
+                    <span class="muted small">{{ t('gateway.cacheTtl') }}</span>
+                    <span class="muted small">{{ t('gateway.cacheTtlHint') }}</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="hint">{{ t('gateway.networkHint') }}</div>
+          </el-collapse-item>
+        </el-collapse>
 
         <div class="switches">
           <el-checkbox v-model="siteForm.preserveHost">{{ t('gateway.preserveHost') }}</el-checkbox>
@@ -873,6 +996,23 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
       <el-form label-position="top">
         <el-form-item :label="t('gateway.certDomain')"><el-input v-model="certForm.domain" placeholder="hello.example.com" /></el-form-item>
         <el-form-item :label="t('gateway.certAltNames')"><el-input v-model="certForm.altNames" placeholder="www.hello.example.com" /></el-form-item>
+        <div v-if="certMode === 'acme'" class="grid-2">
+          <el-form-item :label="t('gateway.keyType')">
+            <el-select v-model="certForm.keyType" style="width: 100%">
+              <el-option :label="t('gateway.keyEc256')" value="ec-256" />
+              <el-option :label="t('gateway.keyEc384')" value="ec-384" />
+              <el-option :label="t('gateway.keyRsa2048')" value="rsa-2048" />
+            </el-select>
+            <div class="hint">{{ t('gateway.keyTypeHint') }}</div>
+          </el-form-item>
+          <el-form-item :label="t('gateway.challenge')">
+            <el-select v-model="certForm.challenge" style="width: 100%" :disabled="certIsWildcard">
+              <el-option :label="t('gateway.challengeDns')" value="dns-01" />
+              <el-option :label="t('gateway.challengeHttp')" value="http-01" :disabled="certIsWildcard" />
+            </el-select>
+            <div v-if="certIsWildcard" class="hint warn">{{ t('gateway.wildcardForceDns') }}</div>
+          </el-form-item>
+        </div>
         <el-form-item v-if="certMode === 'acme'" :label="t('gateway.dnsAccount')">
           <el-select v-model="certForm.dnsAccountId" style="width: 100%">
             <el-option v-for="a in accounts" :key="a.id" :label="a.name" :value="a.id" />
@@ -1160,6 +1300,62 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
 .map-line {
   word-break: break-all;
   line-height: 1.45;
+}
+
+/* 网络选项折叠区 */
+.net-collapse {
+  border-top: 1px solid var(--line-soft);
+  margin: 4px 0 10px;
+}
+.net-title {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.net-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 2px 0 4px;
+}
+.net-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.net-text {
+  min-width: 0;
+  flex: 1;
+}
+.net-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-2);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.net-item .hint {
+  margin-top: 2px;
+}
+.mini-tag {
+  padding: 0 5px;
+  border-radius: 5px;
+  background: var(--field);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+}
+.ttl-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
 }
 
 /* 移动端站点卡片 */

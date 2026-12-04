@@ -5,13 +5,26 @@ import PageHeader from '../components/PageHeader.vue';
 import { authFetch, gql } from '../api';
 import { locale, setLocale, t, type Locale } from '../i18n';
 import { ACCENTS, useThemeStore } from '../stores/theme';
-import type { AuditLog } from '../types';
+import { readSilentRefresh, writeSilentRefresh } from '../utils/prefs';
+import type { AuditLog, WafPresetInfo } from '../types';
 import { formatTime } from '../utils/time';
 
 const theme = useThemeStore();
 
 type Category = 'general' | 'appearance' | 'console' | 'network' | 'security' | 'audit' | 'update' | 'about';
 const cat = ref<Category>('general');
+
+/**
+ * 概览静默刷新（SSE）开关。
+ * 存 localStorage（cc-silent-refresh），DashboardView 挂载时读取；
+ * 关闭后概览页退回 30s 轮询，避免弱网环境下的长连接占用。
+ */
+const silentRefresh = ref<boolean>(readSilentRefresh());
+
+function setSilentRefresh(on: boolean): void {
+  silentRefresh.value = on;
+  writeSilentRefresh(on);
+}
 
 /** 审计日志 */
 const auditLogs = ref<AuditLog[]>([]);
@@ -30,7 +43,73 @@ async function loadAudit(): Promise<void> {
 }
 watch(cat, (next) => {
   if (next === 'audit') void loadAudit();
+  if (next === 'security') void loadWaf();
 });
+
+/* ---------------------------- WAF 预设组 ---------------------------- */
+/**
+ * 预设的名称 / 说明以后端为准，但前端有自己的翻译键：
+ * 后端文案是中文的，英文界面下用 wafLabel/wafDesc 覆盖，缺键时回退后端文本。
+ */
+const wafPresets = ref<WafPresetInfo[]>([]);
+const wafLoading = ref(false);
+const wafBusy = ref('');
+
+const WAF_LABEL: Record<string, string> = {
+  sqli: 'waf.sqli',
+  xss: 'waf.xss',
+  traversal: 'waf.traversal',
+  exploit: 'waf.exploit',
+};
+const WAF_DESC: Record<string, string> = {
+  sqli: 'waf.descSqli',
+  xss: 'waf.descXss',
+  traversal: 'waf.descTraversal',
+  exploit: 'waf.descExploit',
+};
+
+function wafLabel(key: string, fallback: string): string {
+  const dictKey = WAF_LABEL[key];
+  return dictKey ? t(dictKey) : fallback;
+}
+
+function wafDesc(key: string, fallback: string): string {
+  const dictKey = WAF_DESC[key];
+  return dictKey ? t(dictKey) : fallback;
+}
+
+async function loadWaf(): Promise<void> {
+  wafLoading.value = true;
+  try {
+    const data = await gql<{ wafPresets: WafPresetInfo[] }>(
+      `query { wafPresets { key name description enabled ruleCount } }`,
+    );
+    wafPresets.value = data.wafPresets ?? [];
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('waf.loadFailed'));
+  } finally {
+    wafLoading.value = false;
+  }
+}
+
+async function toggleWaf(preset: WafPresetInfo, enabled: boolean): Promise<void> {
+  wafBusy.value = preset.key;
+  try {
+    const mutation = enabled ? 'enableWafPreset' : 'disableWafPreset';
+    const data = await gql<{ result: number }>(
+      `mutation($key: String!) { result: ${mutation}(key: $key) }`,
+      { key: preset.key },
+    );
+    const count = data.result;
+    ElMessage.success(enabled ? t('waf.enabledMsg', { n: count }) : t('waf.disabledMsg', { n: count }));
+    await loadWaf();
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('waf.toggleFailed'));
+    await loadWaf();
+  } finally {
+    wafBusy.value = '';
+  }
+}
 
 const categories = computed<Array<{ id: Category; label: string }>>(() => [
   { id: 'general', label: t('settingsExtra.catGeneral') },
@@ -304,6 +383,14 @@ onUnmounted(() => window.clearInterval(healthTimer));
                 </button>
               </div>
             </div>
+
+            <div class="row-item">
+              <div class="row-main">
+                <div class="row-label">{{ t('settingsExtra.silentRefresh') }}</div>
+                <div class="row-hint">{{ t('settingsExtra.silentRefreshHint') }}</div>
+              </div>
+              <el-switch :model-value="silentRefresh" @change="setSilentRefresh(Boolean($event))" />
+            </div>
           </div>
         </section>
 
@@ -397,6 +484,30 @@ onUnmounted(() => window.clearInterval(healthTimer));
             </div>
           </div>
           <p class="foot-hint">{{ t('settings.hmacHint') }}</p>
+
+          <!-- WAF 预设：一键把常见攻击特征落成 block 规则 -->
+          <div class="group waf-group">
+            <div class="waf-head">
+              <div class="row-label">{{ t('waf.title') }}</div>
+              <div class="row-hint">{{ t('waf.hint') }}</div>
+            </div>
+            <div v-for="preset in wafPresets" :key="preset.key" class="row-item">
+              <div class="row-main">
+                <div class="row-label">{{ wafLabel(preset.key, preset.name) }}</div>
+                <div class="row-hint">{{ wafDesc(preset.key, preset.description) }}</div>
+              </div>
+              <div class="waf-side">
+                <span class="mono muted">{{ t('waf.rules', { n: preset.ruleCount }) }}</span>
+                <el-switch
+                  :model-value="preset.enabled"
+                  :loading="wafBusy === preset.key"
+                  @change="toggleWaf(preset, Boolean($event))"
+                />
+              </div>
+            </div>
+            <p v-if="wafLoading && wafPresets.length === 0" class="foot-hint">{{ t('common.loading') }}</p>
+            <p v-else-if="!wafLoading && wafPresets.length === 0" class="foot-hint">{{ t('waf.loadFailed') }}</p>
+          </div>
         </section>
 
         <!-- ============ 更新 ============ -->
@@ -473,6 +584,10 @@ onUnmounted(() => window.clearInterval(healthTimer));
   gap: 2px;
   position: sticky;
   top: 20px;
+  /* 吸顶分类导航必须是实心底色：否则滚动时右侧面板文字会从导航缝隙里透出来，糊在一起 */
+  background: var(--bg);
+  border-radius: 14px;
+  padding: 8px;
 }
 .cat {
   appearance: none;
@@ -583,6 +698,23 @@ onUnmounted(() => window.clearInterval(healthTimer));
 }
 .foot-hint.warn {
   color: var(--warn);
+}
+.waf-group {
+  margin-top: 16px;
+  padding-top: 4px;
+}
+.waf-head {
+  padding: 12px 0 6px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.waf-head .row-hint {
+  margin-top: 4px;
+}
+.waf-side {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
 }
 .pane-actions {
   margin-top: 14px;
