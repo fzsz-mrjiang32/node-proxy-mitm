@@ -1,0 +1,105 @@
+import { MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
+import { APP_INTERCEPTOR } from '@nestjs/core';
+import { GraphQLModule } from '@nestjs/graphql';
+import { ApolloDriver, ApolloDriverConfig } from '@nestjs/apollo';
+import path from 'node:path';
+
+import { PrismaModule } from './prisma/prisma.module';
+import { AuthModule } from './auth/auth.module';
+import { GraphqlAuthMiddleware } from './auth/graphql-auth.middleware';
+import { ProtocolService } from './protocol/protocol.service';
+import { AppConfigService, normalizeConsolePath } from './config/app-config.service';
+import { RulesService } from './rules/rules.service';
+import { TrafficService } from './traffic/traffic.service';
+import { SessionsService } from './traffic/sessions.service';
+import { BannedService } from './traffic/banned.service';
+import { IdentityService } from './traffic/identity.service';
+import { RawController } from './traffic/raw.controller';
+import { ToolsController } from './tools/tools.controller';
+import { OtaController } from './ota/ota.controller';
+import { ReplayController } from './replay/replay.controller';
+import { RulesResolver } from './graphql/rules.resolver';
+import { TrafficResolver } from './graphql/traffic.resolver';
+import { SessionsResolver } from './graphql/sessions.resolver';
+import { ConfigResolver } from './graphql/config.resolver';
+import { RuleGroupResolver } from './graphql/rule-group.resolver';
+import { AuditResolver } from './graphql/audit.resolver';
+import { KickResolver } from './graphql/kick.resolver';
+
+import { SiteService } from './gateway/site.service';
+import { TlsService } from './gateway/tls.service';
+import { CloudflareService } from './gateway/cloudflare.service';
+import { AcmeService } from './gateway/acme.service';
+import { IdentityModuleService } from './gateway/identity-module.service';
+import { IdentityRunnerService } from './gateway/identity-runner.service';
+import { ListenerManager } from './gateway/listener.manager';
+import { SystemService } from './gateway/system.service';
+import { GatewayResolver } from './gateway/gateway.resolver';
+import { PluginService } from './plugins/plugin.service';
+import { RuleGroupService } from './rules/rule-group.service';
+import { UserGroupService } from './traffic/user-group.service';
+import { BannedIpService } from './traffic/banned-ip.service';
+import { KickService } from './kick/kick.service';
+import { VersionService } from './version/version.service';
+import { AuditService } from './audit/audit.service';
+import { AuditInterceptor } from './audit/audit.interceptor';
+
+const CONSOLE_PATH = normalizeConsolePath(process.env.CONSOLE_PATH);
+
+@Module({
+  imports: [
+    GraphQLModule.forRoot<ApolloDriverConfig>({
+      driver: ApolloDriver,
+      autoSchemaFile: path.join(process.cwd(), 'schema.gql'),
+      sortSchema: true,
+      csrfPrevention: false,
+      introspection: true,
+      // GraphQL 不受 setGlobalPrefix 影响，路径要显式带上控制台前缀
+      path: `${CONSOLE_PATH}/graphql`,
+      context: ({ req, res }: { req: unknown; res: unknown }) => ({ req, res }),
+    }),
+    PrismaModule,
+    AuthModule,
+  ],
+  controllers: [RawController, ToolsController, OtaController, ReplayController],
+  providers: [
+    ProtocolService,
+    AppConfigService,
+    RulesService,
+    TrafficService,
+    SessionsService,
+    BannedService,
+    IdentityService,
+    RuleGroupService,
+    UserGroupService,
+    BannedIpService,
+    KickService,
+    VersionService,
+    AuditService,
+    { provide: APP_INTERCEPTOR, useClass: AuditInterceptor },
+    // ---- 网关 ----
+    SiteService,
+    TlsService,
+    CloudflareService,
+    AcmeService,
+    IdentityModuleService,
+    IdentityRunnerService,
+    ListenerManager,
+    SystemService,
+    PluginService,
+    // ---- GraphQL ----
+    RulesResolver,
+    TrafficResolver,
+    SessionsResolver,
+    ConfigResolver,
+    RuleGroupResolver,
+    AuditResolver,
+    KickResolver,
+    GatewayResolver,
+  ],
+})
+export class AppModule implements NestModule {
+  configure(consumer: MiddlewareConsumer): void {
+    consumer.apply(GraphqlAuthMiddleware).forRoutes(`${CONSOLE_PATH.replace(/^\//, '')}/graphql`);
+  }
+}

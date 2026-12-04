@@ -1,0 +1,136 @@
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { PrismaService } from '../prisma/prisma.service';
+
+export interface AppConfigView {
+  upstreamBase: string;
+  loginExpiredStatus: number | null;
+  loginExpiredMessage: string | null;
+  consolePath: string;
+  consoleEnabled: boolean;
+  consolePort: number;
+  defaultProxy: boolean;
+  theme: string;
+}
+
+/** 规范化控制台路径：必须以 / 开头、不以 / 结尾，且不能是根 */
+export function normalizeConsolePath(raw: string | undefined | null): string {
+  let p = String(raw ?? '').trim();
+  if (!p) return '/_console';
+  if (!p.startsWith('/')) p = '/' + p;
+  p = p.replace(/\/+$/, '');
+  if (p === '' || p === '/') return '/_console';
+  return p;
+}
+
+/**
+ * 运行时配置。
+ * - upstreamBase / 登录失效码 / defaultProxy / theme 存库，页面热改
+ * - consolePath / consolePort 属于进程级参数，以 .env 为准（改后自动重启生效）
+ */
+@Injectable()
+export class AppConfigService implements OnModuleInit {
+  private readonly logger = new Logger(AppConfigService.name);
+  private cache: AppConfigView | null = null;
+  private cachedAt = 0;
+  private static readonly TTL = 2_000;
+
+  constructor(private readonly prisma: PrismaService) {}
+
+  async onModuleInit(): Promise<void> {
+    await this.ensureInitialized();
+  }
+
+  private envConfig(): AppConfigView {
+    const statusRaw = process.env.LOGIN_EXPIRED_STATUS;
+    const status = statusRaw && statusRaw.trim() !== '' ? Number(statusRaw) : null;
+    return {
+      upstreamBase: process.env.UPSTREAM_BASE ?? 'https://s.boeyu.com',
+      loginExpiredStatus: Number.isFinite(status as number) ? (status as number) : null,
+      loginExpiredMessage: process.env.LOGIN_EXPIRED_MESSAGE ?? '登录失效，请重新登录',
+      consolePath: normalizeConsolePath(process.env.CONSOLE_PATH),
+      consoleEnabled: process.env.CONSOLE_ENABLED !== '0',
+      consolePort: Number(process.env.CONSOLE_PORT ?? 0) || 0,
+      defaultProxy: process.env.DEFAULT_PROXY !== '0',
+      theme: process.env.THEME === 'dark' ? 'dark' : 'light',
+    };
+  }
+
+  async ensureInitialized(): Promise<void> {
+    const existing = await this.prisma.appConfig.findUnique({ where: { id: 'singleton' } });
+    if (!existing) {
+      const env = this.envConfig();
+      await this.prisma.appConfig.create({
+        data: {
+          id: 'singleton',
+          upstreamBase: env.upstreamBase,
+          loginExpiredStatus: env.loginExpiredStatus,
+          loginExpiredMessage: env.loginExpiredMessage,
+          consolePath: env.consolePath,
+          consoleEnabled: env.consoleEnabled,
+          consolePort: env.consolePort,
+          defaultProxy: env.defaultProxy,
+          theme: env.theme,
+        },
+      });
+      this.logger.log(`初始化 AppConfig: upstream=${env.upstreamBase} console=${env.consolePath}`);
+    }
+  }
+
+  async get(): Promise<AppConfigView> {
+    const now = Date.now();
+    if (this.cache && now - this.cachedAt < AppConfigService.TTL) return this.cache;
+    const env = this.envConfig();
+    const row = await this.prisma.appConfig.findUnique({ where: { id: 'singleton' } });
+    this.cache = row
+      ? {
+          upstreamBase: row.upstreamBase,
+          loginExpiredStatus: row.loginExpiredStatus,
+          loginExpiredMessage: row.loginExpiredMessage,
+          // 进程级参数永远以 env 为准，避免 UI 改了没重启造成状态不一致
+          consolePath: env.consolePath,
+          consoleEnabled: env.consoleEnabled,
+          consolePort: env.consolePort,
+          defaultProxy: row.defaultProxy,
+          theme: row.theme,
+        }
+      : env;
+    this.cachedAt = now;
+    return this.cache;
+  }
+
+  async getUpstreamBase(): Promise<string> {
+    return (await this.get()).upstreamBase;
+  }
+
+  async update(patch: Partial<AppConfigView>): Promise<AppConfigView> {
+    await this.ensureInitialized();
+    const current = await this.get();
+    const next: AppConfigView = {
+      upstreamBase: patch.upstreamBase ?? current.upstreamBase,
+      loginExpiredStatus:
+        patch.loginExpiredStatus === undefined ? current.loginExpiredStatus : patch.loginExpiredStatus,
+      loginExpiredMessage: patch.loginExpiredMessage ?? current.loginExpiredMessage,
+      consolePath: patch.consolePath ? normalizeConsolePath(patch.consolePath) : current.consolePath,
+      consoleEnabled: patch.consoleEnabled ?? current.consoleEnabled,
+      consolePort: patch.consolePort ?? current.consolePort,
+      defaultProxy: patch.defaultProxy ?? current.defaultProxy,
+      theme: patch.theme ?? current.theme,
+    };
+    await this.prisma.appConfig.update({
+      where: { id: 'singleton' },
+      data: {
+        upstreamBase: next.upstreamBase,
+        loginExpiredStatus: next.loginExpiredStatus,
+        loginExpiredMessage: next.loginExpiredMessage,
+        consolePath: next.consolePath,
+        consoleEnabled: next.consoleEnabled,
+        consolePort: next.consolePort,
+        defaultProxy: next.defaultProxy,
+        theme: next.theme,
+      },
+    });
+    this.cache = next;
+    this.cachedAt = Date.now();
+    return next;
+  }
+}

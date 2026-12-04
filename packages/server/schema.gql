@@ -1,0 +1,358 @@
+# ------------------------------------------------------
+# THIS FILE WAS AUTOMATICALLY GENERATED (DO NOT MODIFY)
+# ------------------------------------------------------
+
+type BannedDevice {
+  createdAt: DateTime!
+  deviceKey: String!
+  reason: String
+}
+
+type Certificate {
+  altNames: String!
+  autoRenew: Boolean!
+  challenge: String!
+  createdAt: DateTime!
+  daysLeft: Int
+  dnsAccountId: String
+  domain: String!
+  expiresAt: DateTime
+  hasKey: Boolean!
+  id: ID!
+  lastError: String
+  note: String
+  provider: String!
+  status: String!
+}
+
+type Config {
+  consoleEnabled: Boolean!
+  consolePath: String!
+  consolePort: Int!
+  defaultProxy: Boolean!
+  loginExpiredMessage: String
+  loginExpiredStatus: Int
+  theme: String!
+  upstreamBase: String!
+}
+
+input CreateRuleInput {
+  action: String!
+  delayMs: Int
+  enabled: Boolean
+  matchMethod: String
+  matchPath: String!
+  mockBody: String
+  mockStatus: Int
+  name: String!
+  note: String
+  priority: Int
+  rewriteJsonPatch: String
+  rewritePatch: String
+  rewriteReqBody: String
+  scopeSiteIds: String
+}
+
+"""
+A date-time string at UTC, such as 2019-12-03T09:54:33Z, compliant with the date-time format.
+"""
+scalar DateTime
+
+type DnsAccount {
+  apiTokenMasked: String!
+  autoDns: Boolean!
+  createdAt: DateTime!
+  id: ID!
+  name: String!
+  note: String
+  provider: String!
+  publicIp: String!
+  zoneId: String!
+}
+
+type IdentityModule {
+  config: String!
+  createdAt: DateTime!
+  enabled: Boolean!
+  id: ID!
+  kind: String!
+  name: String!
+  note: String
+  siteIds: [String!]!
+}
+
+type Mutation {
+  banDevice(deviceKey: String!, reason: String): Boolean!
+  banSession(id: ID!, reason: String): Boolean!
+  createCertificate(altNames: String, dnsAccountId: String, domain: String!): Certificate!
+  createIdentityModule(config: String, kind: String!, name: String!, note: String): IdentityModule!
+  createRule(input: CreateRuleInput!): Rule!
+  createRuleFromTraffic(action: String!, id: ID!): Rule!
+  createSelfSignedCert(altNames: String, domain: String!): Certificate!
+  createSite(input: SiteInput!): Site!
+  createSiteFromDomain(dnsAccountId: String, domain: String!, issueCert: Boolean, listenPort: Int, protocols: String, sourcePath: String, targetHost: String!, targetPath: String, targetPort: Int!, targetScheme: String, tlsPort: Int): Site!
+  deleteCertificate(id: ID!): Boolean!
+  deleteDnsAccount(id: ID!): Boolean!
+  deleteIdentityModule(id: ID!): Boolean!
+  deleteRule(id: ID!): Boolean!
+  deleteSite(id: ID!): Boolean!
+  detectPublicIp: String!
+  issueCertificate(id: ID!, staging: Boolean): String!
+  reorderRules(items: [PriorityInput!]!): Boolean!
+  restartGateway: String!
+  revokeSession(id: ID!): Boolean!
+  saveDnsAccount(apiToken: String, autoDns: Boolean, id: String, name: String, publicIp: String, zoneId: String): DnsAccount!
+  savePluginConfig(config: String!, id: ID!): [Plugin!]!
+  saveProcessConfig(consoleEnabled: Boolean, consolePath: String, consolePort: Int): String!
+  saveRuntimeConfig(defaultProxy: Boolean, theme: String, upstreamBase: String): String!
+  setIdentityModuleScope(id: ID!, siteIds: [String!]!): Boolean!
+  testDnsToken(apiToken: String!): [String!]!
+  togglePlugin(enabled: Boolean!, id: ID!): [Plugin!]!
+  toggleRule(enabled: Boolean!, id: ID!): Rule!
+  toggleSite(enabled: Boolean!, id: ID!): Site!
+  unbanDevice(deviceKey: String!): Boolean!
+  unbanSession(id: ID!): Boolean!
+  updateConfig(input: UpdateConfigInput!): Config!
+  updateIdentityModule(config: String, enabled: Boolean, id: ID!, kind: String, name: String, note: String): IdentityModule!
+  updateRule(input: UpdateRuleInput!): Rule!
+  updateSite(id: ID!, input: SiteInput!): Site!
+  uploadCertificate(altNames: String, certPem: String!, domain: String!, keyPem: String!): Certificate!
+}
+
+type PathCount {
+  count: Int!
+  path: String!
+}
+
+type Plugin {
+  capabilities: [String!]!
+  config: String!
+  description: String
+  enabled: Boolean!
+  id: ID!
+  name: String!
+  note: String
+  version: String!
+}
+
+type PortStatus {
+  console: Boolean!
+  error: String
+  listening: Boolean!
+  port: Int!
+  sites: Int!
+  tls: Boolean!
+}
+
+input PriorityInput {
+  id: ID!
+  priority: Int!
+}
+
+type Query {
+  bannedDevices: [BannedDevice!]!
+  certificates: [Certificate!]!
+  config: Config!
+  dnsAccounts: [DnsAccount!]!
+  identityModules: [IdentityModule!]!
+  plugins: [Plugin!]!
+  ports: [PortStatus!]!
+  rules: [Rule!]!
+  sessions(limit: Int, offset: Int): SessionPage!
+  sites: [Site!]!
+  stats(range: Int): Stats!
+  traffic(filter: TrafficFilterInput): TrafficPage!
+  trafficNear(id: ID!, radius: Int): TrafficPage!
+}
+
+type Rule {
+  action: String!
+  createdAt: DateTime!
+  delayMs: Int
+  enabled: Boolean!
+  id: ID!
+  matchMethod: String
+  matchPath: String!
+  mockBody: String
+  mockStatus: Int
+  name: String!
+  note: String
+  priority: Int!
+  rewriteJsonPatch: String
+  rewritePatch: String
+  rewriteReqBody: String
+  scopeSiteIds: String
+  updatedAt: DateTime!
+}
+
+type Session {
+  accountKey: String!
+  active: Boolean!
+  banReason: String
+  banned: Boolean!
+  createdAt: DateTime!
+  deviceKey: String
+  id: ID!
+  lastSeenAt: DateTime!
+  source: String!
+  token: String
+  userName: String
+}
+
+type SessionPage {
+  hasMore: Boolean!
+  items: [Session!]!
+  total: Int!
+}
+
+type Site {
+  certificateId: String
+  createdAt: DateTime!
+  enabled: Boolean!
+  extraHeaders: String!
+  id: ID!
+  identityModuleId: String
+  isConsole: Boolean!
+  listenPort: Int!
+  name: String!
+  note: String
+  orderNo: Int!
+  preserveHost: Boolean!
+  protocols: String!
+  publicUrls: [String!]!
+  serverNames: String!
+  sourcePath: String!
+  targetHost: String!
+  targetPath: String!
+  targetPort: Int!
+  targetScheme: String!
+  tls: Boolean!
+  tlsPort: Int!
+  updatedAt: DateTime!
+  upstream: String!
+}
+
+input SiteInput {
+  autoCert: Boolean
+  certificateId: String
+  enabled: Boolean!
+  extraHeaders: String
+  identityModuleId: String
+  listenPort: Int!
+  name: String!
+  note: String
+  orderNo: Int
+  preserveHost: Boolean!
+  protocols: String!
+  serverNames: String!
+  sourcePath: String!
+  targetHost: String!
+  targetPath: String!
+  targetPort: Int!
+  targetScheme: String!
+  tls: Boolean!
+  tlsPort: Int!
+}
+
+type Stats {
+  avgDurationMs: Float!
+  errorRate: Float!
+  matched: Int!
+  rangeHours: Int!
+  series: [StatsBucket!]!
+  topPaths: [PathCount!]!
+  total: Int!
+}
+
+type StatsBucket {
+  hour: DateTime!
+  matched: Int!
+  total: Int!
+}
+
+input TrafficFilterInput {
+  deviceKey: String
+  from: DateTime
+  kind: String
+  limit: Int
+  method: String
+  offset: Int
+  path: String
+  status: Int
+  to: DateTime
+  userName: String
+}
+
+type TrafficLog {
+  accountKey: String
+  bodyIsBinary: Boolean!
+  clientIp: String
+  contentType: String
+  deviceKey: String
+  durationMs: Int!
+  errorMessage: String
+  errorType: String
+  httpVersion: String
+  id: ID!
+  kind: String
+  matchedRuleId: String
+  method: String!
+  path: String!
+  query: String
+  reqBody: String
+  reqContentType: String
+  reqHeaders: String!
+  reqSize: Int
+  respBody: String
+  respHeaders: String!
+  respSize: Int
+  siteId: String
+  siteName: String
+  status: Int!
+  timingBodyMs: Int
+  timingDnsMs: Int
+  timingDownloadMs: Int
+  timingRuleMs: Int
+  timingTcpMs: Int
+  timingTlsMs: Int
+  timingTtfbMs: Int
+  timingUpstreamMs: Int
+  tlsVersion: String
+  tokenHash: String
+  ts: DateTime!
+  upstreamIp: String
+  upstreamPort: Int
+  upstreamUrl: String
+  userName: String
+}
+
+type TrafficPage {
+  anchorIndex: Int
+  hasMore: Boolean!
+  items: [TrafficLog!]!
+  total: Int!
+}
+
+input UpdateConfigInput {
+  loginExpiredMessage: String
+  loginExpiredStatus: Int
+  upstreamBase: String
+}
+
+input UpdateRuleInput {
+  action: String
+  delayMs: Int
+  enabled: Boolean
+  id: ID!
+  matchMethod: String
+  matchPath: String
+  mockBody: String
+  mockStatus: Int
+  name: String
+  note: String
+  priority: Int
+  rewriteJsonPatch: String
+  rewritePatch: String
+  rewriteReqBody: String
+  scopeSiteIds: String
+}

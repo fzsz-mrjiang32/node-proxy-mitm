@@ -1,0 +1,310 @@
+import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
+import { createServer as createHttpServer, type RequestListener, type Server } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import type { Site } from '@prisma/client';
+import { PrismaService } from '../prisma/prisma.service';
+import { SiteService, siteUsesTlsOn } from './site.service';
+import { TlsService } from './tls.service';
+
+export interface PortStatus {
+  port: number;
+  tls: boolean;
+  sites: number;
+  console: boolean;
+  listening: boolean;
+  error?: string;
+}
+
+export interface ListenerWiring {
+  /** 控制台 express 实例（含静态资源、GraphQL、REST） */
+  consoleApp: RequestListener | null;
+  /** 纯代理处理函数 */
+  proxyHandler: RequestListener;
+  mainPort: number;
+  consolePath: string;
+  consoleEnabled: boolean;
+  consolePort: number;
+  /** 固定的 HTTPS 端口（8443 之类），强制 TLS，与主端口同样的分发逻辑 */
+  httpsPort?: number;
+  /** HTTP-01 验证：返回该 token 对应的 keyAuthorization（找不到返回 null） */
+  acmeChallenge?: (token: string) => string | null;
+}
+
+/**
+ * 多端口监听管理器。
+ *
+ * 每个端口一个 http(s).Server；同一端口上既可能承载控制台也可能承载多个站点，
+ * 由 Host 决定路由到哪个站点，由路径前缀决定是否交给控制台。
+ * 站点/端口/证书变更后调用 sync() 做增量收敛，不重启进程。
+ */
+@Injectable()
+export class ListenerManager implements OnModuleDestroy {
+  private readonly logger = new Logger(ListenerManager.name);
+  private readonly servers = new Map<number, Server>();
+  private readonly statuses = new Map<number, PortStatus>();
+  private wiring: ListenerWiring | null = null;
+  private syncing = false;
+  private pending = false;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly sites: SiteService,
+    private readonly tls: TlsService,
+  ) {}
+
+  onModuleDestroy(): void {
+    for (const server of this.servers.values()) {
+      try {
+        server.close();
+      } catch {
+        /* 忽略 */
+      }
+    }
+    this.servers.clear();
+  }
+
+  setWiring(w: ListenerWiring): void {
+    this.wiring = w;
+  }
+
+  listStatus(): PortStatus[] {
+    return [...this.statuses.values()].sort((a, b) => a.port - b.port);
+  }
+
+  private isConsolePath(url: string, consolePath: string): boolean {
+    const p = url.split('?')[0];
+    return p === consolePath || p.startsWith(consolePath + '/');
+  }
+
+  /** 单端口的分发逻辑 */
+  private dispatchFor(port: number): RequestListener {
+    return (req, res) => {
+      const w = this.wiring;
+      if (!w) {
+        res.statusCode = 503;
+        res.end('gateway not ready');
+        return;
+      }
+      // ACME HTTP-01：必须在站点解析之前，否则会被兜底站点转发到上游
+      const urlPath = (req.url ?? '/').split('?')[0];
+      if (urlPath.startsWith('/.well-known/acme-challenge/')) {
+        const token = urlPath.slice('/.well-known/acme-challenge/'.length);
+        const keyAuth = w.acmeChallenge?.(token) ?? null;
+        if (keyAuth) {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'text/plain; charset=utf-8');
+          res.end(keyAuth);
+        } else {
+          res.statusCode = 404;
+          res.end('');
+        }
+        return;
+      }
+      // 独立控制台端口：只服务控制台
+      if (w.consolePort > 0 && port === w.consolePort && port !== w.mainPort) {
+        if (w.consoleEnabled && w.consoleApp && this.isConsolePath(req.url ?? '/', w.consolePath)) {
+          w.consoleApp(req, res);
+          return;
+        }
+        res.statusCode = 404;
+        res.end('');
+        return;
+      }
+      // 共用端口：控制台前缀交给 express，其余全部走代理
+      if (w.consoleEnabled && w.consoleApp) {
+        const p = (req.url ?? '/').split('?')[0];
+        // /health 供外部健康检查（OTA 脚本、负载均衡），永远不进代理
+        if (p === '/health' || this.isConsolePath(req.url ?? '/', w.consolePath)) {
+          w.consoleApp(req, res);
+          return;
+        }
+      }
+      // proxyHandler 是 async：必须显式 catch，否则 unhandledRejection 会直接杀掉进程
+      Promise.resolve(w.proxyHandler(req, res)).catch((e: unknown) => {
+        this.logger.error(`代理异常 ${req.method} ${req.url}: ${e instanceof Error ? e.stack ?? e.message : String(e)}`);
+        if (!res.headersSent) {
+          res.statusCode = 500;
+          res.setHeader('content-type', 'text/plain; charset=utf-8');
+          res.end('proxy internal error');
+        } else {
+          res.destroy();
+        }
+      });
+    };
+  }
+
+  /** 该端口是否需要 TLS，以及默认证书（优先取该端口上第一个 TLS 站点的证书） */
+  private async tlsFor(port: number, sites: Site[]): Promise<{ key: Buffer; cert: Buffer } | null> {
+    const tlsSites = sites.filter((s) => siteUsesTlsOn(s, port));
+    if (tlsSites.length === 0) return null;
+    for (const site of tlsSites) {
+      const pair = await this.tls.getByCertId(site.certificateId);
+      if (pair) return { key: pair.key, cert: pair.cert };
+    }
+    const self = await this.tls.ensureSelfSigned();
+    return self ? { key: self.key, cert: self.cert } : null;
+  }
+
+  private async openPort(port: number, sites: Site[], consoleOnly: boolean, wantTls: boolean): Promise<void> {
+    const w = this.wiring;
+    if (!w) return;
+    if (this.servers.has(port)) return;
+
+    const handler = this.dispatchFor(port);
+    let creds = consoleOnly ? await this.tls.ensureSelfSigned() : await this.tlsFor(port, sites);
+    if (wantTls && !creds) creds = await this.tls.ensureSelfSigned();
+    const useTls = Boolean(creds);
+    let server: Server;
+
+    if (creds) {
+      server = createHttpsServer({ key: creds.key, cert: creds.cert, SNICallback: this.tls.sniCallback() }, handler);
+    } else {
+      server = createHttpServer(handler);
+    }
+
+    const status: PortStatus = {
+      port,
+      tls: useTls,
+      sites: consoleOnly ? 0 : sites.length,
+      console: port === w.mainPort || port === w.consolePort,
+      listening: false,
+    };
+    this.statuses.set(port, status);
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = (): void => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
+      server.once('listening', () => {
+        status.listening = true;
+        this.logger.log(
+          `${useTls ? 'HTTPS' : 'HTTP '} 0.0.0.0:${port}${consoleOnly ? '（仅控制台）' : `（${sites.length} 个站点）`}`,
+        );
+        done();
+      });
+      server.on('error', (e: NodeJS.ErrnoException) => {
+        status.listening = false;
+        status.error = e.code === 'EADDRINUSE' ? `端口 ${port} 已被占用` : e.message;
+        this.logger.error(`监听 ${port} 失败: ${status.error}`);
+        done();
+      });
+      server.listen(port, '0.0.0.0');
+    });
+
+    if (status.listening) this.servers.set(port, server);
+    else server.close();
+  }
+
+  private closePort(port: number): void {
+    const server = this.servers.get(port);
+    if (!server) return;
+    try {
+      server.close();
+      // 主动断开 keep-alive，避免旧连接拖住端口
+      server.closeAllConnections?.();
+    } catch {
+      /* 忽略 */
+    }
+    this.servers.delete(port);
+    this.statuses.delete(port);
+    this.logger.log(`已关闭端口 ${port}`);
+  }
+
+  /**
+   * 收敛到期望状态。
+   * 并发调用会排队（配置页连续保存时不会互相踩）。
+   */
+  async sync(force = false): Promise<void> {
+    if (!this.wiring) return;
+    if (this.syncing) {
+      this.pending = true;
+      return;
+    }
+    this.syncing = true;
+    try {
+      do {
+        this.pending = false;
+        await this.syncOnce(force);
+        force = false;
+      } while (this.pending);
+    } finally {
+      this.syncing = false;
+    }
+  }
+
+  private async syncOnce(force: boolean): Promise<void> {
+    const w = this.wiring;
+    if (!w) return;
+
+    const byPortRaw = await this.sites.bindingsByPort();
+    const byPort = new Map<number, Site[]>();
+    const tlsPorts = new Set<number>();
+    for (const [port, bindings] of byPortRaw) {
+      byPort.set(
+        port,
+        bindings.map((b) => b.site),
+      );
+      if (bindings.some((b) => b.tls)) tlsPorts.add(port);
+    }
+
+    const desired = new Set<number>([w.mainPort, ...byPort.keys()]);
+    if (w.httpsPort && w.httpsPort > 0) desired.add(w.httpsPort);
+    if (w.consolePort > 0 && w.consoleEnabled) desired.add(w.consolePort);
+    if (!w.consoleEnabled && w.consolePort > 0 && w.consolePort !== w.mainPort) desired.delete(w.consolePort);
+
+    if (force) {
+      for (const port of [...this.servers.keys()]) this.closePort(port);
+    }
+
+    for (const port of [...this.servers.keys()]) {
+      if (!desired.has(port)) this.closePort(port);
+    }
+
+    for (const port of [...desired].sort((a, b) => a - b)) {
+      const consoleOnly = w.consolePort > 0 && port === w.consolePort && port !== w.mainPort;
+      const wantTls = tlsPorts.has(port) || w.httpsPort === port;
+      // 协议模式从 http 改成 https（或反之）时，端口必须重开才能换 server 类型
+      const existing = this.statuses.get(port);
+      if (existing?.listening && existing.tls !== wantTls) {
+        this.logger.log(`端口 ${port} 协议变更：${existing.tls ? 'HTTPS' : 'HTTP'} -> ${wantTls ? 'HTTPS' : 'HTTP'}，重开`);
+        this.closePort(port);
+      }
+      await this.openPort(port, byPort.get(port) ?? [], consoleOnly, wantTls);
+    }
+
+    // 已存在但站点数量变化的端口，仅更新展示状态
+    for (const [port, status] of this.statuses) {
+      status.sites = byPort.get(port)?.length ?? 0;
+      status.console = port === w.mainPort || port === w.consolePort;
+    }
+  }
+
+  /**
+   * 证书变更后刷新 TLS 上下文。
+   * 关键：不能 close 端口重开——控制台和代理共用端口，重开会把正在返回的响应连根掐断
+   * （表现就是保存站点时请求直接空响应）。用 setSecureContext 原地换证书。
+   */
+  async reload(): Promise<void> {
+    this.tls.invalidate();
+    const byPort = await this.sites.bindingsByPort();
+    for (const [port, server] of this.servers) {
+      const status = this.statuses.get(port);
+      if (!status?.tls) continue;
+      const pair = await this.tlsFor(port, byPort.get(port)?.map((b) => b.site) ?? []);
+      if (!pair) continue;
+      try {
+        (server as unknown as { setSecureContext: (o: { key: Buffer; cert: Buffer }) => void }).setSecureContext({
+          key: pair.key,
+          cert: pair.cert,
+        });
+      } catch (e) {
+        this.logger.warn(`端口 ${port} 证书热更新失败: ${String(e)}`);
+      }
+    }
+    await this.sync(false);
+  }
+}

@@ -1,0 +1,335 @@
+// Prisma schema —— 多站点反向代理网关
+// 部署目标为小机器，统一 SQLite（单文件、零外部服务）。
+// SQLite 不支持 Json 原生类型，JSON 一律以 TEXT 落库，
+// 读写边界由 src/common/json-field.ts 统一处理。
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+/// 转发站点（对应 NPM 的 Proxy Host）
+/// 一个端口上可以挂多个站点，按 Host / SNI 区分；多个站点也可指向同一上游（多对多）。
+model Site {
+  id       String  @id @default(cuid())
+  name     String
+  enabled  Boolean @default(true)
+  /// 入站 HTTP 端口（protocols=http / both / legacy 时使用）
+  listenPort Int    @default(8080)
+  /// 入站 HTTPS 端口（protocols=https / both 时使用）
+  tlsPort   Int    @default(443)
+  /// 协议模式：both=同时监听 HTTP+HTTPS｜http=仅 HTTP｜https=仅 HTTPS｜legacy=按 tls 字段只监听 listenPort
+  protocols String @default("legacy")
+  /// 逗号分隔的域名，如 "hello.mrjiang32.xyz,www.hello.mrjiang32.xyz"；空串 = 该端口兜底站点
+  serverNames String @default("")
+  /// 入站路径前缀（如 /fzsz）：只有该前缀的请求才进这个站点
+  sourcePath String @default("")
+  /// 入站 TLS：legacy 模式下同端口任一站点开启则整个端口以 TLS 提供服务
+  tls      Boolean @default(false)
+  certificateId String?
+  /// 上游
+  targetScheme String @default("https")
+  targetHost   String
+  targetPort   Int    @default(443)
+  /// 上游路径前缀（如 /boeyuLogs），默认空；会拼在去掉 sourcePath 之后的剩余路径前面
+  targetPath   String @default("")
+  /// 转发时保留客户端原始 Host（默认改写为目标 Host）
+  preserveHost Boolean @default(false)
+  /// 启用的身份模块（一个站点最多一个，模块可作用于多个站点）
+  identityModuleId String?
+  /// 站点级额外请求头，JSON 文本 {"X-Foo":"bar"}
+  extraHeaders String @default("{}")
+  /// 是否为主控台入口
+  isConsole Boolean @default(false)
+  /// 排序，仅影响展示
+  orderNo   Int     @default(100)
+  note      String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  identityModule IdentityModule? @relation(fields: [identityModuleId], references: [id], onDelete: SetNull)
+
+  @@index([listenPort, enabled])
+}
+
+/// TLS 证书（Let's Encrypt / 自签 / 手工上传）
+model Certificate {
+  id        String @id @default(cuid())
+  domain    String
+  /// 逗号分隔的附加域名（SAN）
+  altNames  String @default("")
+  /// letsencrypt | selfsigned | manual
+  provider  String @default("letsencrypt")
+  /// dns-01 | http-01
+  challenge String @default("dns-01")
+  /// pending | active | error
+  status    String @default("pending")
+  certPem   String @default("")
+  keyPem    String @default("")
+  expiresAt DateTime?
+  lastError String?
+  /// 签发时使用的 DNS 账号（CF）
+  dnsAccountId String?
+  autoRenew Boolean @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+/// DNS 服务商账号（目前只实现 Cloudflare）
+model DnsAccount {
+  id       String @id @default(cuid())
+  name     String
+  provider String @default("cloudflare")
+  /// API Token（Zone:Read + DNS:Edit）
+  apiToken String
+  /// 可留空，保存时自动按域名反查
+  zoneId   String @default("")
+  /// 签发证书时自动创建 A 记录
+  autoDns  Boolean @default(true)
+  /// 本机公网 IP（用于自动 A 记录，留空则运行时探测）
+  publicIp String @default("")
+  note     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+/// 身份模块：把「用户是谁」从代理内核里拆出来，按站点作用域挂载
+model IdentityModule {
+  id      String  @id @default(cuid())
+  name    String
+  /// boeyu | header | jwt | none
+  kind    String  @default("none")
+  /// 模块配置，JSON 文本
+  config  String  @default("{}")
+  enabled Boolean @default(true)
+  note    String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  sites Site[]
+}
+
+model Rule {
+  id           String   @id @default(cuid())
+  name         String
+  enabled      Boolean  @default(true)
+  priority     Int      @default(100)
+  /// 逗号分隔多值（GET,POST），'*' 通配；兼容旧单值
+  matchMethod  String?  @default("*")
+  matchPath    String
+  action       String
+  mockStatus   Int?
+  mockBody     String?
+  /// JSON 文本，形如 {"status":200}
+  rewritePatch String?
+  /// JSON 文本，点路径覆写配置
+  rewriteJsonPatch String?
+  /// 请求体替换文本（转发前替换整个请求体）
+  rewriteReqBody  String?
+  /// 作用域：JSON 数组存 siteId；null / '[]' 表示全局
+  scopeSiteIds String?
+  delayMs      Int?
+  note         String?
+  /// 改写模式：LEGACY | HEADERS | STEPS ...
+  rewriteMode String @default("LEGACY")
+  /// JSON 文本：响应头改写配置
+  rewriteResHeaders String @default("{}")
+  /// JSON 文本：请求头改写配置
+  rewriteReqHeaders String @default("{}")
+  /// JSON 数组：线性改写步骤，无循环无跳转
+  rewriteSteps String @default("[]")
+  /// JSON 对象：命名变量，供 {{local.*}} 读取
+  rewriteVariables String @default("{}")
+  /// 规则分组 id（RuleGroup.id）
+  ruleGroupId String?
+  /// 用户组作用域：include/exclude + id 列表（JSON 文本）
+  userGroupScope String @default("")
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
+
+/// 规则分组（仅用于控制台归类，不参与匹配优先级）
+model RuleGroup {
+  id        String   @id @default(cuid())
+  name      String
+  createdAt DateTime @default(now())
+}
+
+/// 用户组（身份模块校验通过后得到 groupId，供规则作用域过滤）
+model UserGroup {
+  id        String   @id @default(cuid())
+  name      String
+  createdAt DateTime @default(now())
+}
+
+/// IP 黑名单
+model BannedIp {
+  id        String   @id @default(cuid())
+  ip        String   @unique
+  reason    String?
+  createdAt DateTime @default(now())
+  expiresAt DateTime?
+}
+
+/// 管理操作审计日志（detail 为 JSON 文本）
+model AuditLog {
+  id        String   @id @default(cuid())
+  action    String
+  target    String?
+  operator  String
+  sourceIp  String?
+  detail    String   @default("{}")
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+model TrafficLog {
+  id            String   @id @default(cuid())
+  ts            DateTime @default(now())
+  method        String
+  path          String
+  query         String?
+  reqHeaders    String
+  reqBody       String?
+  status        Int
+  respHeaders   String
+  respBody      String?
+  durationMs    Int
+  matchedRuleId String?
+  upstreamUrl   String?
+  contentType   String?
+  bodyIsBinary  Boolean  @default(false)
+  // 时间线（各阶段耗时，毫秒）
+  timingRuleMs      Int?
+  timingUpstreamMs  Int?
+  timingBodyMs      Int?
+  // 请求/响应体大小（字节）
+  reqSize           Int?
+  respSize          Int?
+  // 错误诊断
+  errorType         String?
+  errorMessage      String?
+  // 网络层
+  clientIp          String?
+  upstreamIp        String?
+  upstreamPort      Int?
+  httpVersion       String?
+  tlsVersion        String?
+  timingDnsMs       Int?
+  timingTcpMs       Int?
+  timingTlsMs       Int?
+  timingTtfbMs      Int?
+  timingDownloadMs  Int?
+  // 请求体类型
+  reqContentType    String?
+  // 身份关联
+  userName          String?
+  accountKey        String?
+  deviceKey         String?
+  tokenHash         String?
+  // 请求分类：api / log / auth / replay
+  kind              String?
+  // 命中的站点
+  siteId            String?
+  siteName          String?
+  // 客户端 IP 归属（私网为"内网"，公网由可选 geo 查询填充）
+  clientIpGeo       String @default("")
+
+  @@index([path, ts])
+  @@index([userName, ts])
+  @@index([kind, ts])
+  @@index([siteId, ts])
+}
+
+model Session {
+  id         String   @id @default(cuid())
+  accountKey String
+  /// 命中的 UserGroup.id（可选）
+  userGroupId String?
+  userName   String?
+  deviceKey  String?
+  /// 掩码后的 token（固定 "***"），从不存明文
+  token      String?
+  /// client / cli
+  source     String
+  lastSeenAt DateTime @default(now())
+  active     Boolean  @default(true)
+  banned     Boolean  @default(false)
+  banReason  String?
+  createdAt  DateTime @default(now())
+
+  @@index([deviceKey])
+  @@index([active, lastSeenAt])
+}
+
+/// 设备黑名单：代理层命中即断连（drop），不返回任何内容
+model BannedDevice {
+  id        String   @id @default(cuid())
+  deviceKey String   @unique
+  reason    String?
+  createdAt DateTime @default(now())
+}
+
+/// 管理端会话（单点登录）：同一时间只允许一条未 revoked 的记录
+model AdminSession {
+  id         String   @id @default(cuid())
+  createdAt  DateTime @default(now())
+  lastSeenAt DateTime @default(now())
+  revoked    Boolean  @default(false)
+  ip         String?
+  userAgent  String?
+  /// HMAC 签名密钥（仅本机校验）
+  signKey    String
+}
+
+model AdminUser {
+  id           String   @id @default(cuid())
+  passwordHash String
+  createdAt    DateTime @default(now())
+}
+
+/// 运行时配置单例
+model AppConfig {
+  id                  String   @id @default("singleton")
+  upstreamBase        String
+  loginExpiredStatus  Int?
+  loginExpiredMessage String?
+  /// 控制台挂载前缀，默认 /_console（可配置，改后需重启）
+  consolePath         String   @default("/_console")
+  /// 控制台是否启用（关闭后该前缀也不响应）
+  consoleEnabled      Boolean  @default(true)
+  /// 控制台独立端口；0 = 与代理共用主端口
+  consolePort         Int      @default(0)
+  /// 未匹配站点时是否按默认上游代理
+  defaultProxy        Boolean  @default(true)
+  /// 暗色主题（仅前端偏好，存库便于多端一致）
+  theme               String   @default("light")
+  updatedAt           DateTime @updatedAt
+}
+
+/// 插件开关与配置（编译期插件 + 运行期启用，避免动态加载导致 OTA 包不可控）
+model Plugin {
+  id        String  @id
+  name      String
+  version   String  @default("1.0.0")
+  enabled   Boolean @default(false)
+  /// JSON 文本
+  config    String  @default("{}")
+  note      String?
+  updatedAt DateTime @updatedAt
+}
+
+/// 登录尝试记录：内存限流 + 落库双写，用于重启后仍能判定锁定
+model AuthAttempt {
+  id      String   @id @default(cuid())
+  ip      String
+  success Boolean
+  ts      DateTime @default(now())
+
+  @@index([ip, ts])
+}

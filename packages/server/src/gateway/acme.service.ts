@@ -1,0 +1,290 @@
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import type { Certificate, DnsAccount } from '@prisma/client';
+import { PrismaService } from '../prisma/prisma.service';
+import { CloudflareService } from './cloudflare.service';
+import { readCertExpiry, resolveTlsDir, TlsService } from './tls.service';
+
+interface AcmeModule {
+  Client: new (opts: { directoryUrl: string; accountKey: string }) => {
+    createAccount: (data: Record<string, unknown>) => Promise<unknown>;
+    auto: (opts: Record<string, unknown>) => Promise<string>;
+  };
+  crypto: {
+    createPrivateKey: () => Promise<string | Buffer>;
+    createCsr: (opts: Record<string, unknown>) => Promise<[string | Buffer, string | Buffer]>;
+  };
+  directory: { letsencrypt: { production: string; staging: string }; buypass: { production: string } };
+}
+
+export interface IssueResult {
+  ok: boolean;
+  domain: string;
+  expiresAt?: string | null;
+  error?: string;
+  staging?: boolean;
+}
+
+const RENEW_BEFORE_MS = 30 * 86400_000;
+
+/**
+ * Let's Encrypt 签发（DNS-01，走 Cloudflare）。
+ * 选 DNS-01 而不是 HTTP-01：不需要占用 80 端口、支持通配符证书、
+ * 且能顺手把域名的 A 记录建好（用户要的"配 CF keys 顺手分配域名"）。
+ */
+@Injectable()
+export class AcmeService implements OnModuleInit {
+  private readonly logger = new Logger(AcmeService.name);
+  private acme: AcmeModule | null = null;
+  private timer: NodeJS.Timeout | null = null;
+  /** 证书变更后通知监听器重载（由 ListenerManager 注入） */
+  private reloadHook: (() => void | Promise<void>) | null = null;
+  /**
+   * HTTP-01 挑战内存表：token -> keyAuthorization。
+   * ListenerManager 在站点解析之前拦截 /.well-known/acme-challenge/*，
+   * 这样没有 Cloudflare 账号也能给 80 端口上的域名签证书。
+   */
+  private readonly challenges = new Map<string, string>();
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cf: CloudflareService,
+    private readonly tls: TlsService,
+  ) {}
+
+  /** 供 ListenerManager 查询（HTTP-01） */
+  getChallenge(token: string): string | null {
+    return this.challenges.get(token) ?? null;
+  }
+
+  onModuleInit(): void {
+    // 每天 03:20 检查续期；启动 90 秒后先跑一次（避开启动高峰）
+    this.timer = setInterval(() => void this.renewDueCertificates(), 6 * 3600_000);
+    this.timer.unref?.();
+    setTimeout(() => void this.renewDueCertificates(), 90_000).unref();
+  }
+
+  setReloadHook(fn: () => void | Promise<void>): void {
+    this.reloadHook = fn;
+  }
+
+  private async loadAcme(): Promise<AcmeModule> {
+    if (this.acme) return this.acme;
+    const mod = (await import('acme-client')) as unknown as { default?: AcmeModule } & AcmeModule;
+    this.acme = (mod.default ?? mod) as AcmeModule;
+    return this.acme;
+  }
+
+  /** 账户私钥持久化（复用同一账户，避免触发 LE 频率限制） */
+  private accountKey(): string {
+    const dir = resolveTlsDir();
+    mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'acme-account.pem');
+    if (existsSync(file)) return readFileSync(file, 'utf8');
+    // 同步生成：仅在首次签发时发生
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { generateKeyPairSync } = require('node:crypto') as typeof import('node:crypto');
+    const { privateKey } = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+    });
+    writeFileSync(file, privateKey, { mode: 0o600 });
+    return privateKey;
+  }
+
+  /** 用 DoH 轮询 TXT 生效（CF 记录写入后全球传播通常 10-40 秒） */
+  private async waitForTxt(name: string, expected: string, timeoutMs = 150_000): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    const url = `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(name)}&type=TXT`;
+    while (Date.now() < deadline) {
+      try {
+        const res = await fetch(url, {
+          headers: { accept: 'application/dns-json' },
+          signal: AbortSignal.timeout(8_000),
+        });
+        const json = (await res.json()) as { Answer?: Array<{ data: string }> };
+        const values = (json.Answer ?? []).map((a) => a.data.replace(/^"|"$/g, ''));
+        if (values.includes(expected)) return true;
+      } catch {
+        /* 网络抖动，继续等 */
+      }
+      await new Promise((r) => setTimeout(r, 5_000));
+    }
+    return false;
+  }
+
+  async issue(certId: string, opts: { staging?: boolean } = {}): Promise<IssueResult> {
+    const cert = await this.prisma.certificate.findUnique({ where: { id: certId } });
+    if (!cert) return { ok: false, domain: '', error: '证书不存在' };
+    if (cert.provider !== 'letsencrypt') {
+      return { ok: false, domain: cert.domain, error: '只有 letsencrypt 证书支持自动签发' };
+    }
+
+    const account = cert.dnsAccountId
+      ? await this.prisma.dnsAccount.findUnique({ where: { id: cert.dnsAccountId } })
+      : await this.prisma.dnsAccount.findFirst();
+    // 没有 Cloudflare 账号时退回 HTTP-01（80 端口必须对本机可达）
+    const challenge: 'dns-01' | 'http-01' = account ? 'dns-01' : 'http-01';
+
+    await this.prisma.certificate.update({
+      where: { id: cert.id },
+      data: { status: 'pending', lastError: null, challenge },
+    });
+
+    try {
+      const result = await this.doIssue(cert, account, opts.staging === true);
+      await this.tls.invalidate();
+      if (this.reloadHook) await this.reloadHook();
+      return result;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      this.logger.error(`签发失败 ${cert.domain}: ${msg}`);
+      await this.prisma.certificate.update({
+        where: { id: cert.id },
+        data: { status: 'error', lastError: msg.slice(0, 1000) },
+      });
+      return { ok: false, domain: cert.domain, error: msg };
+    }
+  }
+
+  private async doIssue(cert: Certificate, account: DnsAccount | null, staging: boolean): Promise<IssueResult> {
+    const acme = await this.loadAcme();
+    const domain = cert.domain;
+    const altNames = String(cert.altNames ?? '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const allNames = [domain, ...altNames];
+
+    // 1) 有 CF 账号时：顺手把 A 记录指向本机（用户要求"配了 CF 就顺手分配域名"）
+    let zoneId = '';
+    if (account) {
+      zoneId = account.zoneId || (await this.cf.resolveZoneId(account.apiToken, domain));
+      if (account.autoDns) {
+        const ip = account.publicIp || (await this.cf.detectPublicIp());
+        if (!ip) throw new Error('无法探测本机公网 IP，请在 DNS 账号里手工填写');
+        for (const name of allNames) {
+          await this.cf.upsertA(account.apiToken, zoneId, name.replace(/^\*\./, ''), ip);
+        }
+        this.logger.log(`已更新 A 记录 ${allNames.join(', ')} -> ${ip}`);
+      }
+    }
+
+    const client = new acme.Client({
+      directoryUrl: staging ? acme.directory.letsencrypt.staging : acme.directory.letsencrypt.production,
+      accountKey: this.accountKey(),
+    });
+    await client.createAccount({ termsOfServiceAgreed: true });
+
+    // acme-client 返回 [私钥 PEM, CSR PEM]
+    const [certKeyPem, csr] = await acme.crypto.createCsr({
+      commonName: domain,
+      altNames: allNames,
+    });
+
+    const created: Array<{ zoneId: string; id: string }> = [];
+    const httpTokens: string[] = [];
+    const certPem = await client.auto({
+      csr,
+      email: process.env.ACME_EMAIL ?? `admin@${domain}`,
+      termsOfServiceAgreed: true,
+      challengePriority: account ? ['dns-01'] : ['http-01'],
+      challengeCreateFn: async (
+        authz: { identifier: { value: string } },
+        challenge: { type: string; token: string },
+        keyAuthorization: string,
+      ) => {
+        if (challenge.type === 'dns-01') {
+          if (!account) throw new Error('dns-01 需要 Cloudflare 账号');
+          const recordName = `_acme-challenge.${authz.identifier.value}`;
+          const rec = await this.cf.createTxt(account.apiToken, zoneId, recordName, keyAuthorization);
+          created.push({ zoneId, id: rec.id });
+          this.logger.log(`已写入 TXT ${recordName}，等待生效…`);
+          const ok = await this.waitForTxt(recordName, keyAuthorization);
+          if (!ok) this.logger.warn(`TXT ${recordName} 未在超时内生效，仍继续验证`);
+          return;
+        }
+        if (challenge.type === 'http-01') {
+          this.challenges.set(challenge.token, keyAuthorization);
+          httpTokens.push(challenge.token);
+          this.logger.log(`HTTP-01 已就绪: ${authz.identifier.value}`);
+          return;
+        }
+        throw new Error(`不支持的挑战类型: ${challenge.type}`);
+      },
+      challengeRemoveFn: async (_authz: unknown, challenge: { type: string; token?: string }) => {
+        if (challenge.type === 'http-01' && challenge.token) {
+          this.challenges.delete(challenge.token);
+          return;
+        }
+        for (const rec of created.splice(0)) {
+          if (account) await this.cf.deleteRecord(account.apiToken, rec.zoneId, rec.id);
+        }
+      },
+    });
+    for (const t of httpTokens) this.challenges.delete(t);
+
+    const keyPem = String(csr).includes('PRIVATE KEY') ? String(csr) : '';
+    // acme-client 的 auto 默认返回 cert + key 拼接的 PEM
+    const { certOnly, keyOnly } = splitPemBundle(certPem, keyPem);
+
+    const expiresAt = readCertExpiry(certOnly) ?? new Date(Date.now() + 90 * 86400_000);
+    await this.prisma.certificate.update({
+      where: { id: cert.id },
+      data: {
+        certPem: certOnly,
+        keyPem: keyOnly,
+        status: 'active',
+        expiresAt,
+        lastError: null,
+        dnsAccountId: account?.id ?? null,
+      },
+    });
+    this.logger.log(`签发成功 ${domain}，到期 ${expiresAt.toISOString()}`);
+    return { ok: true, domain, expiresAt: expiresAt.toISOString(), staging };
+  }
+
+  /** 续期扫描：30 天内到期且允许自动续期的 LE 证书 */
+  async renewDueCertificates(): Promise<number> {
+    const threshold = new Date(Date.now() + RENEW_BEFORE_MS);
+    const due = await this.prisma.certificate.findMany({
+      where: {
+        provider: 'letsencrypt',
+        autoRenew: true,
+        OR: [{ expiresAt: null }, { expiresAt: { lt: threshold } }],
+      },
+    });
+    let n = 0;
+    for (const cert of due) {
+      if (cert.status === 'pending') continue;
+      const r = await this.issue(cert.id);
+      if (r.ok) n++;
+    }
+    if (due.length > 0) this.logger.log(`续期扫描：${due.length} 张待处理，成功 ${n} 张`);
+    return n;
+  }
+}
+
+/** 把 acme-client 返回的 "cert + key" 拼接 PEM 拆开 */
+export function splitPemBundle(bundle: string, fallbackKey = ''): { certOnly: string; keyOnly: string } {
+  const certs: string[] = [];
+  const keys: string[] = [];
+  const re = /-----BEGIN ([A-Z ]+)-----[\s\S]*?-----END \1-----/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(bundle)) !== null) {
+    if (m[1].includes('PRIVATE KEY')) keys.push(m[0]);
+    else if (m[1].includes('CERTIFICATE')) certs.push(m[0]);
+  }
+  const fallbackKeys: string[] = [];
+  if (fallbackKey) {
+    const re2 = /-----BEGIN ([A-Z ]+)-----[\s\S]*?-----END \1-----/g;
+    let m2: RegExpExecArray | null;
+    while ((m2 = re2.exec(fallbackKey)) !== null) if (m2[1].includes('PRIVATE KEY')) fallbackKeys.push(m2[0]);
+  }
+  return {
+    certOnly: certs.join('\n'),
+    keyOnly: (keys[0] ?? fallbackKeys[0]) ?? '',
+  };
+}
