@@ -3,7 +3,7 @@ export default {
   app: {
     name: 'CloudCtl Console',
     tagline: 'Multi-site gateway · Rules · Traffic',
-    version: 'v0.4.0',
+    version: 'v0.5.0',
   },
   common: {
     save: 'Save',

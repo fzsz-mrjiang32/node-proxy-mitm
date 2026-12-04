@@ -3,7 +3,7 @@ export default {
   app: {
     name: '云管控控制台',
     tagline: '多站点网关 · 规则引擎 · 流量观测',
-    version: 'v0.4.0',
+    version: 'v0.5.0',
   },
   common: {
     save: '保存',
