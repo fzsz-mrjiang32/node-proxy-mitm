@@ -199,6 +199,8 @@ model BannedIp {
   id        String   @id @default(cuid())
   ip        String   @unique
   reason    String?
+  /// 封禁方式：drop=丢弃连接（落库 999）/ status403=返回 403
+  method    String   @default("drop")
   createdAt DateTime @default(now())
   expiresAt DateTime?
 }
@@ -267,11 +269,14 @@ model TrafficLog {
   siteName          String?
   // 客户端 IP 归属（私网为"内网"，公网由可选 geo 查询填充）
   clientIpGeo       String @default("")
+  // 备注标记：ip_banned=IP 封禁拦截（流量页可筛选，默认隐藏）
+  note              String?
 
   @@index([path, ts])
   @@index([userName, ts])
   @@index([kind, ts])
   @@index([siteId, ts])
+  @@index([note, ts])
 }
 
 model Session {
@@ -339,6 +344,8 @@ model AppConfig {
   theme               String   @default("light")
   /// 错误率「样本不足」阈值：窗口内请求数低于该值时前端显示「样本不足」
   minErrorSamples     Int      @default(20)
+  /// IP 封禁默认方式：drop=丢弃连接 / status403=返回 403
+  bannedDefaultMethod String   @default("drop")
   updatedAt           DateTime @updatedAt
 }
 

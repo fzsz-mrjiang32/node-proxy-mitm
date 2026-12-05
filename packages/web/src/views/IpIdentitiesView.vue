@@ -89,27 +89,30 @@ function ratio(row: IpIdentityRow): number {
   return Math.max(2, Math.round((row.count / maxCount.value) * 100));
 }
 
-/** 封禁：输入原因后落库（复用 banIp mutation），随后刷新列表 */
-async function ban(row: IpIdentityRow): Promise<void> {
+/** 封禁：弹窗输入原因 + 选择处置方式（缺省走全局默认），随后刷新列表 */
+const banDialogIp = ref('');
+const banDialogOpen = ref(false);
+const banReason = ref('');
+const banMethod = ref<'drop' | 'status403'>('drop');
+
+function openBan(row: IpIdentityRow): void {
   if (isLocal(row.ip)) {
     ElMessage.warning(t('ipIdentity.localBanBlocked'));
     return;
   }
-  let reason = '';
+  banDialogIp.value = row.ip;
+  banReason.value = '';
+  banMethod.value = 'drop';
+  banDialogOpen.value = true;
+}
+
+async function confirmBan(): Promise<void> {
+  const ip = banDialogIp.value;
+  if (!ip) return;
+  busyIp.value = ip;
   try {
-    const res = await ElMessageBox.prompt(t('ipIdentity.banConfirm', { ip: row.ip }), t('ipIdentity.banReason'), {
-      confirmButtonText: t('ipIdentity.ban'),
-      cancelButtonText: t('common.cancel'),
-      inputPlaceholder: t('ipIdentity.banReasonPlaceholder'),
-      inputValue: '',
-    });
-    reason = res.value ?? '';
-  } catch {
-    return;
-  }
-  busyIp.value = row.ip;
-  try {
-    await banIp(row.ip, reason);
+    await banIp(ip, banReason.value, banMethod.value);
+    banDialogOpen.value = false;
     ElMessage.success(t('ipIdentity.banDone'));
     await load();
   } catch (e) {
@@ -230,7 +233,7 @@ onMounted(load);
             :loading="busyIp === row.ip"
             :disabled="isLocal(row.ip)"
             :title="isLocal(row.ip) ? t('ipIdentity.localBanBlocked') : ''"
-            @click="ban(row)"
+            @click="openBan(row)"
           >
             {{ isLocal(row.ip) ? t('ipIdentity.local') : t('ipIdentity.ban') }}
           </el-button>
@@ -308,7 +311,7 @@ onMounted(load);
               :loading="busyIp === row.ip"
               :disabled="isLocal(row.ip)"
               :title="isLocal(row.ip) ? t('ipIdentity.localBanBlocked') : ''"
-              @click="ban(row)"
+              @click="openBan(row)"
             >
               {{ isLocal(row.ip) ? t('ipIdentity.local') : t('ipIdentity.ban') }}
             </el-button>
@@ -317,10 +320,34 @@ onMounted(load);
       </el-table>
       <div v-if="rows.length === 0 && !loading" class="empty">{{ t('ipIdentity.empty') }}</div>
     </div>
+
+    <!-- 封禁弹窗：原因 + 处置方式 -->
+    <el-dialog v-model="banDialogOpen" :title="t('ipIdentity.ban')" width="min(380px, 92vw)">
+      <p class="ban-dialog-ip mono">{{ banDialogIp }}</p>
+      <el-input v-model="banReason" :placeholder="t('ipIdentity.banReasonPlaceholder')" clearable />
+      <el-radio-group v-model="banMethod" class="ban-method">
+        <el-radio value="drop">{{ t('traffic.banMethodDrop') }}</el-radio>
+        <el-radio value="status403">{{ t('traffic.banMethod403') }}</el-radio>
+      </el-radio-group>
+      <template #footer>
+        <el-button @click="banDialogOpen = false">{{ t('common.cancel') }}</el-button>
+        <el-button type="danger" :loading="!!busyIp" @click="confirmBan">{{ t('ipIdentity.ban') }}</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <style scoped>
+.ban-dialog-ip {
+  margin: 0 0 10px;
+  font-size: 13px;
+}
+.ban-method {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
 .filters {
   display: flex;
   align-items: center;

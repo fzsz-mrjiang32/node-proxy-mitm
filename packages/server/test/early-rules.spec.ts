@@ -211,14 +211,14 @@ describe('sanitizeRedirectTarget', () => {
 });
 
 describe('drop', () => {
-  it('silent：直接断连，不写响应，落库 status=0 / errorType=dropped', async () => {
+  it('silent：直接断连，不写响应，落库 status=999（丢弃约定码）/ errorType=dropped', async () => {
     const { res, req, record } = await run([makeRule({ action: 'drop', dropMode: 'silent' })]);
     expect(req.socket.destroyed).toBe(true);
     expect(req.socket.reset).toBe(false);
     expect(res.ended).toBe(false);
     expect(record).toHaveBeenCalledTimes(1);
     const input = record.mock.calls[0][0] as { status: number; errorType: string; note: string };
-    expect(input.status).toBe(0);
+    expect(input.status).toBe(999);
     expect(input.errorType).toBe('dropped');
     expect(input.note).toBe('drop:rule-1');
   });

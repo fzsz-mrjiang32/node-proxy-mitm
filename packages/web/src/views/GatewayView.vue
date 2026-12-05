@@ -94,8 +94,87 @@ function resetSiteForm(): void {
   });
 }
 
+/* ------- 站点证书模式：自签 / 已有 / LE 域名挑战 / LE HTTP 挑战 / 上传 ------- */
+
+type SiteCertMode = 'existing' | 'self' | 'le-dns' | 'le-http' | 'upload';
+const siteCertMode = ref<SiteCertMode>('existing');
+const siteCert = reactive({ dnsAccountId: '', keyType: 'ec-256', certPem: '', keyPem: '' });
+/** LE 挑战已在后台发起（保存站点时用于切换成功提示） */
+const siteCertPending = ref(false);
+
+function resetSiteCert(): void {
+  siteCertMode.value = 'existing';
+  siteCertPending.value = false;
+  Object.assign(siteCert, { dnsAccountId: accounts.value[0]?.id ?? '', keyType: 'ec-256', certPem: '', keyPem: '' });
+}
+
+/** 站点主域名：第一个非通配符的 serverName（通配符无法作为证书 CN 签发自签/上传） */
+function sitePrimaryDomain(): string {
+  const names = siteForm.serverNames.split(',').map((s) => s.trim()).filter(Boolean);
+  return names.find((n) => !n.startsWith('*')) ?? names[0] ?? '';
+}
+
+/** 站点域名含通配符 → HTTP-01 无法验证（ACME 规范），只能 DNS-01 */
+const siteIsWildcard = computed(() =>
+  siteForm.serverNames.split(',').map((s) => s.trim()).some((n) => n.startsWith('*')),
+);
+
+/**
+ * 按当前证书模式准备证书并把 id 写回 siteForm.certificateId。
+ * LE 两种挑战只创建证书记录并后台签发（与证书页行为一致），不阻塞保存站点。
+ */
+async function resolveSiteCert(): Promise<void> {
+  siteCertPending.value = false;
+  const mode = siteCertMode.value;
+  if (mode === 'existing') {
+    siteForm.certificateId = siteForm.certificateId || '';
+    return;
+  }
+  const domain = sitePrimaryDomain();
+  if (!domain) throw new Error(t('gateway.certNeedDomain'));
+  if (mode === 'self') {
+    const r = await gql<{ createSelfSignedCert: { id: string } }>(
+      `mutation($d: String!, $a: String) { createSelfSignedCert(domain: $d, altNames: $a) { id } }`,
+      { d: domain, a: siteForm.serverNames || null },
+    );
+    siteForm.certificateId = r.createSelfSignedCert.id;
+    return;
+  }
+  if (mode === 'upload') {
+    if (!siteCert.certPem.trim() || !siteCert.keyPem.trim()) throw new Error(t('gateway.certUploadRequired'));
+    const r = await gql<{ uploadCertificate: { id: string } }>(
+      `mutation($d: String!, $c: String!, $k: String!, $a: String) { uploadCertificate(domain: $d, certPem: $c, keyPem: $k, altNames: $a) { id } }`,
+      { d: domain, c: siteCert.certPem, k: siteCert.keyPem, a: null },
+    );
+    siteForm.certificateId = r.uploadCertificate.id;
+    return;
+  }
+  // LE：域名挑战（DNS-01）/ HTTP 挑战（HTTP-01）
+  const challenge = mode === 'le-dns' || siteIsWildcard.value ? 'dns-01' : 'http-01';
+  const alt = siteForm.serverNames.split(',').map((s) => s.trim()).filter((n) => n && n !== domain).join(',');
+  const r = await gql<{ createCertificate: { id: string } }>(
+    `mutation($d: String!, $a: String, $acc: String, $kt: String, $ch: String) {
+      createCertificate(domain: $d, altNames: $a, dnsAccountId: $acc, keyType: $kt, challenge: $ch) { id }
+    }`,
+    {
+      d: domain,
+      a: alt || null,
+      acc: challenge === 'dns-01' ? siteCert.dnsAccountId || null : null,
+      kt: siteCert.keyType,
+      ch: challenge,
+    },
+  );
+  siteForm.certificateId = r.createCertificate.id;
+  // 签发耗时（DNS 传播 / LE 验证），后台跑，前端靠证书页轮询看结果
+  void gql(`mutation($id: ID!) { issueCertificate(id: $id) }`, { id: r.createCertificate.id }).catch(
+    () => undefined,
+  );
+  siteCertPending.value = true;
+}
+
 function openCreateSite(): void {
   resetSiteForm();
+  resetSiteCert();
   siteDialog.value = true;
 }
 
@@ -126,6 +205,7 @@ function openEditSite(s: Site): void {
     cacheEnabled: s.cacheEnabled === true,
     cacheTtl: typeof s.cacheTtl === 'number' ? s.cacheTtl : 60,
   });
+  resetSiteCert();
   siteDialog.value = true;
 }
 
@@ -181,6 +261,9 @@ async function submitSite(): Promise<void> {
   }
   saving.value = true;
   try {
+    // 按证书模式先准备证书（自签/上传同步完成，LE 后台异步签发）
+    await resolveSiteCert();
+    siteForm.autoCert = false; // 证书已由模式选择器负责，避免服务端重复 provision
     if (editingSiteId.value) {
       await gql(
         `mutation($id: ID!, $input: SiteInput!) { updateSite(id: $id, input: $input) { id } }`,
@@ -190,7 +273,7 @@ async function submitSite(): Promise<void> {
       await gql(`mutation($input: SiteInput!) { createSite(input: $input) { id } }`, { input: siteInput.value });
     }
     siteDialog.value = false;
-    ElMessage.success(siteForm.autoCert ? t('gateway.certPending') : t('gateway.siteSaved'));
+    ElMessage.success(siteCertPending.value ? t('gateway.certPending') : t('gateway.siteSaved'));
     await loadAll();
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
@@ -735,6 +818,7 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
               <template #default="{ row }">
                 <div class="cell-name mono">{{ row.domain }}</div>
                 <div class="small muted" v-if="row.altNames">{{ row.altNames }}</div>
+                <div v-if="row.hasKey === false" class="small bad">{{ t('gateway.certNoKey') }}</div>
               </template>
             </el-table-column>
             <el-table-column :label="t('gateway.certProvider')" width="130">
@@ -869,7 +953,16 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
 
         <div class="map-preview mono">{{ mappingPreview }}</div>
 
-        <div class="grid-2">
+        <div class="sec-label">{{ t('gateway.certSection') }}</div>
+        <el-radio-group v-model="siteCertMode" class="proto-group cert-mode-group">
+          <el-radio-button value="existing">{{ t('gateway.certModeExisting') }}</el-radio-button>
+          <el-radio-button value="le-dns">{{ t('gateway.certModeLeDns') }}</el-radio-button>
+          <el-radio-button value="le-http">{{ t('gateway.certModeLeHttp') }}</el-radio-button>
+          <el-radio-button value="self">{{ t('gateway.certModeSelf') }}</el-radio-button>
+          <el-radio-button value="upload">{{ t('gateway.certModeUpload') }}</el-radio-button>
+        </el-radio-group>
+
+        <div v-if="siteCertMode === 'existing'" class="grid-2">
           <el-form-item :label="t('gateway.certificate')">
             <el-select v-model="siteForm.certificateId" clearable style="width: 100%" :placeholder="t('gateway.certPick')">
               <el-option v-for="c in certs" :key="c.id" :label="certOptionLabel(c)" :value="c.id" />
@@ -879,25 +972,42 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
               <a href="#" @click.prevent="tab = 'certs'">{{ t('gateway.tabCerts') }}</a>
             </div>
           </el-form-item>
-          <el-form-item :label="t('gateway.identityModule')">
-            <el-select v-model="siteForm.identityModuleId" clearable style="width: 100%">
-              <el-option v-for="m in modules" :key="m.id" :label="m.name" :value="m.id" />
-            </el-select>
-          </el-form-item>
         </div>
-
-        <div class="cert-auto">
-          <div class="cert-auto-main">
-            <el-checkbox v-model="siteForm.autoCert" :disabled="!siteForm.serverNames.trim()">
-              {{ t('gateway.autoCert') }}
-            </el-checkbox>
-            <div class="hint">{{ t('gateway.autoCertHint') }}</div>
-          </div>
-          <span v-if="accounts.length === 0" class="cf-tip">
+        <el-form-item v-else-if="siteCertMode === 'le-dns'" :label="t('gateway.dnsAccount')">
+          <el-select
+            v-model="siteCert.dnsAccountId"
+            style="width: 100%"
+            :placeholder="accounts.length ? t('gateway.certPickDns') : t('gateway.cfMissing')"
+          >
+            <el-option v-for="a in accounts" :key="a.id" :label="a.name" :value="a.id" />
+          </el-select>
+          <div v-if="accounts.length === 0" class="hint">
             {{ t('gateway.cfMissing') }} ·
-            <a href="#" @click.prevent="router.push('/plugins')">{{ t('gateway.goCf') }}</a>
-          </span>
+            <a href="#" @click.prevent="router.push('/gateway/dns')">{{ t('gateway.goCf') }}</a>
+          </div>
+          <div class="hint">{{ t('gateway.certModeLeDnsHint') }}</div>
+        </el-form-item>
+        <div v-else-if="siteCertMode === 'le-http'" class="cert-mode-body">
+          <div class="hint">{{ t('gateway.certModeLeHttpHint') }}</div>
+          <div v-if="siteIsWildcard" class="hint warn">{{ t('gateway.wildcardForceDns') }}</div>
         </div>
+        <div v-else-if="siteCertMode === 'self'" class="cert-mode-body">
+          <div class="hint">{{ t('gateway.certModeSelfHint') }}</div>
+        </div>
+        <template v-else>
+          <el-form-item :label="t('gateway.certPem')">
+            <el-input v-model="siteCert.certPem" type="textarea" :rows="5" class="mono" />
+          </el-form-item>
+          <el-form-item :label="t('gateway.certKeyPem')">
+            <el-input v-model="siteCert.keyPem" type="textarea" :rows="5" class="mono" />
+          </el-form-item>
+        </template>
+
+        <el-form-item :label="t('gateway.identityModule')">
+          <el-select v-model="siteForm.identityModuleId" clearable style="width: 100%">
+            <el-option v-for="m in modules" :key="m.id" :label="m.name" :value="m.id" />
+          </el-select>
+        </el-form-item>
 
         <el-form-item :label="t('gateway.extraHeaders')">
           <el-input v-model="siteForm.extraHeaders" class="mono" placeholder='{"X-Foo":"bar"}' />
@@ -1325,6 +1435,23 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
   display: flex;
   flex-wrap: wrap;
   margin-bottom: 12px;
+}
+/* 证书模式按钮组：5 个选项文案长，移动端允许换行堆叠 */
+.cert-mode-group {
+  margin-bottom: 14px;
+}
+.cert-mode-group :deep(.el-radio-button) {
+  margin: 0 6px 6px 0;
+}
+.cert-mode-body {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--field);
+  border: 1px solid var(--line-soft);
+  margin-bottom: 14px;
+}
+.cert-mode-body .hint {
+  margin: 0;
 }
 .cert-auto {
   display: flex;

@@ -5,4 +5,4 @@
  * 「侧栏还挂着 v0.6.0」的尴尬。现在 UI 里一律引用 APP_VERSION，
  * 发布新版本时只需要改这一个常量（服务端版本以 version.json 为准）。
  */
-export const APP_VERSION = 'v0.7.0';
+export const APP_VERSION = 'v0.7.1';

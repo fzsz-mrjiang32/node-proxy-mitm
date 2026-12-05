@@ -318,7 +318,7 @@ onMounted(load);
       </el-table>
     </div>
 
-    <el-dialog v-model="configOpen" :title="`${t('plugins.config')} · ${configTarget?.name ?? ''}`" width="520px">
+    <el-dialog v-model="configOpen" :title="`${t('plugins.config')} · ${configTarget?.name ?? ''}`" width="min(520px, 94vw)">
       <div v-if="configFields.length > 0" class="cfg-form">
         <div v-for="f in configFields" :key="f.key" class="cfg-row">
           <div class="cfg-main">
@@ -361,7 +361,7 @@ onMounted(load);
       </template>
     </el-dialog>
 
-    <el-dialog v-model="dnsOpen" :title="t('gateway.dnsAccount')" width="520px">
+    <el-dialog v-model="dnsOpen" :title="t('gateway.dnsAccount')" width="min(520px, 94vw)">
       <el-form label-position="top">
         <el-form-item :label="t('gateway.name')"><el-input v-model="dnsForm.name" /></el-form-item>
         <el-form-item :label="t('gateway.dnsToken')">
@@ -511,6 +511,17 @@ onMounted(load);
   gap: 18px;
   padding: 12px 0;
   border-bottom: 1px solid var(--line-soft);
+}
+/* 手机：标签与控件上下堆叠，避免横向挤压/滚动 */
+@media (max-width: 560px) {
+  .cfg-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .cfg-ctl {
+    width: 100%;
+  }
 }
 .cfg-row:last-child {
   border-bottom: 0;

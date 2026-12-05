@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { useRoute } from 'vue-router';
 import { Refresh } from '@element-plus/icons-vue';
 import PageHeader from '../components/PageHeader.vue';
 import TrafficDrawer from '../components/TrafficDrawer.vue';
@@ -30,8 +31,11 @@ const filters = reactive({
   method: '',
   kind: '',
   status: '',
+  /** 封禁访问：'' = 隐藏（默认） / only = 只看 / all = 全部 */
+  banned: '',
 });
 const filtersOpen = ref(false);
+const route = useRoute();
 
 /** 用户筛选：远程搜索 DISTINCT userName */
 const userOptions = ref<string[]>([]);
@@ -67,8 +71,25 @@ function applyRange(key: string): void {
   void load(true);
 }
 
-/* IP 封禁已收敛到详情抽屉（TrafficDrawer）与 IP 身份页：
-   列表行放按钮容易误触且信息密度过高，v0.7.0 移除 */
+/* IP 封禁按钮只在详情抽屉与 IP 身份页；列表行只展示「已封禁」标签：
+   按钮放列表行容易误触，但封禁状态必须可见，且抽屉操作后要回传同步 */
+const bannedSet = ref<Set<string>>(new Set());
+
+async function loadBanState(): Promise<void> {
+  try {
+    const data = await gql<{ bannedIps: Array<{ ip: string }> }>(`query { bannedIps { ip } }`);
+    bannedSet.value = new Set(data.bannedIps.map((r) => r.ip));
+  } catch {
+    /* 状态拉取失败不影响列表，仅标签暂缺 */
+  }
+}
+
+/** 抽屉封禁/解封成功后回传：本地集合立即同步，列表标签随之刷新 */
+function onBannedChange(ip: string, banned: boolean): void {
+  if (banned) bannedSet.value.add(ip);
+  else bannedSet.value.delete(ip);
+}
+
 const drawerOpen = ref(false);
 const current = ref<TrafficRow | null>(null);
 
@@ -93,7 +114,7 @@ const LIST_QUERY = `query Traffic($filter: TrafficFilterInput) {
       timingRuleMs timingUpstreamMs timingBodyMs reqSize respSize errorType errorMessage
       clientIp clientIpGeo upstreamIp upstreamPort httpVersion tlsVersion
       timingDnsMs timingTcpMs timingTlsMs timingTtfbMs timingDownloadMs
-      reqContentType userName accountKey deviceKey tokenHash kind siteName siteId
+      reqContentType userName accountKey deviceKey tokenHash kind siteName siteId note
     }
   }
 }`;
@@ -108,6 +129,8 @@ function buildFilter(limit: number, offset: number): TrafficFilter {
   if (filters.method) filter.method = filters.method;
   if (filters.kind) filter.kind = filters.kind;
   if (filters.status.trim() && !Number.isNaN(Number(filters.status))) filter.status = Number(filters.status);
+  // 封禁访问：默认隐藏，可在筛选里只看 / 全部
+  filter.banned = filters.banned === 'only' || filters.banned === 'all' ? filters.banned : 'hide';
   const hours = RANGES.find((r) => r.key === rangeKey.value)?.hours ?? 0;
   if (hours > 0) filter.from = new Date(Date.now() - hours * 3600_000).toISOString();
   return filter;
@@ -155,6 +178,7 @@ function resetFilters(): void {
   filters.method = '';
   filters.kind = '';
   filters.status = '';
+  filters.banned = '';
   void load(true);
 }
 
@@ -248,6 +272,13 @@ watch(sentinel, () => observeSentinel());
 
 let timer: number | undefined;
 onMounted(async () => {
+  // 概览页 Top 路径点击跳转：?path=xxx 预置路径过滤
+  const qp = route.query.path;
+  if (typeof qp === 'string' && qp.trim()) {
+    filters.path = qp.trim();
+    filtersOpen.value = true;
+  }
+  void loadBanState();
   await load(true);
   observeSentinel();
   timer = window.setInterval(() => void probe(), 10000);
@@ -322,6 +353,11 @@ onUnmounted(() => {
         <el-option :label="t('traffic.all')" value="" />
         <el-option v-for="k in kinds" :key="k.value" :label="t(k.key)" :value="k.value" />
       </el-select>
+      <el-select v-model="filters.banned" class="f-banned" :placeholder="t('traffic.bannedFilterHide')" @change="load(true)">
+        <el-option :label="t('traffic.bannedFilterHide')" value="" />
+        <el-option :label="t('traffic.bannedFilterOnly')" value="only" />
+        <el-option :label="t('traffic.bannedFilterAll')" value="all" />
+      </el-select>
       <el-input v-model="filters.status" :placeholder="t('traffic.filterStatus')" clearable class="f-status" @keyup.enter="load(true)" />
       <button class="btn" @click="load(true)">{{ t('common.search') }}</button>
       <button class="btn" @click="resetFilters">{{ t('common.reset') }}</button>
@@ -347,6 +383,13 @@ onUnmounted(() => {
         </div>
         <div class="filters-row">
           <el-input v-model="filters.status" :placeholder="t('traffic.filterStatus')" clearable @keyup.enter="load(true)" />
+          <el-select v-model="filters.banned" :placeholder="t('traffic.bannedFilterHide')" @change="load(true)">
+            <el-option :label="t('traffic.bannedFilterHide')" value="" />
+            <el-option :label="t('traffic.bannedFilterOnly')" value="only" />
+            <el-option :label="t('traffic.bannedFilterAll')" value="all" />
+          </el-select>
+        </div>
+        <div class="filters-row">
           <button class="btn" @click="load(true)">{{ t('common.search') }}</button>
           <button class="btn" @click="resetFilters">{{ t('common.reset') }}</button>
         </div>
@@ -393,6 +436,7 @@ onUnmounted(() => {
         <el-table-column :label="t('traffic.clientIp')" min-width="140">
           <template #default="{ row }">
             <span class="mono">{{ row.clientIp || t('common.none') }}</span>
+            <span v-if="row.clientIp && bannedSet.has(row.clientIp)" class="banned-tag">{{ t('traffic.bannedTag') }}</span>
             <span v-if="row.clientIpGeo" class="geo muted">{{ row.clientIpGeo }}</span>
           </template>
         </el-table-column>
@@ -442,12 +486,14 @@ onUnmounted(() => {
             {{ row.userName || t('common.none') }} · {{ row.siteName || t('traffic.defaultSite') }} ·
             {{ row.clientIp || t('common.none') }}
           </span>
+          <span v-if="row.clientIp && bannedSet.has(row.clientIp)" class="banned-tag">{{ t('traffic.bannedTag') }}</span>
           <span class="t-metrics">
             <span class="mono" :class="durationClass(row.durationMs)">{{ formatMs(row.durationMs) }}</span>
             <span class="mono muted">{{ formatBytes(row.respSize) }}</span>
             <span class="mono muted t-clock">{{ clock(row.ts) }}</span>
           </span>
         </div>
+        <div v-if="row.clientIpGeo" class="t-geo muted mono">{{ row.clientIpGeo }}</div>
       </div>
     </div>
 
@@ -457,7 +503,7 @@ onUnmounted(() => {
       <span v-else-if="rows.length > 0" class="mono muted">{{ t('traffic.noMore') }}</span>
     </div>
 
-    <TrafficDrawer v-model="drawerOpen" :row="current" @select="open" />
+    <TrafficDrawer v-model="drawerOpen" :row="current" :banned="current?.clientIp ? bannedSet.has(current.clientIp) : false" @select="open" @banned-change="onBannedChange" />
   </div>
 </template>
 
@@ -521,6 +567,9 @@ onUnmounted(() => {
 }
 .f-kind {
   width: 116px;
+}
+.f-banned {
+  width: 150px;
 }
 .f-status {
   width: 116px;
@@ -671,5 +720,23 @@ onUnmounted(() => {
   display: block;
   font-size: 10.5px;
   margin-top: 2px;
+}
+/* 「已封禁」标签：列表行可见，状态由 bannedSet 驱动（抽屉操作后同步） */
+.banned-tag {
+  flex: none;
+  display: inline-block;
+  margin-left: 5px;
+  font-size: 10px;
+  line-height: 1;
+  padding: 2.5px 6px;
+  border-radius: 999px;
+  color: var(--warn, #d97706);
+  border: 1px solid currentColor;
+  white-space: nowrap;
+}
+/* 移动卡片第三行：IP 归属地 */
+.t-geo {
+  font-size: 10.5px;
+  margin-top: 3px;
 }
 </style>

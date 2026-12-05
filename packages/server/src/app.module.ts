@@ -6,11 +6,10 @@ import path from 'node:path';
 
 import { PrismaModule } from './prisma/prisma.module';
 import { AuthModule } from './auth/auth.module';
+import { TrafficModule } from './traffic/traffic.module';
 import { GraphqlAuthMiddleware } from './auth/graphql-auth.middleware';
-import { ProtocolService } from './protocol/protocol.service';
 import { AppConfigService, normalizeConsolePath } from './config/app-config.service';
 import { RulesService } from './rules/rules.service';
-import { TrafficService } from './traffic/traffic.service';
 import { SessionsService } from './traffic/sessions.service';
 import { BannedService } from './traffic/banned.service';
 import { IdentityService } from './traffic/identity.service';
@@ -69,13 +68,12 @@ const CONSOLE_PATH = normalizeConsolePath(process.env.CONSOLE_PATH);
     }),
     PrismaModule,
     AuthModule,
+    TrafficModule,
   ],
   controllers: [RawController, ToolsController, OtaController, ReplayController, EventsController, AssetController],
   providers: [
-    ProtocolService,
     AppConfigService,
     RulesService,
-    TrafficService,
     SessionsService,
     BannedService,
     IdentityService,

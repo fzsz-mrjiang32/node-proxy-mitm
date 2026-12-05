@@ -217,6 +217,8 @@ export interface TrafficFilter {
   userNames?: string[];
   method?: string;
   kind?: string;
+  /** 封禁访问：only=只看 / all=全部 / hide=隐藏（默认） */
+  banned?: string;
   status?: number;
   from?: string;
   to?: string;

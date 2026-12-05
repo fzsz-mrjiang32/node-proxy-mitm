@@ -38,6 +38,8 @@ export interface AppConfigView {
   theme: string;
   /** 错误率可信所需的最小样本数（低于该值时前端显示「样本不足」） */
   minErrorSamples: number;
+  /** IP 封禁默认方式：drop=丢弃连接（999）/ status403=返回 403 */
+  bannedDefaultMethod: string;
 }
 
 /** 规范化控制台路径：必须以 / 开头、不以 / 结尾，且不能是根 */
@@ -86,6 +88,7 @@ export class AppConfigService implements OnModuleInit {
       defaultProxy: process.env.DEFAULT_PROXY !== '0',
       theme: process.env.THEME === 'dark' ? 'dark' : 'light',
       minErrorSamples: Number(process.env.MIN_ERROR_SAMPLES ?? 20) || 20,
+      bannedDefaultMethod: process.env.BANNED_DEFAULT_METHOD === 'status403' ? 'status403' : 'drop',
     };
   }
 
@@ -105,6 +108,7 @@ export class AppConfigService implements OnModuleInit {
           defaultProxy: env.defaultProxy,
           theme: env.theme,
           minErrorSamples: env.minErrorSamples,
+          bannedDefaultMethod: env.bannedDefaultMethod,
         },
       });
       this.logger.log(`初始化 AppConfig: upstream=${env.upstreamBase} console=${env.consolePath}`);
@@ -128,6 +132,7 @@ export class AppConfigService implements OnModuleInit {
           defaultProxy: row.defaultProxy,
           theme: row.theme,
           minErrorSamples: row.minErrorSamples ?? env.minErrorSamples,
+          bannedDefaultMethod: row.bannedDefaultMethod ?? env.bannedDefaultMethod,
         }
       : env;
     this.cachedAt = now;
@@ -155,6 +160,7 @@ export class AppConfigService implements OnModuleInit {
         patch.minErrorSamples === undefined
           ? current.minErrorSamples
           : Math.min(100000, Math.max(1, Math.round(patch.minErrorSamples))),
+      bannedDefaultMethod: patch.bannedDefaultMethod === 'status403' ? 'status403' : patch.bannedDefaultMethod === 'drop' ? 'drop' : current.bannedDefaultMethod,
     };
     await this.prisma.appConfig.update({
       where: { id: 'singleton' },
@@ -168,6 +174,7 @@ export class AppConfigService implements OnModuleInit {
         defaultProxy: next.defaultProxy,
         theme: next.theme,
         minErrorSamples: next.minErrorSamples,
+        bannedDefaultMethod: next.bannedDefaultMethod,
       },
     });
     this.cache = next;

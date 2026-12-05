@@ -100,7 +100,11 @@ export class TlsService {
     const rows = await this.prisma.certificate.findMany({ where: { status: 'active' } });
     const map = new Map<string, TlsPair>();
     for (const row of rows) {
-      if (!row.keyPem || !row.certPem) continue;
+      if (!row.keyPem || !row.certPem) {
+        // 缺私钥的证书永远无法被 SNI 选中（表现为回落自签），打日志帮运维定位
+        this.logger.warn(`证书 ${row.domain}（${row.provider}）缺少私钥或证书体，已跳过：请在证书页重新签发`);
+        continue;
+      }
       const pair: TlsPair = {
         key: Buffer.from(row.keyPem),
         cert: Buffer.from(row.certPem),

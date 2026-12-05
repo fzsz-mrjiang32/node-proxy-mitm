@@ -28,6 +28,7 @@ export class ConfigResolver {
       defaultProxy: c.defaultProxy,
       theme: c.theme,
       minErrorSamples: c.minErrorSamples,
+      bannedDefaultMethod: c.bannedDefaultMethod,
     };
   }
 
@@ -38,6 +39,7 @@ export class ConfigResolver {
       loginExpiredStatus: input.loginExpiredStatus,
       loginExpiredMessage: input.loginExpiredMessage,
       minErrorSamples: input.minErrorSamples,
+      bannedDefaultMethod: input.bannedDefaultMethod,
     });
     return {
       upstreamBase: c.upstreamBase,
@@ -49,6 +51,7 @@ export class ConfigResolver {
       defaultProxy: c.defaultProxy,
       theme: c.theme,
       minErrorSamples: c.minErrorSamples,
+      bannedDefaultMethod: c.bannedDefaultMethod,
     };
   }
 

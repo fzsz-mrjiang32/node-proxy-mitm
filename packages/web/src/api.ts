@@ -206,7 +206,9 @@ export async function gqlBatch<T extends unknown[] = unknown[]>(items: BatchQuer
         vars[alias] = item.variables?.[name] ?? null;
       }
     }
-    fields.push(`b${i}: {${bodyText}}`);
+    // 别名后必须直接跟字段：b0: ipIdentities(...) { ... }
+    // 之前写成 b0: { ... } 是非法文档，会报 "Expected Name, found '{'"
+    fields.push(`b${i}: ${bodyText.trim()}`);
   });
 
   const doc = `query Batch(${defs.join(', ')}) {\n${fields.join('\n')}\n}`;
@@ -422,11 +424,15 @@ export async function fetchIpIdentities(params: {
   return data.ipIdentities;
 }
 
-/** 封禁 IP（复用网关页已有的 banIp mutation） */
-export async function banIp(ip: string, reason?: string): Promise<boolean> {
+/** 封禁 IP（复用网关页已有的 banIp mutation）；method: drop=丢弃连接 / status403=返回 403，缺省用全局默认 */
+export async function banIp(ip: string, reason?: string, method?: string): Promise<boolean> {
   const data = await gql<{ banIp: { id: string } | null }>(
-    `mutation BanIp($ip: String!, $reason: String) { banIp(ip: $ip, reason: $reason) { id } }`,
-    { ip, reason: reason && reason.trim() ? reason.trim() : null },
+    `mutation BanIp($ip: String!, $reason: String, $method: String) { banIp(ip: $ip, reason: $reason, method: $method) { id } }`,
+    {
+      ip,
+      reason: reason && reason.trim() ? reason.trim() : null,
+      method: method === 'drop' || method === 'status403' ? method : null,
+    },
   );
   return Boolean(data.banIp);
 }

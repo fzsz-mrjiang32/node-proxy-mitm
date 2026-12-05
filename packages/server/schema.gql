@@ -29,6 +29,7 @@ type BannedIp {
   expiresAt: DateTime
   id: ID!
   ip: String!
+  method: String!
   reason: String
 }
 
@@ -79,6 +80,7 @@ type CertificateDetail {
 }
 
 type Config {
+  bannedDefaultMethod: String!
   consoleEnabled: Boolean!
   consolePath: String!
   consolePort: Int!
@@ -255,7 +257,7 @@ type KickResult {
 type Mutation {
   appendRewriteStep(mode: String = "append", ruleId: ID!, step: String!): Boolean!
   banDevice(deviceKey: String!, reason: String): Boolean!
-  banIp(expiresAt: DateTime, ip: String!, reason: String): BannedIp!
+  banIp(expiresAt: DateTime, ip: String!, method: String, reason: String): BannedIp!
   banSession(id: ID!, reason: String): Boolean!
   batchBanSessions(ids: [ID!]!, reason: String): BatchResult!
   batchDeleteRules(ids: [ID!]!): BatchResult!
@@ -549,6 +551,7 @@ type StepPreview {
 }
 
 input TrafficFilterInput {
+  banned: String
   deviceKey: String
   from: DateTime
   kind: String
@@ -577,6 +580,7 @@ type TrafficLog {
   kind: String
   matchedRuleId: String
   method: String!
+  note: String
   path: String!
   query: String
   reqBody: String
@@ -614,6 +618,7 @@ type TrafficPage {
 }
 
 input UpdateConfigInput {
+  bannedDefaultMethod: String
   loginExpiredMessage: String
   loginExpiredStatus: Int
   minErrorSamples: Int

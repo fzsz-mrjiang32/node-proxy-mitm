@@ -63,6 +63,8 @@ export interface TrafficFilter {
   userNames?: string[];
   deviceKey?: string;
   kind?: string;
+  /** 封禁访问：only=只看 / all=全部 / hide=隐藏（默认） */
+  banned?: 'only' | 'all' | 'hide';
   limit?: number;
   offset?: number;
 }
@@ -74,6 +76,10 @@ const MIN_SAMPLES_FOR_ERROR_RATE = Number(process.env.MIN_ERROR_SAMPLES ?? 20);
 
 /** 按小时分桶最多返回的桶数（概览面板只展示一天） */
 const MAX_HOURLY_BUCKETS = 24;
+/** 流量日志总行数上限：肉鸡高频扫射（数百 req/s）时 30 天策略挡不住硬盘写满，按量兜底 */
+const TRAFFIC_MAX_ROWS = Math.max(10_000, Number(process.env.TRAFFIC_MAX_ROWS ?? 200_000));
+/** 审计日志总行数上限 */
+const AUDIT_MAX_ROWS = Math.max(5_000, Number(process.env.AUDIT_MAX_ROWS ?? 50_000));
 
 /** 状态码分布 */
 export interface StatusBuckets {
@@ -126,6 +132,8 @@ function round2(v: number): number {
   return Math.round(v * 100) / 100;
 }
 
+// 由 TrafficModule 提供并导出：AuthModule 与 AppModule 共享同一实例，
+// 避免各模块各自实例化导致清理定时器重复。
 @Injectable()
 export class TrafficService implements OnModuleInit {
   private readonly logger = new Logger(TrafficService.name);
@@ -135,16 +143,95 @@ export class TrafficService implements OnModuleInit {
     private readonly protocol: ProtocolService,
   ) {}
 
-  /** 流量保留 30 天（用户要求可回溯近 30 天）；每小时检查一次，只删过期数据 */
+  /** 流量保留 30 天 + 总行数上限；每小时检查一次，肉鸡高频扫射场景下防止日志写满硬盘 */
   onModuleInit(): void {
     const timer = setInterval(() => {
-      void this.pruneOlderThan(30)
-        .then((n) => {
-          if (n > 0) this.logger.log(`已清理 ${n} 条超过 30 天的流量记录`);
-        })
-        .catch((e) => this.logger.warn(`流量清理失败: ${String(e)}`));
+      void this.pruneLoop().catch((e) => this.logger.warn(`日志清理失败: ${String(e)}`));
     }, 3600_000);
     timer.unref?.();
+    // 启动后 20s 也跑一次：长期停机 / 首次升级后先把存量清掉
+    setTimeout(() => void this.pruneLoop().catch(() => undefined), 20_000).unref?.();
+  }
+
+  /**
+   * 周期清理入口：按时间（30 天）+ 按行数上限 + 审计表，一路做完。
+   * 高频扫射下一小时可写入百万行，光按时间删不够，行数上限才是兜底。
+   */
+  private async pruneLoop(): Promise<void> {
+    const expired = await this.pruneOlderThan(30);
+    if (expired > 0) this.logger.log(`已清理 ${expired} 条超过 30 天的流量记录`);
+    const capped = await this.pruneOverCap();
+    if (capped > 0) this.logger.log(`流量记录超出上限 ${TRAFFIC_MAX_ROWS}，已清理 ${capped} 条最旧记录`);
+    const auditCapped = await this.pruneAuditOverCap();
+    if (auditCapped > 0) this.logger.log(`审计日志超出上限 ${AUDIT_MAX_ROWS}，已清理 ${auditCapped} 条最旧记录`);
+  }
+
+  /** 保留最近 N 天，返回删除条数 */
+  async pruneOlderThan(days = 30): Promise<number> {
+    const cutoff = new Date(Date.now() - days * 86400_000);
+    const r = await this.prisma.trafficLog.deleteMany({ where: { ts: { lt: cutoff } } });
+    return r.count;
+  }
+
+  /**
+   * 总行数上限：超过 TRAFFIC_MAX_ROWS 时删除最旧的部分。
+   * 用「第 maxRows 条的时间」做分界一次 deleteMany，不逐条删。
+   */
+  async pruneOverCap(maxRows = TRAFFIC_MAX_ROWS): Promise<number> {
+    try {
+      const total = await this.prisma.trafficLog.count();
+      if (total <= maxRows) return 0;
+      const pivot = await this.prisma.trafficLog.findMany({
+        orderBy: { ts: 'desc' },
+        skip: maxRows - 1,
+        take: 1,
+        select: { ts: true },
+      });
+      if (pivot.length === 0) return 0;
+      const r = await this.prisma.trafficLog.deleteMany({ where: { ts: { lt: pivot[0].ts } } });
+      await this.reclaimDisk(r.count);
+      return r.count;
+    } catch (e) {
+      this.logger.warn(`按行数清理流量失败: ${String(e)}`);
+      return 0;
+    }
+  }
+
+  /** 审计日志行数上限（AUDIT_MAX_ROWS，默认 5 万），同一套防膨胀逻辑 */
+  async pruneAuditOverCap(maxRows = AUDIT_MAX_ROWS): Promise<number> {
+    try {
+      const total = await this.prisma.auditLog.count();
+      if (total <= maxRows) return 0;
+      const pivot = await this.prisma.auditLog.findMany({
+        orderBy: { createdAt: 'desc' },
+        skip: maxRows - 1,
+        take: 1,
+        select: { createdAt: true },
+      });
+      if (pivot.length === 0) return 0;
+      const r = await this.prisma.auditLog.deleteMany({ where: { createdAt: { lt: pivot[0].createdAt } } });
+      await this.reclaimDisk(r.count);
+      return r.count;
+    } catch (e) {
+      this.logger.warn(`按行数清理审计日志失败: ${String(e)}`);
+      return 0;
+    }
+  }
+
+  /**
+   * SQLite 的 DELETE 只把页标记为空闲，文件不会自动收缩。
+   * 删过 5 万条时做一次 wal_checkpoint + VACUUM，把磁盘还给系统；
+   * VACUUM 可能耗时数秒，放在清理流程末尾后台执行。
+   */
+  private async reclaimDisk(deleted: number): Promise<void> {
+    if (deleted < 50_000) return;
+    try {
+      await this.prisma.$queryRawUnsafe('PRAGMA wal_checkpoint(TRUNCATE);');
+      await this.prisma.$queryRawUnsafe('VACUUM;');
+      this.logger.log(`已回收磁盘空间（清理 ${deleted} 条后 VACUUM）`);
+    } catch (e) {
+      this.logger.warn(`VACUUM 失败（不影响运行）: ${String(e)}`);
+    }
   }
 
   /** 判断是否二进制：content-type 命中文本关键字 → 文本；否则按二进制处理 */
@@ -214,6 +301,7 @@ export class TrafficService implements OnModuleInit {
           kind: input.kind ?? null,
           siteId: input.siteId ?? null,
           siteName: input.siteName ?? null,
+          note: input.note ?? null,
         },
       });
 
@@ -240,6 +328,10 @@ export class TrafficService implements OnModuleInit {
     }
     if (f.deviceKey) where.deviceKey = f.deviceKey;
     if (f.kind) where.kind = f.kind;
+    // 封禁访问筛选：only=只看拦截记录 / hide=隐藏（默认）/ all=全部。
+    // 注意 Prisma 的 not 不匹配 NULL 行，隐藏时必须显式 OR 上 note IS NULL。
+    if (f.banned === 'only') where.note = 'ip_banned';
+    else if (f.banned === 'hide') where.OR = [{ note: null }, { NOT: { note: 'ip_banned' } }];
     return where;
   }
 
@@ -283,13 +375,6 @@ export class TrafficService implements OnModuleInit {
     return { anchor, items, index: Math.max(0, items.findIndex((x) => x.id === anchor.id)) };
   }
 
-  /** 保留最近 N 天，返回删除条数（每天定时跑一次） */
-  async pruneOlderThan(days = 30): Promise<number> {
-    const cutoff = new Date(Date.now() - days * 86400_000);
-    const r = await this.prisma.trafficLog.deleteMany({ where: { ts: { lt: cutoff } } });
-    return r.count;
-  }
-
   /** /raw/:id 用：二进制还原为原始字节，文本按原编码返回 */
   /** 用户筛选下拉：DISTINCT userName，模糊搜索，最多 50 条 */
   async distinctUsers(search?: string): Promise<string[]> {
@@ -329,7 +414,10 @@ export class TrafficService implements OnModuleInit {
 
     const total = logs.length;
     const matched = logs.filter((l) => !!l.matchedRuleId).length;
-    const errors = logs.filter((l) => l.status >= 400).length;
+    // 错误率只统计「有状态码」的样本：403 拦截等早期分支也带状态码，
+    // 但个别历史记录可能 status=0，不能因为一条脏数据就否定全部样本。
+    const withStatus = logs.filter((l) => l.status > 0);
+    const errors = withStatus.filter((l) => l.status >= 400).length;
     const avg = total ? logs.reduce((s, l) => s + l.durationMs, 0) / total : 0;
 
     // ---- 延迟分位：一次排序复用三个分位，O(n log n) ----
@@ -396,9 +484,10 @@ export class TrafficService implements OnModuleInit {
       total,
       matched,
       avgDurationMs: Math.round(avg * 100) / 100,
-      // 样本不足时错误率按 0 展示，并由 errorRateReady=false 告知前端显示「样本不足」
-      errorRate: total >= minSamples ? Math.round((errors / total) * 10000) / 10000 : 0,
-      errorRateReady: total >= minSamples && logs.every((l) => l.status > 0),
+      // 样本不足时错误率按 0 展示，并由 errorRateReady=false 告知前端显示「样本不足」；
+      // 判断基准是「有状态码的样本数」，避免个别 status=0 的历史记录永久拖垮整个窗口
+      errorRate: withStatus.length >= minSamples ? Math.round((errors / withStatus.length) * 10000) / 10000 : 0,
+      errorRateReady: withStatus.length >= minSamples,
       p50,
       p95,
       p99,

@@ -130,6 +130,8 @@ const form = reactive({
   defaultProxy: true,
   /** 错误率可信所需的最小样本数 */
   minErrorSamples: 20,
+  /** IP 封禁默认方式：drop=丢弃连接 / status403=返回 403 */
+  bannedDefaultMethod: 'drop',
 });
 
 const processSaving = ref(false);
@@ -176,13 +178,15 @@ async function load(): Promise<void> {
         consoleEnabled: boolean;
         defaultProxy: boolean;
         minErrorSamples: number;
+        bannedDefaultMethod: string;
       };
-    }>(`query { config { consolePath consolePort consoleEnabled defaultProxy minErrorSamples } }`);
+    }>(`query { config { consolePath consolePort consoleEnabled defaultProxy minErrorSamples bannedDefaultMethod } }`);
     form.consolePath = data.config.consolePath;
     form.consolePort = data.config.consolePort;
     form.consoleEnabled = data.config.consoleEnabled;
     form.defaultProxy = data.config.defaultProxy;
     form.minErrorSamples = data.config.minErrorSamples ?? 20;
+    form.bannedDefaultMethod = data.config.bannedDefaultMethod === 'status403' ? 'status403' : 'drop';
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
   } finally {
@@ -237,6 +241,19 @@ async function saveSampleThreshold(): Promise<void> {
     await gql(
       `mutation($input: UpdateConfigInput!) { updateConfig(input: $input) { minErrorSamples } }`,
       { input: { minErrorSamples: n } },
+    );
+    ElMessage.success(t('common.saved'));
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  }
+}
+
+/** IP 封禁默认方式：全局兜底，封禁时可按 IP 覆盖 */
+async function saveBannedMethod(): Promise<void> {
+  try {
+    await gql(
+      `mutation($input: UpdateConfigInput!) { updateConfig(input: $input) { bannedDefaultMethod } }`,
+      { input: { bannedDefaultMethod: form.bannedDefaultMethod } },
     );
     ElMessage.success(t('common.saved'));
   } catch (e) {
@@ -440,6 +457,18 @@ onUnmounted(() => window.clearInterval(healthTimer));
                   controls-position="right"
                   @change="saveSampleThreshold"
                 />
+              </div>
+            </div>
+            <div class="row-item">
+              <div class="row-main">
+                <div class="row-label">{{ t('settingsExtra.bannedDefaultMethod') }}</div>
+                <div class="row-hint">{{ t('settingsExtra.bannedDefaultMethodHint') }}</div>
+              </div>
+              <div class="ctl ctl--sm">
+                <el-select v-model="form.bannedDefaultMethod" @change="saveBannedMethod">
+                  <el-option :label="t('traffic.banMethodDrop')" value="drop" />
+                  <el-option :label="t('traffic.banMethod403')" value="status403" />
+                </el-select>
               </div>
             </div>
             <div class="row-item">

@@ -242,9 +242,14 @@ export class AcmeService implements OnModuleInit {
     });
     for (const t of httpTokens) this.challenges.delete(t);
 
-    const keyPem = String(csr).includes('PRIVATE KEY') ? String(csr) : '';
-    // acme-client 的 auto 默认返回 cert + key 拼接的 PEM
+    const keyPem = String(certKeyPem);
+    // acme-client 的 auto() 只返回证书链（cert + 中级），不含私钥；
+    // 私钥必须来自 createCsr 的返回值——之前丢弃它导致证书缺 key 无法被 TLS 服务选中，
+    // 表现为 HTTPS 一直回落自签、浏览器提示「连接不安全」。
     const { certOnly, keyOnly } = splitPemBundle(certPem, keyPem);
+    if (!keyOnly || !keyOnly.includes('PRIVATE KEY')) {
+      throw new Error('签发流程未取到私钥（CSR 返回值异常），已中止入库');
+    }
 
     const expiresAt = readCertExpiry(certOnly) ?? new Date(Date.now() + 90 * 86400_000);
     await this.prisma.certificate.update({

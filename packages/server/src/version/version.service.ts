@@ -7,7 +7,7 @@ import { tryResolveRepoPath } from '../common/paths';
 const OTA_BASE = 'https://a1662ff231508e89b.app.workbuddy.host';
 const OTA_QUERY = 'sharecode=IQFSRUZ6T3';
 const CACHE_TTL_MS = 60 * 60 * 1000;
-const DEFAULT_VERSION = '0.7.0';
+const DEFAULT_VERSION = '0.7.1';
 
 export interface VersionInfo {
   current: string;

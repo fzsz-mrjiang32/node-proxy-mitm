@@ -2,10 +2,15 @@ import { Body, Controller, Get, HttpCode, Post, Req, Res, UseGuards } from '@nes
 import type { Request, Response } from 'express';
 import { AuthService } from './auth.service';
 import { AUTH_COOKIE, JwtAuthGuard } from './jwt-auth.guard';
+import { TrafficService } from '../traffic/traffic.service';
+import { pickClientIp } from '../common/client-ip';
 
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly auth: AuthService) {}
+  constructor(
+    private readonly auth: AuthService,
+    private readonly traffic: TrafficService,
+  ) {}
 
   /**
    * 登录：返回 { ok, expiresIn, signKey }。
@@ -20,18 +25,50 @@ export class AuthController {
     @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
   ): Promise<{ ok: true; expiresIn: number; signKey: string }> {
-    const ip = req.ip ?? req.socket.remoteAddress ?? 'unknown';
+    const ip = pickClientIp(req) ?? 'unknown';
     const ua = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null;
-    const { token, signKey } = await this.auth.login(ip, String(body?.password ?? ''), ua);
-    const maxAge = this.auth.ttlSeconds() * 1000;
-    res.cookie(AUTH_COOKIE, token, {
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: false, // App/浏览器可能走 http；生产置于 TLS 终止之后可改 true
-      maxAge,
-      path: '/',
-    });
-    return { ok: true, expiresIn: this.auth.ttlSeconds(), signKey };
+    const started = Date.now();
+    let status = 200;
+    try {
+      const { token, signKey } = await this.auth.login(ip, String(body?.password ?? ''), ua);
+      const maxAge = this.auth.ttlSeconds() * 1000;
+      res.cookie(AUTH_COOKIE, token, {
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: false, // App/浏览器可能走 http；生产置于 TLS 终止之后可改 true
+        maxAge,
+        path: '/',
+      });
+      return { ok: true, expiresIn: this.auth.ttlSeconds(), signKey };
+    } catch (e) {
+      status = (e as { getStatus?: () => number })?.getStatus?.() ?? 401;
+      throw e;
+    } finally {
+      // 控制台流量不进代理中间件，这里单独落库登录请求（成功+失败都要可见）；
+      // 其余控制台请求（graphql/raw/health…）不记录，防止控制台自己滚雪球。
+      // 请求/响应体都不落：body 里带明文密码，入库前做脱敏不值得冒险。
+      void this.traffic
+        .record({
+          method: 'POST',
+          path: '/auth/login',
+          query: null,
+          reqHeaders: ua ? { 'user-agent': ua } : {},
+          reqBody: null,
+          reqContentType: null,
+          status,
+          respHeaders: {},
+          respBody: Buffer.alloc(0),
+          respContentType: null,
+          durationMs: Date.now() - started,
+          matchedRuleId: null,
+          upstreamUrl: null,
+          note: status === 200 ? 'console_login' : `console_login_failed:${status}`,
+          clientIp: ip,
+          kind: 'auth',
+          siteName: 'console',
+        })
+        .catch(() => undefined);
+    }
   }
 
   @Get('me')

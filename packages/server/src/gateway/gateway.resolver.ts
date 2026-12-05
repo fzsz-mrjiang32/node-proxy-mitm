@@ -1,8 +1,9 @@
 import { X509Certificate, createHash } from 'node:crypto';
-import { Args, ID, Int, Mutation, Query, Resolver } from '@nestjs/graphql';
+import { Args, Context, ID, Int, Mutation, Query, Resolver } from '@nestjs/graphql';
 import { BadRequestException, Logger, UseGuards } from '@nestjs/common';
 import type { Prisma, Site } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { pickClientIp } from '../common/client-ip';
 import { PrismaService } from '../prisma/prisma.service';
 import { SiteService, normalizePrefix, sitePublicUrls, siteUpstreamDisplay, splitNames } from './site.service';
 import { TlsService, readCertExpiry } from './tls.service';
@@ -13,7 +14,7 @@ import { ListenerManager } from './listener.manager';
 import { PluginService } from '../plugins/plugin.service';
 import { SystemService } from './system.service';
 import { BannedIpService } from '../traffic/banned-ip.service';
-import { listLocalMachineIps } from '../common/local-ip';
+import { AppConfigService } from '../config/app-config.service';
 import {
   CertificateDetailModel,
   CertificateModel,
@@ -89,6 +90,7 @@ export class GatewayResolver {
     private readonly pluginService: PluginService,
     private readonly system: SystemService,
     private readonly bannedIpService: BannedIpService,
+    private readonly appConfig: AppConfigService,
   ) {}
 
   // ---------------- 站点 ----------------
@@ -464,25 +466,37 @@ export class GatewayResolver {
       id: r.id,
       ip: r.ip,
       reason: r.reason,
+      method: r.method,
       createdAt: r.createdAt,
       expiresAt: r.expiresAt,
     }));
   }
 
-  /** 本机地址（前端据此禁用封禁按钮，服务端仍会二次校验） */
+  /**
+   * 受保护 IP：访问控制台的机器（当前请求来源 + 活跃管理会话 IP）+ 服务端自身地址。
+   * 前端据此禁用封禁按钮并打「本机」标签，服务端封禁时仍会二次校验。
+   */
   @Query(() => [String])
-  async localMachineIps(): Promise<string[]> {
-    return listLocalMachineIps();
+  async localMachineIps(@Context() ctx?: { req?: unknown }): Promise<string[]> {
+    const req = (ctx?.req ?? null) as Parameters<typeof pickClientIp> [0] | null;
+    return this.bannedIpService.protectedIps(req ? pickClientIp(req) : null);
   }
 
   @Mutation(() => BannedIpModel)
   async banIp(
-    @Args('ip') ip: string,
+    @Context() ctx?: { req?: unknown },
+    @Args('ip') ip?: string,
     @Args('reason', { nullable: true }) reason?: string,
     @Args('expiresAt', { type: () => Date, nullable: true }) expiresAt?: Date | null,
+    @Args('method', { nullable: true }) method?: string,
   ) {
-    const row = await this.bannedIpService.ban(ip, reason, expiresAt ?? null);
-    return { id: row.id, ip: row.ip, reason: row.reason, createdAt: row.createdAt, expiresAt: row.expiresAt };
+    if (!ip) throw new BadRequestException({ status: 400, msg: 'ip 不能为空', data: null });
+    const req = (ctx?.req ?? null) as Parameters<typeof pickClientIp> [0] | null;
+    const protectedIps = await this.bannedIpService.protectedIps(req ? pickClientIp(req) : null);
+    // 未指定方式时用全局默认（设置页可改）
+    const m = method ?? (await this.appConfig.get()).bannedDefaultMethod;
+    const row = await this.bannedIpService.ban(ip, reason, expiresAt ?? null, protectedIps, m);
+    return { id: row.id, ip: row.ip, reason: row.reason, method: row.method, createdAt: row.createdAt, expiresAt: row.expiresAt };
   }
 
   @Mutation(() => Boolean)

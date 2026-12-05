@@ -49,6 +49,7 @@ function toTrafficModel(t: TrafficLog): TrafficLogModel {
     kind: t.kind,
     siteId: t.siteId,
     siteName: t.siteName,
+    note: t.note,
   };
 }
 
@@ -68,6 +69,7 @@ export class TrafficResolver {
       userNames: f.userNames,
       deviceKey: f.deviceKey,
       kind: f.kind,
+      banned: f.banned === 'only' || f.banned === 'all' ? f.banned : 'hide',
       from: f.from,
       to: f.to,
       limit: f.limit,

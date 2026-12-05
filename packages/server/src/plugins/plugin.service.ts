@@ -94,10 +94,10 @@ export const PLUGIN_DEFS: PluginDef[] = [
   {
     id: 'security.ipban',
     name: 'IP 封禁',
-    version: '1.0.0',
-    description: '命中黑名单的客户端 IP 在代理层直接断连，支持过期时间',
+    version: '1.1.0',
+    description: '命中黑名单的客户端 IP 按方式处置（丢弃连接 999 / 返回 403），封禁访问记录在流量页（默认隐藏可筛选）。封禁始终生效，不受此开关影响',
     capabilities: ['security'],
-    defaultEnabled: false,
+    defaultEnabled: true,
     defaultConfig: {},
     fields: [],
   },

@@ -30,7 +30,6 @@ import { ResponseCache, buildCacheKey, isCacheable, isCacheableBody } from './re
 import { SiteService, siteUpstreamBase, upstreamPathFor } from '../gateway/site.service';
 import { IdentityRunnerService } from '../gateway/identity-runner.service';
 import { IdentityModuleService } from '../gateway/identity-module.service';
-import { PluginService } from '../plugins/plugin.service';
 import { BannedIpService } from '../traffic/banned-ip.service';
 import { UserGroupService } from '../traffic/user-group.service';
 
@@ -185,36 +184,47 @@ export function createProxyMiddleware(app: INestApplication) {
     const localPort = (req.socket as { localPort?: number } | undefined)?.localPort ?? 0;
 
     // ---------- IP 封禁（早于站点解析与设备封禁） ----------
-    // 插件未启用时完全跳过；判定异常按放行处理，绝不因封禁表故障中断流量。
+    // 封禁是管理员显式操作，不受插件开关控制（否则会出现"封了但不生效"）。
+    // 判定异常按放行处理，绝不因封禁表故障中断流量。
+    // 封禁访问必须落库（note=ip_banned，带 clientIp + geo），流量页默认隐藏、可筛选。
     try {
-      const plugins = app.get(PluginService);
-      if (await plugins.isEnabled('security.ipban')) {
-        const bannedIps = app.get(BannedIpService);
-        if (await bannedIps.isBanned(clientIp)) {
+      const bannedIps = app.get(BannedIpService);
+      const ban = await bannedIps.banEntry(clientIp);
+      if (ban) {
+        let status = 999;
+        if (ban.method === 'status403') {
+          status = 403;
+          res.statusCode = 403;
+          res.setHeader('content-type', 'text/plain; charset=utf-8');
+          res.end('Forbidden: your IP has been banned');
+        } else {
           req.socket?.destroy();
-          await trafficService.record({
+        }
+        const geo = await geoPromise;
+        await trafficService
+          .record({
             method,
             path: pathOnly,
             query: queryString || null,
             reqHeaders: incomingHeaders,
             reqBody: reqBodyBuf,
             reqContentType,
-            status: 0,
-            respHeaders: {},
+            status,
+            respHeaders: status === 403 ? { 'content-type': 'text/plain; charset=utf-8' } : {},
             respBody: Buffer.alloc(0),
-            respContentType: null,
+            respContentType: status === 403 ? 'text/plain' : null,
             durationMs: Date.now() - started,
             matchedRuleId: null,
             upstreamUrl: null,
             clientIp,
-            clientIpGeo: '',
+            clientIpGeo: geo ? `${geo.country}${geo.region ? ' ' + geo.region : ''}${geo.city ? ' ' + geo.city : ''}`.trim() : '',
             kind: 'api',
             siteId: null,
             siteName: null,
             note: 'ip_banned',
-          });
-          return;
-        }
+          })
+          .catch(() => undefined);
+        return;
       }
     } catch (e) {
       logger.warn(`IP 封禁判定失败，按放行处理: ${String(e)}`);
@@ -426,8 +436,14 @@ export function createProxyMiddleware(app: INestApplication) {
       return null;
     };
 
-    /** 早退动作的统一落库字段（与 mock 分支同口径） */
-    const earlyRecordBase = (): Parameters<TrafficService['record']>[0] => ({
+    /**
+     * 早退动作的统一落库字段（与 mock 分支同口径）。
+     * 403 拦截 / mock / redirect 的记录同样必须带客户端 IP——
+     * 否则被封、被拦的请求在流量页查不到来源，没法追溯是谁在打。
+     */
+    const earlyRecordBase = async (): Promise<Parameters<TrafficService['record']>[0]> => {
+      const geo = await geoPromise.catch(() => null);
+      return {
       method,
       path: pathOnly,
       query: queryString || null,
@@ -445,6 +461,8 @@ export function createProxyMiddleware(app: INestApplication) {
       timingUpstreamMs: 0,
       timingBodyMs: 0,
       reqSize: reqBodyBuf?.length ?? 0,
+      clientIp,
+      clientIpGeo: geo ? `${geo.country}${geo.region ? ' ' + geo.region : ''}${geo.city ? ' ' + geo.city : ''}`.trim() : '',
       userName: known?.userName ?? null,
       accountKey: accountKeyOut,
       deviceKey: deviceKeyOut,
@@ -452,7 +470,8 @@ export function createProxyMiddleware(app: INestApplication) {
       kind,
       siteId: resolvedSite?.id ?? null,
       siteName: resolvedSite?.name ?? null,
-    });
+      };
+    };
 
     /** 读响应文件资产：任何异常都降级为"没有文件"，继续走普通 mock */
     const readAssetSafe = (name: string): Buffer | null => {
@@ -482,8 +501,9 @@ export function createProxyMiddleware(app: INestApplication) {
       if (dropped) {
         await trafficService
           .record({
-            ...earlyRecordBase(),
-            status: 0,
+            ...(await earlyRecordBase()),
+            // 丢弃连接在 HTTP 层没有状态码，但流量页需要可见：约定用 999 展示
+            status: 999,
             matchedRuleId: dropRule.id,
             errorType: 'dropped',
             note: `drop:${dropRule.id}`,
@@ -533,7 +553,7 @@ export function createProxyMiddleware(app: INestApplication) {
 
         await trafficService
           .record({
-            ...earlyRecordBase(),
+            ...(await earlyRecordBase()),
             status: decision.status,
             respHeaders: headers,
             respBody: body,
@@ -558,7 +578,7 @@ export function createProxyMiddleware(app: INestApplication) {
 
         await trafficService
           .record({
-            ...earlyRecordBase(),
+            ...(await earlyRecordBase()),
             status: 403,
             respHeaders: { 'content-type': 'text/plain; charset=utf-8' },
             respBody: body,
@@ -592,7 +612,7 @@ export function createProxyMiddleware(app: INestApplication) {
 
         await trafficService
           .record({
-            ...earlyRecordBase(),
+            ...(await earlyRecordBase()),
             status,
             respHeaders: { 'content-type': contentType },
             respBody: fileBuf,

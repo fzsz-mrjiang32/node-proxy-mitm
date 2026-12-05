@@ -64,6 +64,8 @@ export class BannedIpModel {
   @Field(() => ID) id!: string;
   @Field() ip!: string;
   @Field(() => String, { nullable: true }) reason?: string | null;
+  /** 封禁方式：drop=丢弃连接（999）/ status403=返回 403 */
+  @Field() method!: string;
   @Field(() => Date) createdAt!: Date;
   @Field(() => Date, { nullable: true }) expiresAt?: Date | null;
 }
@@ -124,6 +126,8 @@ export class TrafficLogModel {
   @Field(() => String, { nullable: true }) kind?: string | null;
   @Field(() => String, { nullable: true }) siteId?: string | null;
   @Field(() => String, { nullable: true }) siteName?: string | null;
+  /** 备注标记：ip_banned=IP 封禁拦截 */
+  @Field(() => String, { nullable: true }) note?: string | null;
 }
 
 /**
@@ -165,6 +169,8 @@ export class ConfigModel {
   @Field() defaultProxy!: boolean;
   @Field() theme!: string;
   @Field(() => Int) minErrorSamples!: number;
+  /** IP 封禁默认方式：drop / status403 */
+  @Field() bannedDefaultMethod!: string;
 }
 
 @ObjectType('StatsBucket')
@@ -284,6 +290,8 @@ export class TrafficFilterInput {
   @Field(() => [String], { nullable: true }) userNames?: string[];
   @Field(() => String, { nullable: true }) deviceKey?: string;
   @Field(() => String, { nullable: true }) kind?: string;
+  /** 封禁访问：only=只看 / all=全部 / hide=隐藏（默认） */
+  @Field(() => String, { nullable: true }) banned?: string;
   @Field(() => Date, { nullable: true }) from?: Date;
   @Field(() => Date, { nullable: true }) to?: Date;
   @Field(() => Int, { nullable: true }) limit?: number;
@@ -364,6 +372,8 @@ export class UpdateConfigInput {
   @Field(() => String, { nullable: true }) loginExpiredMessage?: string;
   /** 错误率样本阈值（1..100000） */
   @Field(() => Int, { nullable: true }) minErrorSamples?: number;
+  /** IP 封禁默认方式：drop / status403 */
+  @Field(() => String, { nullable: true }) bannedDefaultMethod?: string;
 }
 
 /** 规则最近一次 JSON 响应样例（改写工具入参来源） */

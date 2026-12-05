@@ -19,9 +19,19 @@ interface CacheEntry {
 }
 
 const TTL_MS = 24 * 60 * 60 * 1000;
+/** 失败结果（网络抖动/限流）只短缓存，10 分钟后允许重试，避免一次故障封死 24h */
+const FAIL_TTL_MS = 10 * 60 * 1000;
 const MAX_ENTRIES = 5000;
 const FETCH_TIMEOUT_MS = 2500;
-const GEO_ENDPOINT = 'https://ip-api.com/json/';
+/**
+ * 多源回退：
+ * - ipwho.is 免费无 key 且支持 HTTPS（首选）
+ * - ip-api.com 免费版仅支持 HTTP（HTTPS 需付费），作为回退源
+ */
+const GEO_ENDPOINTS = [
+  (ip: string) => `https://ipwho.is/${encodeURIComponent(ip)}`,
+  (ip: string) => `http://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,country,regionName,city,isp`,
+];
 
 const cache = new Map<string, CacheEntry>();
 const inflight = new Map<string, Promise<IpGeo | null>>();
@@ -72,11 +82,12 @@ export function localGeo(ip: string): IpGeo | null {
   return { country: '内网', region: '', city: '', isp: '', source: 'private' };
 }
 
-/** 缓存命中（含过期判断）；过期项直接删除 */
+/** 缓存命中（含过期判断）；过期项直接删除。失败条目用更短的 TTL */
 function cached(ip: string): IpGeo | null | undefined {
   const entry = cache.get(ip);
   if (!entry) return undefined;
-  if (Date.now() - entry.at > TTL_MS) {
+  const ttl = entry.value === null ? FAIL_TTL_MS : TTL_MS;
+  if (Date.now() - entry.at > ttl) {
     cache.delete(ip);
     return undefined;
   }
@@ -97,39 +108,36 @@ function remember(ip: string, value: IpGeo | null): void {
   }
 }
 
-/** 远端查询；任何异常都返回 null，绝不向上抛 */
+/** 依次尝试多个归属源；全部失败返回 null，绝不向上抛 */
 async function fetchGeo(ip: string): Promise<IpGeo | null> {
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-    let res: Response;
+  for (const build of GEO_ENDPOINTS) {
     try {
-      res = await fetch(
-        `${GEO_ENDPOINT}${encodeURIComponent(ip)}?fields=status,country,regionName,city,isp`,
-        { signal: controller.signal },
-      );
-    } finally {
-      clearTimeout(timer);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+      let res: Response;
+      try {
+        res = await fetch(build(ip), { signal: controller.signal, headers: { 'user-agent': 'cloudctl/1.0' } });
+      } finally {
+        clearTimeout(timer);
+      }
+      if (!res.ok) continue;
+      const data = (await res.json()) as Record<string, unknown>;
+      const ok =
+        (data.status === 'success' || data.success === true) &&
+        (typeof data.country === 'string' || typeof data.city === 'string');
+      if (!ok) continue;
+      return {
+        country: typeof data.country === 'string' ? data.country : '',
+        region: typeof data.regionName === 'string' ? data.regionName : typeof data.region === 'string' ? data.region : '',
+        city: typeof data.city === 'string' ? data.city : '',
+        isp: typeof data.isp === 'string' ? data.isp : typeof data.connection === 'object' && data.connection !== null && typeof (data.connection as { isp?: unknown }).isp === 'string' ? (data.connection as { isp: string }).isp : '',
+        source: 'remote',
+      };
+    } catch {
+      // 换下一个源
     }
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      status?: string;
-      country?: string;
-      regionName?: string;
-      city?: string;
-      isp?: string;
-    };
-    if (data.status !== 'success') return null;
-    return {
-      country: typeof data.country === 'string' ? data.country : '',
-      region: typeof data.regionName === 'string' ? data.regionName : '',
-      city: typeof data.city === 'string' ? data.city : '',
-      isp: typeof data.isp === 'string' ? data.isp : '',
-      source: 'remote',
-    };
-  } catch {
-    return null;
   }
+  return null;
 }
 
 /**

@@ -155,7 +155,7 @@ onMounted(load);
 
     <div v-if="!loading && rows.length === 0" class="card card--tight empty">{{ t('ports.empty') }}</div>
 
-    <el-dialog v-model="dialogOpen" :title="form.id ? t('ports.edit') : t('ports.add')" width="440px">
+    <el-dialog v-model="dialogOpen" :title="form.id ? t('ports.edit') : t('ports.add')" width="min(440px, 94vw)">
       <div class="form">
         <div class="field">
           <div class="label">{{ t('ports.port') }}</div>

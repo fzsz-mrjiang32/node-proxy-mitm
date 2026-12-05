@@ -15,36 +15,61 @@ import { formatBytes, formatMs, formatTime } from '../utils/time';
 import { scaleValue } from '../utils/scale';
 import type { TrafficRow } from '../types';
 
-const props = defineProps<{ modelValue: boolean; row: TrafficRow | null }>();
+const props = defineProps<{ modelValue: boolean; row: TrafficRow | null; banned?: boolean }>();
 
-/** 抽屉内封禁状态：仅在抽屉里点过封/解封时切换（权威状态以 IP 身份页为准） */
+/** 抽屉内封禁状态：初始值来自父级 bannedSet（权威状态），点过封/解封后本地切换 */
 const drawerBanned = ref(false);
 watch(
-  () => props.row?.id,
+  () => [props.row?.id, props.banned] as const,
   () => {
-    drawerBanned.value = false;
+    drawerBanned.value = props.banned === true;
   },
+  { immediate: true },
 );
+
+const emit = defineEmits<{ 'update:modelValue': [boolean]; select: [TrafficRow]; 'banned-change': [string, boolean] }>();
 
 async function toggleBan(ip: string): Promise<void> {
   if (!ip) return;
+  if (!drawerBanned.value) {
+    // 封禁前选择处置方式：默认全局配置由后端决定，这里显式给两个选项
+    banIpDialog.value = ip;
+    return;
+  }
   try {
-    if (drawerBanned.value) {
-      await ElMessageBox.confirm(t('traffic.unbanConfirm', { ip }), t('traffic.banIpTitle'), { type: 'warning' });
-      await unbanIp(ip);
-      drawerBanned.value = false;
-      ElMessage.success(t('traffic.unbanDone'));
-    } else {
-      await ElMessageBox.confirm(t('traffic.banConfirm', { ip }), t('traffic.banIpTitle'), { type: 'warning' });
-      await banIp(ip, t('traffic.banReason'));
-      drawerBanned.value = true;
-      ElMessage.success(t('traffic.banDone', { ip }));
-    }
+    await ElMessageBox.confirm(t('traffic.unbanConfirm', { ip }), t('traffic.banIpTitle'), { type: 'warning' });
+    await unbanIp(ip);
+    drawerBanned.value = false;
+    emit('banned-change', ip, false);
+    ElMessage.success(t('traffic.unbanDone'));
   } catch (e) {
     if (e !== 'cancel' && e !== 'close' && e instanceof Error) ElMessage.error(e.message);
   }
 }
-const emit = defineEmits<{ 'update:modelValue': [boolean]; select: [TrafficRow] }>();
+
+/** 封禁方式选择弹窗 */
+const banIpDialog = ref('');
+const banMethod = ref<'drop' | 'status403'>('drop');
+const banDialogOpen = computed({
+  get: () => banIpDialog.value !== '',
+  set: (v: boolean) => {
+    if (!v) banIpDialog.value = '';
+  },
+});
+
+async function confirmBan(): Promise<void> {
+  const ip = banIpDialog.value;
+  if (!ip) return;
+  try {
+    await banIp(ip, t('traffic.banReason'), banMethod.value);
+    drawerBanned.value = true;
+    emit('banned-change', ip, true);
+    banIpDialog.value = '';
+    ElMessage.success(t('traffic.banDone', { ip }));
+  } catch (e) {
+    if (e instanceof Error) ElMessage.error(e.message);
+  }
+}
 
 const isMobile = useIsMobile();
 
@@ -570,6 +595,19 @@ watch(
 
     <ReplayPanel v-model="replayOpen" :row="row" />
     <GenerateRuleDialog v-model="ruleOpen" :row="row" />
+
+    <!-- 封禁方式选择：丢弃连接（999）或返回 403 -->
+    <el-dialog v-model="banDialogOpen" :title="t('traffic.banIpTitle')" width="min(360px, 92vw)" append-to-body>
+      <p class="ban-dialog-ip mono">{{ banIpDialog }}</p>
+      <el-radio-group v-model="banMethod" class="ban-method">
+        <el-radio value="drop">{{ t('traffic.banMethodDrop') }}</el-radio>
+        <el-radio value="status403">{{ t('traffic.banMethod403') }}</el-radio>
+      </el-radio-group>
+      <template #footer>
+        <el-button @click="banDialogOpen = false">{{ t('common.cancel') }}</el-button>
+        <el-button type="danger" @click="confirmBan">{{ t('traffic.banIp') }}</el-button>
+      </template>
+    </el-dialog>
   </el-drawer>
 </template>
 

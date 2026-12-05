@@ -666,42 +666,48 @@ onMounted(load);
       </article>
     </div>
 
-    <!-- 批量操作条：固定在底部，给列表留出 padding，不遮挡任何卡片 -->
+    <!-- 批量操作条：固定在底部，给列表留出 padding，不遮挡任何卡片。
+         移动端分两行（第一行 全选/已选/删除，第二行 其余动作自动换行），
+         避免横向滚动的小按钮条——点按面积小、下拉框根本没法用。 -->
     <div v-if="batchMode" class="batch-dock">
       <div class="batch-dock-inner">
-        <button class="btn btn--sm" @click="selectAll">
-          {{ selectedIds.length === rules.length && rules.length > 0 ? t('batch.clear') : t('batch.selectAll') }}
-        </button>
-        <span class="batch-count">{{ t('batch.selected', { n: selectedIds.length }) }}</span>
-        <span class="grow"></span>
-        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="batch('batchToggleRules', { enabled: true })">
-          {{ t('batch.enable') }}
-        </button>
-        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="batch('batchToggleRules', { enabled: false })">
-          {{ t('batch.disable') }}
-        </button>
-        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="batch('batchSetPriority', { start: 100, step: 10 })">
-          {{ t('batch.priority') }}
-        </button>
-        <el-select
-          :placeholder="t('batch.moveToGroup')"
-          clearable
-          class="batch-select"
-          :disabled="!selectedIds.length"
-          @change="onGroupChange"
-        >
-          <el-option v-for="g in ruleGroups" :key="g.id" :label="g.name" :value="g.id" />
-        </el-select>
-        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="batch('moveRulesToGroup', { groupId: null })">
-          {{ t('batch.moveOut') }}
-        </button>
-        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="exportSelected">{{ t('batch.export') }}</button>
-        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="setUserGroupScope">
-          {{ t('batch.userScope') }}
-        </button>
-        <button class="btn btn--sm btn--danger" :disabled="!selectedIds.length" @click="batchDelete">
-          {{ t('common.delete') }}
-        </button>
+        <div class="batch-dock-head">
+          <button class="btn btn--sm" @click="selectAll">
+            {{ selectedIds.length === rules.length && rules.length > 0 ? t('batch.clear') : t('batch.selectAll') }}
+          </button>
+          <span class="batch-count">{{ t('batch.selected', { n: selectedIds.length }) }}</span>
+          <span class="grow"></span>
+          <button class="btn btn--sm btn--danger" :disabled="!selectedIds.length" @click="batchDelete">
+            {{ t('common.delete') }}
+          </button>
+        </div>
+        <div class="batch-dock-actions">
+          <button class="btn btn--sm" :disabled="!selectedIds.length" @click="batch('batchToggleRules', { enabled: true })">
+            {{ t('batch.enable') }}
+          </button>
+          <button class="btn btn--sm" :disabled="!selectedIds.length" @click="batch('batchToggleRules', { enabled: false })">
+            {{ t('batch.disable') }}
+          </button>
+          <button class="btn btn--sm" :disabled="!selectedIds.length" @click="batch('batchSetPriority', { start: 100, step: 10 })">
+            {{ t('batch.priority') }}
+          </button>
+          <el-select
+            :placeholder="t('batch.moveToGroup')"
+            clearable
+            class="batch-select"
+            :disabled="!selectedIds.length"
+            @change="onGroupChange"
+          >
+            <el-option v-for="g in ruleGroups" :key="g.id" :label="g.name" :value="g.id" />
+          </el-select>
+          <button class="btn btn--sm" :disabled="!selectedIds.length" @click="batch('moveRulesToGroup', { groupId: null })">
+            {{ t('batch.moveOut') }}
+          </button>
+          <button class="btn btn--sm" :disabled="!selectedIds.length" @click="exportSelected">{{ t('batch.export') }}</button>
+          <button class="btn btn--sm" :disabled="!selectedIds.length" @click="setUserGroupScope">
+            {{ t('batch.userScope') }}
+          </button>
+        </div>
       </div>
     </div>
 
@@ -996,12 +1002,26 @@ onMounted(load);
   font-size: 12px;
   color: var(--muted);
 }
+.batch-dock-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.batch-dock-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  width: 100%;
+  margin-top: 8px;
+}
 /* 批量条固定后，列表底部要留出等高的空白，否则最后一屏卡片被压住 */
 .rule-list {
   padding-bottom: 0;
 }
 .rule-list:has(+ .batch-dock) {
-  padding-bottom: 96px;
+  padding-bottom: 118px;
 }
 @media (max-width: 899px) {
   .batch-dock {
@@ -1010,9 +1030,16 @@ onMounted(load);
     padding: 10px 12px calc(78px + env(safe-area-inset-bottom));
     border-radius: 16px 16px 0 0;
   }
-  .batch-dock-inner {
-    overflow-x: auto;
-    flex-wrap: nowrap;
+  /* 手机：动作行换行排布，按钮保证 34px+ 触达高度 */
+  .batch-dock-actions .btn--sm {
+    min-height: 34px;
+  }
+  .batch-dock-actions .batch-select {
+    flex: 1 1 140px;
+    min-width: 0;
+  }
+  .rule-list:has(+ .batch-dock) {
+    padding-bottom: 190px;
   }
 }
 .batch-bar {

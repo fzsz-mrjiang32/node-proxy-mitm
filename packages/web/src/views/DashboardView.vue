@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
 import { Refresh } from '@element-plus/icons-vue';
 import PageHeader from '../components/PageHeader.vue';
@@ -62,6 +63,13 @@ const throughput = computed(() => {
 });
 
 const topPaths = computed(() => stats.value?.topPaths ?? []);
+
+/** 点击 Top 路径 → 跳流量页按路径过滤看历史请求 */
+const router = useRouter();
+function openPathHistory(path: string): void {
+  if (!path) return;
+  void router.push({ path: '/traffic', query: { path } });
+}
 
 const topMax = computed(() => Math.max(1, ...topPaths.value.map((p) => p.count)));
 
@@ -337,7 +345,14 @@ onUnmounted(() => {
 
       <div v-if="topPaths.length === 0" class="empty">{{ t('common.empty') }}</div>
       <div v-else>
-        <div v-for="(p, i) in topPaths" :key="p.path" class="bar-row">
+        <div
+          v-for="(p, i) in topPaths"
+          :key="p.path"
+          class="bar-row"
+          role="button"
+          :title="t('dashboard.topPathsHint')"
+          @click="openPathHistory(p.path)"
+        >
           <div class="grow">
             <div class="row">
               <span class="rank mono">{{ String(i + 1).padStart(2, '0') }}</span>
@@ -482,6 +497,15 @@ onUnmounted(() => {
 
 .top-card {
   margin-bottom: 8px;
+}
+/* Top 路径整行可点击：跳流量页按路径看历史 */
+.bar-row {
+  cursor: pointer;
+  border-radius: 10px;
+  transition: background 0.15s ease;
+}
+.bar-row:hover {
+  background: var(--surface-2, rgba(0, 0, 0, 0.04));
 }
 .rank {
   font-size: 11px;

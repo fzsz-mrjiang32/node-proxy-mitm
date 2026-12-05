@@ -1,13 +1,15 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import type { BannedIp } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { isLocalMachineIp, normalizeIp } from '../common/local-ip';
+import { isLocalMachineIp, listLocalMachineIps, normalizeIp } from '../common/local-ip';
 
 /** 整表快照缓存 TTL：与设备封禁同档 */
 const CACHE_TTL_MS = 1_500;
 
 interface SnapshotEntry {
   expiresAt: number | null;
+  /** drop=丢弃连接（落库 999）/ status403=返回 403 */
+  method: string;
 }
 
 /**
@@ -28,53 +30,94 @@ export class BannedIpService {
 
   private async snapshot(): Promise<Map<string, SnapshotEntry>> {
     if (Date.now() - this.cachedAt < CACHE_TTL_MS) return this.cache;
-    const rows = await this.prisma.bannedIp.findMany({ select: { ip: true, expiresAt: true } });
+    const rows = await this.prisma.bannedIp.findMany({ select: { ip: true, expiresAt: true, method: true } });
     this.cache = new Map(
-      rows.map((r) => [r.ip.trim(), { expiresAt: r.expiresAt ? r.expiresAt.getTime() : null }]),
+      rows.map((r) => [
+        r.ip.trim(),
+        { expiresAt: r.expiresAt ? r.expiresAt.getTime() : null, method: r.method === 'status403' ? 'status403' : 'drop' },
+      ]),
     );
     this.cachedAt = Date.now();
     return this.cache;
   }
 
-  async isBanned(ip: string | null | undefined): Promise<boolean> {
+  /**
+   * 封禁命中时返回其处置方式（未封禁 / 已过期返回 null）。
+   * 中间件据此选择「丢弃连接（999）」或「返回 403」。
+   */
+  async banEntry(ip: string | null | undefined): Promise<SnapshotEntry | null> {
     const key = typeof ip === 'string' ? ip.trim().replace(/^::ffff:/i, '') : '';
-    if (!key) return false;
+    if (!key) return null;
     try {
-      const entry = (await this.snapshot()).get(key);
-      if (!entry) return false;
+      const entry = (await this.snapshot()).get(key) ?? null;
+      if (!entry) return null;
       if (entry.expiresAt !== null && entry.expiresAt <= Date.now()) {
-        // 过期即可清理，失败不影响判定
-        void this.prisma.bannedIp.deleteMany({ where: { ip: key, expiresAt: { lt: new Date() } } })
+        void this.prisma.bannedIp
+          .deleteMany({ where: { ip: key, expiresAt: { lt: new Date() } } })
           .then(() => this.invalidate())
           .catch(() => undefined);
-        return false;
+        return null;
       }
-      return true;
+      return entry;
     } catch (e) {
       this.logger.warn(`读取 IP 封禁表失败，沿用旧快照: ${String(e)}`);
-      const entry = this.cache.get(key);
-      return !!entry && (entry.expiresAt === null || entry.expiresAt > Date.now());
+      const entry = this.cache.get(key) ?? null;
+      if (!entry) return null;
+      return entry.expiresAt === null || entry.expiresAt > Date.now() ? entry : null;
     }
   }
 
-  async ban(ip: string, reason?: string, expiresAt?: Date | null): Promise<BannedIp> {
+  async isBanned(ip: string | null | undefined): Promise<boolean> {
+    return (await this.banEntry(ip)) !== null;
+  }
+
+  /**
+   * 受保护 IP 集合：「访问控制台的机器」+ 服务端自身地址。
+   *
+   * 「本机」的业务语义是——正在用控制台的那台机器（管理员）：
+   * 封禁它等于把自己锁在控制台外面。因此保护范围是
+   *   1) 当前请求来源 IP；
+   *   2) 活跃管理会话的登录 IP（30 分钟内有活动的未撤销会话）；
+   *   3) 服务端自身网卡地址（回环 / 私网），作为兜底防止误伤内网访问。
+   */
+  async protectedIps(requesterIp?: string | null): Promise<string[]> {
+    const set = new Set<string>();
+    const since = new Date(Date.now() - 30 * 60_000);
+    const sessions = await this.prisma.adminSession
+      .findMany({ where: { revoked: false, lastSeenAt: { gte: since } }, select: { ip: true } })
+      .catch(() => [] as Array<{ ip: string | null }>);
+    for (const s of sessions) {
+      const key = s.ip ? normalizeIp(s.ip) : '';
+      if (key) set.add(key);
+    }
+    const requester = requesterIp ? normalizeIp(requesterIp) : '';
+    if (requester) set.add(requester);
+    for (const ip of listLocalMachineIps()) set.add(ip);
+    return [...set].filter(Boolean);
+  }
+
+  async ban(
+    ip: string,
+    reason?: string,
+    expiresAt?: Date | null,
+    protectedIps?: string[],
+    method?: string,
+  ): Promise<BannedIp> {
     const key = normalizeIp(ip);
     if (!key) throw new BadRequestException({ status: 400, msg: 'ip 不能为空', data: null });
-    // 硬性保护：本机地址一律不允许封禁，否则控制台会把自己锁死
-    if (isLocalMachineIp(key)) {
-      throw new BadRequestException({
-        status: 400,
-        msg: '这是本机 IP，封禁后你自己也会被挡在门外，已拒绝',
-        data: null,
-      });
+    // 硬性保护：访问控制台的机器（含当前请求来源）与服务端自身地址，封了等于把自己锁死。
+    // 纯字符串 message：GraphQL 会把异常 message 直接透传给前端展示。
+    if (isLocalMachineIp(key) || (protectedIps ?? []).includes(key)) {
+      throw new BadRequestException('这是访问控制台的机器的 IP，封禁后你自己也会被挡在控制台外，已拒绝');
     }
+    const m = method === 'status403' ? 'status403' : 'drop';
     const row = await this.prisma.bannedIp.upsert({
       where: { ip: key },
-      update: { reason: reason?.trim() || null, expiresAt: expiresAt ?? null },
-      create: { ip: key, reason: reason?.trim() || null, expiresAt: expiresAt ?? null },
+      update: { reason: reason?.trim() || null, expiresAt: expiresAt ?? null, method: m },
+      create: { ip: key, reason: reason?.trim() || null, expiresAt: expiresAt ?? null, method: m },
     });
     this.invalidate();
-    this.logger.warn(`IP 已封禁: ${key}${expiresAt ? ` 至 ${expiresAt.toISOString()}` : ''}`);
+    this.logger.warn(`IP 已封禁: ${key}（${m === 'status403' ? '403' : '丢弃连接'}）${expiresAt ? ` 至 ${expiresAt.toISOString()}` : ''}`);
     return row;
   }
 
