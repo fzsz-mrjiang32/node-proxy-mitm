@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-  APP_CONFIG_COLUMNS,
   PRESERVE_TABLES,
   buildPreservePlan,
   intersectColumns,
@@ -28,10 +27,20 @@ describe('preserve 迁移计划', () => {
     expect(intersectColumns(['c', 'a', 'b'], ['b', 'a', 'c'])).toEqual(['c', 'a', 'b']);
   });
 
-  it('白名单进一步收窄列集合', () => {
-    expect(intersectColumns(['id', 'upstreamBase', 'consolePath', 'theme'], ['id', 'upstreamBase', 'consolePath', 'theme'], { columns: APP_CONFIG_COLUMNS })).toEqual(
-      ['id', 'upstreamBase', 'theme'],
-    );
+  it('columns 选项可进一步收窄列集合', () => {
+    expect(
+      intersectColumns(
+        ['id', 'upstreamBase', 'consolePath', 'theme'],
+        ['id', 'upstreamBase', 'consolePath', 'theme'],
+        { columns: ['id', 'upstreamBase', 'theme'] },
+      ),
+    ).toEqual(['id', 'upstreamBase', 'theme']);
+  });
+
+  it('AppConfig 完整迁移：不再用白名单收窄（OTA 设置/控制台路径/端口等全部保留）', () => {
+    const entry = buildPreservePlan().find(([name]) => name === 'AppConfig');
+    expect(entry).toBeDefined();
+    expect(entry?.[1].columns).toBeUndefined();
   });
 
   it('危险列被丢弃，重复列只保留一次', () => {

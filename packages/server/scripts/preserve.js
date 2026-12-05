@@ -54,16 +54,6 @@ const PRESERVE_TABLES = [
   'TrafficLog',
 ];
 
-const APP_CONFIG_COLUMNS = [
-  'id',
-  'upstreamBase',
-  'loginExpiredStatus',
-  'loginExpiredMessage',
-  'defaultProxy',
-  'theme',
-  'updatedAt',
-];
-
 /** 构造迁移计划；AuditLog 只保留最近 30 天 */
 function buildPreservePlan(cutoff = Date.now() - 30 * 86400_000) {
   const afterCutoff = (row) => {
@@ -81,8 +71,9 @@ function buildPreservePlan(cutoff = Date.now() - 30 * 86400_000) {
     ['RuleGroup', {}],
     ['UserGroup', {}],
     ['BannedIp', {}],
-    // 配置只保留用户可改的运行项，控制台路径/端口一律以新 .env 为准
-    ['AppConfig', { columns: APP_CONFIG_COLUMNS }],
+    // 配置完整迁移（含 consolePath/consolePort/otaBaseUrl/otaShareCode 等
+    // 全部用户设置）；按列交集自动适配新旧 schema，缺列自动跳过
+    ['AppConfig', {}],
     // 会话与封禁名单不能丢：否则升级后所有人重新登录、封禁失效
     ['Session', { chunk: 300 }],
     ['BannedDevice', { chunk: 300 }],
@@ -106,7 +97,6 @@ function buildPreservePlan(cutoff = Date.now() - 30 * 86400_000) {
 module.exports = {
   intersectColumns,
   PRESERVE_TABLES,
-  APP_CONFIG_COLUMNS,
   buildPreservePlan,
 };
 

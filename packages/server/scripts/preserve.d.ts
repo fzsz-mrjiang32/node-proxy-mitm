@@ -8,8 +8,6 @@ export interface PreserveOptions {
 export type PreservePlanEntry = [string, PreserveOptions];
 
 export declare const PRESERVE_TABLES: string[];
-export declare const APP_CONFIG_COLUMNS: string[];
-
 export declare function intersectColumns(
   oldCols: string[],
   newCols: string[],
