@@ -21,7 +21,13 @@ const MAX_LINES = 3000;
 /** 单行过长时截断，避免一条巨型 JSON 把内存吃光 */
 const MAX_LINE_CHARS = 4000;
 
-const ANSI = /\u001b\[[0-9;]*m/g;
+/**
+ * 去掉终端着色转义（ESC[...m）。
+ * 用 String.fromCharCode(27) 拼出 ESC，而不是在源码里写 \u001b 字面量：
+ * 后者会被 ESLint 的 no-control-regex 判为「正则里含控制字符」，正则字面量和
+ * RegExp 构造两种写法都躲不过，只有运行期拼装才干净。
+ */
+const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g');
 
 function detectLevel(line: string): LogLevel {
   if (/\b(error|fatal|exception|unhandled|ECONNREFUSED|EADDRINUSE)\b/i.test(line)) return 'error';

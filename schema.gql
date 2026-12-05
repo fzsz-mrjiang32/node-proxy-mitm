@@ -6,6 +6,7 @@ type AuditLog {
   action: String!
   createdAt: DateTime!
   detail: String!
+  geo: String!
   id: ID!
   operator: String!
   sourceIp: String
@@ -28,6 +29,7 @@ type BannedIp {
   expiresAt: DateTime
   id: ID!
   ip: String!
+  method: String!
   reason: String
 }
 
@@ -53,15 +55,56 @@ type Certificate {
   status: String!
 }
 
+type CertificateDetail {
+  altNames: String!
+  autoRenew: Boolean!
+  chainCount: Int!
+  challenge: String!
+  daysLeft: Int
+  domain: String!
+  expiresAt: DateTime
+  hasKey: Boolean!
+  id: ID!
+  issuer: String!
+  keyType: String!
+  lastError: String
+  provider: String!
+  publicKey: String!
+  serialNumber: String!
+  signatureAlgorithm: String!
+  status: String!
+  subject: String!
+  subjectAltNames: String!
+  validFrom: String!
+  validTo: String!
+}
+
 type Config {
+  bannedDefaultMethod: String!
   consoleEnabled: Boolean!
   consolePath: String!
   consolePort: Int!
   defaultProxy: Boolean!
   loginExpiredMessage: String
   loginExpiredStatus: Int
+  minErrorSamples: Int!
+  otaBaseUrl: String!
+  otaShareCode: String!
   theme: String!
   upstreamBase: String!
+}
+
+type ConsoleLog {
+  level: String!
+  seq: Int!
+  text: String!
+  ts: DateTime!
+}
+
+type ConsoleLogPage {
+  items: [ConsoleLog!]!
+  lastSeq: Int!
+  total: Int!
 }
 
 input CreateRuleInput {
@@ -142,6 +185,27 @@ type ExportResult {
   json: String!
 }
 
+type GatewayPort {
+  console: Boolean!
+  enabled: Boolean!
+  error: String
+  id: ID!
+  listening: Boolean!
+  note: String
+  port: Int!
+  sites: Int!
+  source: String!
+  tls: Boolean!
+}
+
+input GatewayPortInput {
+  enabled: Boolean
+  id: ID
+  note: String
+  port: Int!
+  tls: Boolean
+}
+
 type HourlyBucket {
   hour: String!
   matched: Int!
@@ -195,7 +259,7 @@ type KickResult {
 type Mutation {
   appendRewriteStep(mode: String = "append", ruleId: ID!, step: String!): Boolean!
   banDevice(deviceKey: String!, reason: String): Boolean!
-  banIp(expiresAt: DateTime, ip: String!, reason: String): BannedIp!
+  banIp(expiresAt: DateTime, ip: String!, method: String, reason: String): BannedIp!
   banSession(id: ID!, reason: String): Boolean!
   batchBanSessions(ids: [ID!]!, reason: String): BatchResult!
   batchDeleteRules(ids: [ID!]!): BatchResult!
@@ -214,6 +278,7 @@ type Mutation {
   deleteCertificate(id: ID!): Boolean!
   deleteDnsAccount(id: ID!): Boolean!
   deleteDnsRecord(accountId: String!, recordId: String!, zoneId: String!): Boolean!
+  deleteGatewayPort(id: ID!): [GatewayPort!]!
   deleteIdentityModule(id: ID!): Boolean!
   deleteRule(id: ID!): Boolean!
   deleteRuleGroup(id: ID!): Boolean!
@@ -236,6 +301,7 @@ type Mutation {
   restartGateway: String!
   revokeSession(id: ID!): Boolean!
   saveDnsAccount(apiToken: String, autoDns: Boolean, domain: String, id: String, name: String, publicIp: String, zoneId: String): DnsAccount!
+  saveGatewayPort(input: GatewayPortInput!): [GatewayPort!]!
   savePluginConfig(config: String!, id: ID!): [Plugin!]!
   saveProcessConfig(consoleEnabled: Boolean, consolePath: String, consolePort: Int): String!
   saveRuntimeConfig(defaultProxy: Boolean, theme: String, upstreamBase: String): String!
@@ -264,6 +330,7 @@ type PathCount {
 type Plugin {
   capabilities: [String!]!
   config: String!
+  configSchema: String!
   description: String
   enabled: Boolean!
   id: ID!
@@ -290,13 +357,18 @@ type Query {
   auditLogs(limit: Int, offset: Int): AuditLogPage!
   bannedDevices: [BannedDevice!]!
   bannedIps: [BannedIp!]!
+  certificateDetail(id: ID!): CertificateDetail!
   certificates: [Certificate!]!
   config: Config!
+  consoleLogs(level: String, limit: Int, offset: Int): ConsoleLogPage!
+  consoleLogsSince(afterSeq: Int!, limit: Int): [ConsoleLog!]!
   dnsAccounts: [DnsAccount!]!
   dnsRecords(accountId: String!, zoneId: String!): [DnsRecord!]!
   dnsZones(accountId: String!): [DnsZone!]!
+  gatewayPorts: [GatewayPort!]!
   identityModules: [IdentityModule!]!
   ipIdentities(keyword: String, onlyBound: Boolean, range: String, take: Int): [IpIdentity!]!
+  localMachineIps: [String!]!
   plugins: [Plugin!]!
   ports: [PortStatus!]!
   ruleGroups: [RuleGroup!]!
@@ -306,10 +378,11 @@ type Query {
   sites: [Site!]!
   stats(range: Int): Stats!
   traffic(filter: TrafficFilterInput): TrafficPage!
+  trafficDetail(id: ID!): TrafficLog!
   trafficNear(id: ID!, radius: Int): TrafficPage!
   trafficUserOptions(search: String): [String!]!
   userGroups: [UserGroup!]!
-  versionInfo: VersionInfo!
+  versionInfo(refresh: Boolean): VersionInfo!
   wafPresets: [WafPresetInfo!]!
 }
 
@@ -480,6 +553,7 @@ type StepPreview {
 }
 
 input TrafficFilterInput {
+  banned: String
   deviceKey: String
   from: DateTime
   kind: String
@@ -507,7 +581,10 @@ type TrafficLog {
   id: ID!
   kind: String
   matchedRuleId: String
+  matchedRuleName: String
+  matchedRules: String
   method: String!
+  note: String
   path: String!
   query: String
   reqBody: String
@@ -545,8 +622,12 @@ type TrafficPage {
 }
 
 input UpdateConfigInput {
+  bannedDefaultMethod: String
   loginExpiredMessage: String
   loginExpiredStatus: Int
+  minErrorSamples: Int
+  otaBaseUrl: String
+  otaShareCode: String
   upstreamBase: String
 }
 
@@ -594,6 +675,7 @@ type VersionInfo {
   checkedAt: DateTime
   current: String!
   latest: String
+  source: String
   updateAvailable: Boolean!
 }
 

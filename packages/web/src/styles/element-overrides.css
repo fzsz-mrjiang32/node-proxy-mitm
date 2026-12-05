@@ -392,7 +392,7 @@
   --el-table-header-bg-color: transparent;
   --el-table-bg-color: transparent;
   --el-table-tr-bg-color: transparent;
-  --el-table-row-hover-bg-color: #fafbfd;
+  --el-table-row-hover-bg-color: var(--hover-bg);
   --el-table-header-text-color: var(--muted);
   --el-table-text-color: var(--ink-2);
   font-size: 12.5px;

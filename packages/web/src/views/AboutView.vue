@@ -17,7 +17,7 @@ async function load(refresh = false): Promise<void> {
   loading.value = true;
   try {
     const data = await gql<{ versionInfo: VersionInfo }>(
-      `query VersionInfo($refresh: Boolean) { versionInfo(refresh: $refresh) { current latest updateAvailable changelog checkedAt } }`,
+      `query VersionInfo($refresh: Boolean) { versionInfo(refresh: $refresh) { current latest updateAvailable changelog checkedAt source } }`,
       { refresh },
     );
     info.value = data.versionInfo;
@@ -103,15 +103,24 @@ onMounted(() => void load());
         <div class="kv"><span class="label">{{ t('about.frontendVersion') }}</span><span class="mono">{{ APP_VERSION }}</span></div>
         <div class="kv"><span class="label">{{ t('about.latest') }}</span><span class="mono">{{ info?.latest ?? '—' }}</span></div>
         <div class="kv">
+          <span class="label">{{ t('about.source') }}</span>
+          <span v-if="info?.source" class="mono">{{ info.source }}</span>
+          <span v-else class="hint-inline">{{ t('about.sourceUnset') }}</span>
+        </div>
+        <div class="kv">
           <span class="label">{{ t('about.status') }}</span>
-          <span class="pill" :class="info?.updateAvailable ? 'pill--warn' : 'pill--ok'">
-            {{ info?.updateAvailable ? t('about.updateAvailable') : t('about.upToDate') }}
+          <!-- 三种状态要分清：没配源 / 配了但查不到 / 查到了 -->
+          <span v-if="!info?.source" class="pill pill--warn">{{ t('about.statusUnset') }}</span>
+          <span v-else-if="!info.latest" class="pill pill--warn">{{ t('about.statusUnknown') }}</span>
+          <span v-else class="pill" :class="info.updateAvailable ? 'pill--warn' : 'pill--ok'">
+            {{ info.updateAvailable ? t('about.updateAvailable') : t('about.upToDate') }}
           </span>
         </div>
         <div class="actions">
           <button class="btn btn--sm" type="button" :disabled="loading" @click="load(true)">
             {{ t('about.checkUpdate') }}
           </button>
+          <router-link v-if="!info?.source" class="btn btn--sm" to="/settings">{{ t('about.goSettings') }}</router-link>
         </div>
         <div v-if="info?.changelog" class="changelog">
           <div class="label">{{ t('about.changelog') }}</div>
@@ -123,8 +132,9 @@ onMounted(() => void load());
       <section class="card">
         <h2>{{ t('about.otaTitle') }}</h2>
         <p class="hint mt0">{{ t('about.otaHint') }}</p>
+        <p v-if="!info?.source" class="hint warn-hint">{{ t('about.otaNotConfigured') }}</p>
         <div class="actions">
-          <button class="btn btn--primary" type="button" :disabled="otaRunning" @click="otaUpdate">
+          <button class="btn btn--primary" type="button" :disabled="otaRunning || !info?.source" @click="otaUpdate">
             {{ otaRunning ? t('common.loading') : t('about.applyUpdate') }}
           </button>
           <span v-if="otaStage" class="mono muted">{{ otaStage }}</span>
@@ -206,6 +216,14 @@ h2 {
   font-size: 11.5px;
   color: var(--muted);
   line-height: 1.6;
+}
+.hint-inline {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+/* 未配置更新源：用警示色而不是灰色，避免用户以为「已是最新」 */
+.warn-hint {
+  color: var(--warn);
 }
 @media (max-width: 899px) {
   .about-grid {

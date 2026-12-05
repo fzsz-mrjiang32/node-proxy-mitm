@@ -6,6 +6,7 @@ import { decodeStoredBody, encodeStoredBody, looksBinary } from '../common/body'
 import { toJsonText } from '../common/json-field';
 import { lookupGeo } from '../common/ip-geo';
 import { ProtocolService } from '../protocol/protocol.service';
+import { serializeTrace, type RuleTraceEntry } from '../rules/rule-trace';
 
 export interface RecordInput {
   method: string;
@@ -20,6 +21,8 @@ export interface RecordInput {
   respContentType: string | null;
   durationMs: number;
   matchedRuleId: string | null;
+  /** 地址匹配到的全部规则 + 执行状态（落库前会序列化成 JSON） */
+  matchedRules?: RuleTraceEntry[] | null;
   upstreamUrl: string | null;
   note?: string;
   timingRuleMs?: number | null;
@@ -272,6 +275,7 @@ export class TrafficService implements OnModuleInit {
           respBody,
           durationMs: Math.round(input.durationMs),
           matchedRuleId: input.matchedRuleId,
+          matchedRules: input.matchedRules ? serializeTrace(input.matchedRules) : null,
           upstreamUrl: input.upstreamUrl,
           contentType: input.respContentType,
           bodyIsBinary: binary,

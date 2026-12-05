@@ -8,6 +8,7 @@ import { gql } from '../api';
 import { t } from '../i18n';
 import { useIsMobile } from '../composables/useMedia';
 import { formatBytes, formatMs, formatTime } from '../utils/time';
+import { parseRuleTrace } from '../utils/rule-trace';
 import type { TrafficFilter, TrafficRow } from '../types';
 
 /** 每次拉取 100 条；「加载更多」按 offset 累加（不做无限滚动，避免和下拉刷新打架） */
@@ -110,7 +111,7 @@ const LIST_QUERY = `query Traffic($filter: TrafficFilterInput) {
     hasMore
     items {
       id ts method path query status
-      durationMs matchedRuleId upstreamUrl contentType bodyIsBinary
+      durationMs matchedRuleId matchedRuleName matchedRules upstreamUrl contentType bodyIsBinary
       timingRuleMs timingUpstreamMs timingBodyMs reqSize respSize errorType errorMessage
       clientIp clientIpGeo upstreamIp upstreamPort httpVersion tlsVersion
       timingDnsMs timingTcpMs timingTlsMs timingTtfbMs timingDownloadMs
@@ -240,6 +241,37 @@ function kindLabel(kind: string | null): string {
   if (kind === 'log') return t('traffic.kind.log');
   if (kind === 'api') return t('traffic.kind.api');
   return '—';
+}
+
+/**
+ * 列表里的规则摘要。
+ * 显示「执行数/匹配数」+ 实际执行那条的名字，
+ * 而不是笼统的「已匹配」——通配 WAF 规则会恒命中地址但多数请求上并不执行。
+ */
+const ruleSummaryCache = new Map<string, { applied: number; total: number; label: string }>();
+
+function ruleSummary(row: TrafficRow): { applied: number; total: number; label: string } {
+  const key = row.id;
+  const cached = ruleSummaryCache.get(key);
+  if (cached) return cached;
+
+  const entries = parseRuleTrace(row.matchedRules);
+  let result: { applied: number; total: number; label: string };
+  if (entries.length === 0) {
+    // 老记录或没有轨迹：只如实显示名字，不编造执行状态
+    result = { applied: 0, total: 0, label: row.matchedRuleName || '' };
+  } else {
+    const applied = entries.filter((e) => e.status === 'applied');
+    result = {
+      applied: applied.length,
+      total: entries.length,
+      label: applied.length > 0 ? applied.map((e) => e.name).join(' + ') : t('trace.matchedOnly'),
+    };
+  }
+  // 缓存上限：列表最多几百行，超过就整体清空，避免长会话内存增长
+  if (ruleSummaryCache.size > 2000) ruleSummaryCache.clear();
+  ruleSummaryCache.set(key, result);
+  return result;
 }
 
 function clock(iso: string): string {
@@ -461,6 +493,18 @@ onUnmounted(() => {
         <el-table-column :label="t('traffic.filterKind')" min-width="68">
           <template #default="{ row }"><span class="pill">{{ kindLabel(row.kind) }}</span></template>
         </el-table-column>
+        <!-- 规则列：显示「匹配几条 / 执行几条」而不是笼统的「已匹配」。
+             通配 WAF 规则恒命中地址，但多数请求上它并没有执行。 -->
+        <el-table-column :label="t('traffic.rule')" min-width="156">
+          <template #default="{ row }">
+            <span v-if="!row.matchedRules && !row.matchedRuleId" class="muted">—</span>
+            <span v-else-if="!row.matchedRules" class="pill pill--warn">{{ t('trace.legacyShort') }}</span>
+            <span v-else class="rule-cell" :class="{ 'rule-cell--none': ruleSummary(row).applied === 0 }">
+              <span class="rule-count mono">{{ ruleSummary(row).applied }}/{{ ruleSummary(row).total }}</span>
+              <span class="rule-text">{{ ruleSummary(row).label }}</span>
+            </span>
+          </template>
+        </el-table-column>
         <el-table-column :label="t('common.actions')" min-width="84" align="right">
           <template #default="{ row }">
             <el-button link type="primary" @click.stop="open(row)">{{ t('common.detail') }}</el-button>
@@ -494,6 +538,11 @@ onUnmounted(() => {
           </span>
         </div>
         <div v-if="row.clientIpGeo" class="t-geo muted mono">{{ row.clientIpGeo }}</div>
+        <!-- 移动端也给出规则摘要：只在详情里才看得到「执行了几条」不够 -->
+        <div v-if="row.matchedRules" class="t-rule">
+          <span class="rule-count mono">{{ ruleSummary(row).applied }}/{{ ruleSummary(row).total }}</span>
+          <span class="rule-text ellipsis">{{ ruleSummary(row).label }}</span>
+        </div>
       </div>
     </div>
 
@@ -615,6 +664,35 @@ onUnmounted(() => {
   white-space: nowrap;
   color: var(--ink);
 }
+/* 规则列：「执行数/匹配数 + 名字」。
+   0/N 用灰色，表示地址命中但没有一条真的执行——正是通配 WAF 规则的常见形态。 */
+.rule-cell {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+.rule-count {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--ok);
+  font-variant-numeric: tabular-nums;
+}
+.rule-cell--none .rule-count {
+  color: var(--muted);
+}
+.rule-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+.rule-cell--none .rule-text {
+  color: var(--muted);
+}
 
 .cards {
   display: flex;
@@ -630,7 +708,8 @@ onUnmounted(() => {
   cursor: pointer;
 }
 .t-card:active {
-  background: #fbfcfe;
+  /* 深色下按下时不能闪白：走交互态令牌 */
+  background: var(--hover-bg);
 }
 .t-line1 {
   display: flex;
@@ -738,5 +817,14 @@ onUnmounted(() => {
 .t-geo {
   font-size: 10.5px;
   margin-top: 3px;
+}
+.t-rule {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--line-soft);
+  min-width: 0;
 }
 </style>

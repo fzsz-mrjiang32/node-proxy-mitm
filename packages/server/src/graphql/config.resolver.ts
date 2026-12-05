@@ -1,5 +1,5 @@
 import { Args, Int, Mutation, Query, Resolver } from '@nestjs/graphql';
-import { UseGuards } from '@nestjs/common';
+import { BadRequestException, UseGuards } from '@nestjs/common';
 import { AppConfigService } from '../config/app-config.service';
 import { TrafficService } from '../traffic/traffic.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
@@ -29,18 +29,30 @@ export class ConfigResolver {
       theme: c.theme,
       minErrorSamples: c.minErrorSamples,
       bannedDefaultMethod: c.bannedDefaultMethod,
+      otaBaseUrl: c.otaBaseUrl,
+      otaShareCode: c.otaShareCode,
     };
   }
 
   @Mutation(() => ConfigModel)
   async updateConfig(@Args('input', { type: () => UpdateConfigInput }) input: UpdateConfigInput): Promise<ConfigModel> {
-    const c = await this.appConfig.update({
-      upstreamBase: input.upstreamBase,
-      loginExpiredStatus: input.loginExpiredStatus,
-      loginExpiredMessage: input.loginExpiredMessage,
-      minErrorSamples: input.minErrorSamples,
-      bannedDefaultMethod: input.bannedDefaultMethod,
-    });
+    let c;
+    try {
+      c = await this.appConfig.update({
+        upstreamBase: input.upstreamBase,
+        loginExpiredStatus: input.loginExpiredStatus,
+        loginExpiredMessage: input.loginExpiredMessage,
+        minErrorSamples: input.minErrorSamples,
+        bannedDefaultMethod: input.bannedDefaultMethod,
+        otaBaseUrl: input.otaBaseUrl,
+        otaShareCode: input.otaShareCode,
+      });
+    } catch (e) {
+      // 规范化函数抛的是普通 Error（地址非法 / 字符不在白名单），转成 400 语义
+      throw new BadRequestException(String(e instanceof Error ? e.message : e));
+    }
+    // 更新源可能变了，版本缓存跟着作废
+    this.versionService.clearCache();
     return {
       upstreamBase: c.upstreamBase,
       loginExpiredStatus: c.loginExpiredStatus,
@@ -52,6 +64,8 @@ export class ConfigResolver {
       theme: c.theme,
       minErrorSamples: c.minErrorSamples,
       bannedDefaultMethod: c.bannedDefaultMethod,
+      otaBaseUrl: c.otaBaseUrl,
+      otaShareCode: c.otaShareCode,
     };
   }
 

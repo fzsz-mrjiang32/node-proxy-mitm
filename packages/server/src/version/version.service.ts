@@ -2,12 +2,10 @@ import { Injectable, Logger } from '@nestjs/common';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { tryResolveRepoPath } from '../common/paths';
+import { AppConfigService } from '../config/app-config.service';
 
-/** 与 ota.controller.ts 的 OTA 脚本 BASE / sharecode 完全一致 */
-const OTA_BASE = 'https://a1662ff231508e89b.app.workbuddy.host';
-const OTA_QUERY = 'sharecode=IQFSRUZ6T3';
 const CACHE_TTL_MS = 60 * 60 * 1000;
-const DEFAULT_VERSION = '0.7.1';
+const DEFAULT_VERSION = '0.7.3';
 
 export interface VersionInfo {
   current: string;
@@ -15,6 +13,8 @@ export interface VersionInfo {
   updateAvailable: boolean;
   changelog: string;
   checkedAt: Date | null;
+  /** 本次检查实际使用的更新源；未配置时为 null，前端据此提示去设置页填写 */
+  source: string | null;
 }
 
 interface RemoteVersion {
@@ -24,13 +24,16 @@ interface RemoteVersion {
 
 /**
  * 版本信息：current 读本地 version.json，latest 走 OTA 接口，1h 缓存。
+ * 更新源地址从 AppConfig 读取（设置页可改），不再硬编码在源码里。
  * 远端失败一律静默返回 null，绝不阻塞控制台。
  */
 @Injectable()
 export class VersionService {
   private readonly logger = new Logger(VersionService.name);
-  private cache: { value: RemoteVersion | null; at: number } | null = null;
+  private cache: { value: RemoteVersion | null; at: number; baseUrl: string } | null = null;
   private inflight: Promise<RemoteVersion | null> | null = null;
+
+  constructor(private readonly appConfig: AppConfigService) {}
 
   private versionFile(): string {
     return tryResolveRepoPath('version.json') ?? path.resolve(process.cwd(), 'version.json');
@@ -55,12 +58,19 @@ export class VersionService {
   }
 
   private async fetchLatest(): Promise<RemoteVersion | null> {
+    const source = await this.appConfig.getOtaSource();
+    if (!source) {
+      // 未配置更新源不是错误，只是没有「最新版」这个概念
+      this.logger.debug('未配置 OTA 更新源，跳过版本检查');
+      return null;
+    }
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 4000);
+      const query = source.shareCode ? `?sharecode=${source.shareCode}` : '';
       let res: Response;
       try {
-        res = await fetch(`${OTA_BASE}/version?${OTA_QUERY}`, { signal: controller.signal });
+        res = await fetch(`${source.baseUrl}/version${query}`, { signal: controller.signal });
       } finally {
         clearTimeout(timer);
       }
@@ -78,12 +88,17 @@ export class VersionService {
     return value?.version ?? null;
   }
 
-  private fetchCached(): Promise<RemoteVersion | null> {
-    if (this.cache && Date.now() - this.cache.at < CACHE_TTL_MS) return Promise.resolve(this.cache.value);
+  private async fetchCached(): Promise<RemoteVersion | null> {
+    const source = await this.appConfig.getOtaSource();
+    const baseUrl = source?.baseUrl ?? '';
+    // 更新源换了就立刻作废缓存，否则改完地址还显示旧源的版本号
+    if (this.cache && this.cache.baseUrl === baseUrl && Date.now() - this.cache.at < CACHE_TTL_MS) {
+      return this.cache.value;
+    }
     if (this.inflight) return this.inflight;
     this.inflight = this.fetchLatest()
       .then((value) => {
-        this.cache = { value, at: Date.now() };
+        this.cache = { value, at: Date.now(), baseUrl };
         return value;
       })
       .catch(() => null)
@@ -102,12 +117,14 @@ export class VersionService {
     const remote = await this.fetchCached();
     const current = this.current();
     const latest = remote?.version ?? null;
+    const source = await this.appConfig.getOtaSource();
     return {
       current,
       latest,
       updateAvailable: !!latest && compareVersions(latest, current) > 0,
       changelog: typeof remote?.changelog === 'string' ? remote.changelog : '',
       checkedAt: remote ? new Date() : null,
+      source: source?.baseUrl ?? null,
     };
   }
 }

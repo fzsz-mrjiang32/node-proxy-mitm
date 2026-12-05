@@ -1065,14 +1065,14 @@ onMounted(load);
   gap: 12px;
   padding: 14px 16px;
   background: var(--surface);
-  border: 1px solid rgba(15, 23, 42, 0.06);
+  border: 1px solid var(--line-soft);
   border-radius: 16px;
   box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 16px 32px -30px rgba(16, 24, 40, 0.4);
   cursor: pointer;
   transition: border-color 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
 }
 .rule-card:hover {
-  border-color: #dfe4ef;
+  border-color: var(--hover-line);
 }
 .rule-card.sorting {
   cursor: default;

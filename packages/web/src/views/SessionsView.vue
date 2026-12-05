@@ -421,7 +421,7 @@ onMounted(load);
   text-align: left;
 }
 .key-btn:hover {
-  background: #f4f6fb;
+  background: var(--hover-bg);
   color: var(--accent);
 }
 .ban-reason {

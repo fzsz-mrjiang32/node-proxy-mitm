@@ -1,6 +1,6 @@
 {
   "name": "server",
-  "version": "0.1.0",
+  "version": "0.7.3",
   "private": true,
   "description": "阶段二：NestJS 规则引擎 + 反向代理 + GraphQL 控制台",
   "scripts": {

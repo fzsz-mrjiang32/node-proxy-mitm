@@ -132,6 +132,10 @@ const form = reactive({
   minErrorSamples: 20,
   /** IP 封禁默认方式：drop=丢弃连接 / status403=返回 403 */
   bannedDefaultMethod: 'drop',
+  /** OTA 更新源地址（空=关闭在线更新） */
+  otaBaseUrl: '',
+  /** OTA 更新源分享码（空=不带 sharecode 参数） */
+  otaShareCode: '',
 });
 
 const processSaving = ref(false);
@@ -179,14 +183,20 @@ async function load(): Promise<void> {
         defaultProxy: boolean;
         minErrorSamples: number;
         bannedDefaultMethod: string;
+        otaBaseUrl: string;
+        otaShareCode: string;
       };
-    }>(`query { config { consolePath consolePort consoleEnabled defaultProxy minErrorSamples bannedDefaultMethod } }`);
+    }>(
+      `query { config { consolePath consolePort consoleEnabled defaultProxy minErrorSamples bannedDefaultMethod otaBaseUrl otaShareCode } }`,
+    );
     form.consolePath = data.config.consolePath;
     form.consolePort = data.config.consolePort;
     form.consoleEnabled = data.config.consoleEnabled;
     form.defaultProxy = data.config.defaultProxy;
     form.minErrorSamples = data.config.minErrorSamples ?? 20;
     form.bannedDefaultMethod = data.config.bannedDefaultMethod === 'status403' ? 'status403' : 'drop';
+    form.otaBaseUrl = data.config.otaBaseUrl ?? '';
+    form.otaShareCode = data.config.otaShareCode ?? '';
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
   } finally {
@@ -261,7 +271,18 @@ async function saveBannedMethod(): Promise<void> {
   }
 }
 
-/** OTA 更新已移到「关于」页（AboutView）：设置页不再重复提供入口 */
+/** OTA 更新入口在「关于」页，更新源地址在这里配（以前写死在服务端源码里） */
+async function saveOtaSource(): Promise<void> {
+  try {
+    await gql(
+      `mutation($input: UpdateConfigInput!) { updateConfig(input: $input) { otaBaseUrl otaShareCode } }`,
+      { input: { otaBaseUrl: form.otaBaseUrl ?? '', otaShareCode: form.otaShareCode ?? '' } },
+    );
+    ElMessage.success(t('common.saved'));
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  }
+}
 
 const activeAccent = computed(() => theme.accentColor);
 
@@ -469,6 +490,29 @@ onUnmounted(() => window.clearInterval(healthTimer));
                   <el-option :label="t('traffic.banMethodDrop')" value="drop" />
                   <el-option :label="t('traffic.banMethod403')" value="status403" />
                 </el-select>
+              </div>
+            </div>
+            <div class="row-item">
+              <div class="row-main">
+                <div class="row-label">{{ t('settingsExtra.otaBaseUrl') }}</div>
+                <div class="row-hint">{{ t('settingsExtra.otaBaseUrlHint') }}</div>
+              </div>
+              <div class="ctl ctl--sm">
+                <el-input
+                  v-model="form.otaBaseUrl"
+                  placeholder="https://update.example.com"
+                  clearable
+                  @change="saveOtaSource"
+                />
+              </div>
+            </div>
+            <div class="row-item">
+              <div class="row-main">
+                <div class="row-label">{{ t('settingsExtra.otaShareCode') }}</div>
+                <div class="row-hint">{{ t('settingsExtra.otaShareCodeHint') }}</div>
+              </div>
+              <div class="ctl ctl--sm">
+                <el-input v-model="form.otaShareCode" :placeholder="t('settingsExtra.otaShareCodePlaceholder')" clearable @change="saveOtaSource" />
               </div>
             </div>
             <div class="row-item">

@@ -1,4 +1,4 @@
-import { Field, InputType, Int, ObjectType } from '@nestjs/graphql';
+import { Field, Int, ObjectType } from '@nestjs/graphql';
 
 /**
  * IP 身份视图的一行：同一 IP 的请求量、归属、绑定身份与封禁状态。

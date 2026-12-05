@@ -16,6 +16,11 @@ export interface TrafficRow {
   matchedRuleId: string | null;
   /** 命中规则名称（后端按 id 解析，规则已删时为 id） */
   matchedRuleName: string | null;
+  /**
+   * 地址匹配到的全部规则 + 执行状态（JSON 字符串）。
+   * 后端返回数组的序列化结果，用 parseRuleTrace 解析。
+   */
+  matchedRules?: string | null;
   upstreamUrl: string | null;
   contentType: string | null;
   bodyIsBinary: boolean;
@@ -151,6 +156,8 @@ export interface VersionInfo {
   updateAvailable: boolean;
   changelog: string;
   checkedAt: string | null;
+  /** 本次检查使用的更新源；null = 未配置（在线更新关闭） */
+  source?: string | null;
 }
 
 /** 设备会话（GraphQL `Session`） */

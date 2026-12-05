@@ -7,6 +7,7 @@ import { ArrowDown } from '@element-plus/icons-vue';
 const CodeViewer = defineAsyncComponent(() => import('./CodeViewer.vue'));
 import ReplayPanel from './ReplayPanel.vue';
 import GenerateRuleDialog from './GenerateRuleDialog.vue';
+import RuleTrace from './RuleTrace.vue';
 import { copyText, gql } from '../api';
 import { withBase } from '../base';
 import { t } from '../i18n';
@@ -143,7 +144,7 @@ function pickHistory(row: TrafficRow): void {
 const DETAIL_QUERY = `query Detail($id: ID!) {
   trafficDetail(id: $id) {
     id ts method path query reqHeaders reqBody status respHeaders respBody
-    durationMs matchedRuleId matchedRuleName upstreamUrl contentType bodyIsBinary
+    durationMs matchedRuleId matchedRuleName matchedRules upstreamUrl contentType bodyIsBinary
     timingRuleMs timingUpstreamMs timingBodyMs reqSize respSize errorType errorMessage
     clientIp clientIpGeo upstreamIp upstreamPort httpVersion tlsVersion
     timingDnsMs timingTcpMs timingTlsMs timingTtfbMs timingDownloadMs
@@ -244,12 +245,6 @@ function headerValue(pairs: HeaderPair[], name: string): string {
 const respEncoding = computed(() => headerValue(respHeaders.value, 'content-encoding') || '—');
 
 const isAuthKind = computed(() => props.row?.kind === 'auth');
-
-/** 命中规则展示：优先规则名（可读），规则已删时回落显示 id */
-const ruleLabel = computed(() => {
-  if (!props.row?.matchedRuleId) return '';
-  return props.row.matchedRuleName || props.row.matchedRuleId.slice(0, 12);
-});
 
 const statusClass = computed(() => {
   const s = props.row?.status ?? 0;
@@ -455,10 +450,8 @@ watch(
         </div>
         <div class="conn-cell conn-cell--wide">
           <span class="label">{{ t('detail.rule') }}</span>
-          <span class="mono">
-            <span v-if="row.matchedRuleId" class="pill pill--warn rule-pill">{{ ruleLabel }}</span>
-            <span v-else class="muted">{{ t('detail.passthrough') }}</span>
-          </span>
+          <!-- 逐条列出匹配到的规则 + 执行状态：只看「已匹配」会被通配 WAF 规则误导 -->
+          <RuleTrace :raw="row.matchedRules" :fallback-name="row.matchedRuleName" :fallback-id="row.matchedRuleId" />
         </div>
       </section>
 

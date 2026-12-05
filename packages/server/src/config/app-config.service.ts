@@ -40,6 +40,10 @@ export interface AppConfigView {
   minErrorSamples: number;
   /** IP 封禁默认方式：drop=丢弃连接（999）/ status403=返回 403 */
   bannedDefaultMethod: string;
+  /** OTA 更新源地址（不带 query），空串=未配置 */
+  otaBaseUrl: string;
+  /** OTA 更新源分享码，空串=不带 sharecode 参数 */
+  otaShareCode: string;
 }
 
 /** 规范化控制台路径：必须以 / 开头、不以 / 结尾，且不能是根 */
@@ -50,6 +54,55 @@ export function normalizeConsolePath(raw: string | undefined | null): string {
   p = p.replace(/\/+$/, '');
   if (p === '' || p === '/') return '/_console';
   return p;
+}
+
+/**
+ * 规范化 OTA 更新源地址。
+ *
+ * 这个值会被拼进一段 bash 脚本（ota.controller.ts 的 OTA_SCRIPT），
+ * 所以不能只做「像不像 URL」的判断：必须保证拼进去以后无法跳出字符串上下文。
+ * 只允许 http/https、只保留 scheme + host + path（丢掉 query/hash，query 由 sharecode 单独给），
+ * 且对结果再做一次字符白名单校验，任何引号、空格、反引号、$ 一律拒绝。
+ *
+ * @returns 规范化后的地址；空输入返回空串（表示关闭在线更新）
+ * @throws Error 非法地址（调用方转成 400 返回给前端）
+ */
+export function normalizeOtaBaseUrl(raw: string | undefined | null): string {
+  const input = String(raw ?? '').trim();
+  if (!input) return '';
+
+  let url: URL;
+  try {
+    url = new URL(input);
+  } catch {
+    throw new Error('OTA 地址不是合法 URL（需形如 https://example.com）');
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error('OTA 地址只支持 http / https');
+  }
+  if (!url.hostname) throw new Error('OTA 地址缺少主机名');
+
+  // 丢掉 query / hash：分享码单独存，避免两处都能改造成不一致
+  const cleaned = `${url.protocol}//${url.host}${url.pathname}`.replace(/\/+$/, '');
+
+  // 白名单：URL 合法 ≠ 能安全拼进 bash。
+  // 只放行「主机 + 路径」真正需要的字符；; & $ ` ' " \ | < > 空格 % 一律拒绝
+  // （%;& 在 shell 里是分隔符/命令替换，new URL 又不会替你挡掉）。
+  if (!/^[A-Za-z0-9._~:/-]+$/.test(cleaned)) {
+    throw new Error('OTA 地址含不允许的字符（只允许字母、数字、点、连字符、下划线、波浪线、冒号和斜杠）');
+  }
+  if (cleaned.length > 300) throw new Error('OTA 地址过长（上限 300 字符）');
+  return cleaned;
+}
+
+/** 规范化分享码：只允许 URL-safe 字符，防止拼 query 时注入 */
+export function normalizeOtaShareCode(raw: string | undefined | null): string {
+  const input = String(raw ?? '').trim().replace(/^sharecode=/i, '');
+  if (!input) return '';
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(input)) {
+    throw new Error('分享码只允许字母、数字、下划线和连字符（1-128 位）');
+  }
+  return input;
 }
 
 /**
@@ -89,6 +142,9 @@ export class AppConfigService implements OnModuleInit {
       theme: process.env.THEME === 'dark' ? 'dark' : 'light',
       minErrorSamples: Number(process.env.MIN_ERROR_SAMPLES ?? 20) || 20,
       bannedDefaultMethod: process.env.BANNED_DEFAULT_METHOD === 'status403' ? 'status403' : 'drop',
+      // 环境变量仅作为「首次建库」的初值，之后以库为准（可在设置页改）
+      otaBaseUrl: normalizeOtaBaseUrl(process.env.OTA_BASE_URL ?? ''),
+      otaShareCode: normalizeOtaShareCode(process.env.OTA_SHARE_CODE ?? ''),
     };
   }
 
@@ -109,6 +165,8 @@ export class AppConfigService implements OnModuleInit {
           theme: env.theme,
           minErrorSamples: env.minErrorSamples,
           bannedDefaultMethod: env.bannedDefaultMethod,
+          otaBaseUrl: env.otaBaseUrl,
+          otaShareCode: env.otaShareCode,
         },
       });
       this.logger.log(`初始化 AppConfig: upstream=${env.upstreamBase} console=${env.consolePath}`);
@@ -133,6 +191,8 @@ export class AppConfigService implements OnModuleInit {
           theme: row.theme,
           minErrorSamples: row.minErrorSamples ?? env.minErrorSamples,
           bannedDefaultMethod: row.bannedDefaultMethod ?? env.bannedDefaultMethod,
+          otaBaseUrl: row.otaBaseUrl ?? env.otaBaseUrl,
+          otaShareCode: row.otaShareCode ?? env.otaShareCode,
         }
       : env;
     this.cachedAt = now;
@@ -161,6 +221,10 @@ export class AppConfigService implements OnModuleInit {
           ? current.minErrorSamples
           : Math.min(100000, Math.max(1, Math.round(patch.minErrorSamples))),
       bannedDefaultMethod: patch.bannedDefaultMethod === 'status403' ? 'status403' : patch.bannedDefaultMethod === 'drop' ? 'drop' : current.bannedDefaultMethod,
+      // 空串是合法值（= 关闭在线更新），所以用 undefined 判定而不是 || 
+      otaBaseUrl: patch.otaBaseUrl === undefined ? current.otaBaseUrl : normalizeOtaBaseUrl(patch.otaBaseUrl),
+      otaShareCode:
+        patch.otaShareCode === undefined ? current.otaShareCode : normalizeOtaShareCode(patch.otaShareCode),
     };
     await this.prisma.appConfig.update({
       where: { id: 'singleton' },
@@ -175,10 +239,19 @@ export class AppConfigService implements OnModuleInit {
         theme: next.theme,
         minErrorSamples: next.minErrorSamples,
         bannedDefaultMethod: next.bannedDefaultMethod,
+        otaBaseUrl: next.otaBaseUrl,
+        otaShareCode: next.otaShareCode,
       },
     });
     this.cache = next;
     this.cachedAt = Date.now();
     return next;
+  }
+
+  /** OTA 更新源（未配置时返回 null，调用方据此提示「未配置更新源」） */
+  async getOtaSource(): Promise<{ baseUrl: string; shareCode: string } | null> {
+    const c = await this.get();
+    if (!c.otaBaseUrl) return null;
+    return { baseUrl: c.otaBaseUrl, shareCode: c.otaShareCode };
   }
 }

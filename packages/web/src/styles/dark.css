@@ -20,6 +20,13 @@ html.dark {
   --bad: #ff6a5e;
   --warn: #e2a03f;
 
+  /* 交互态令牌的深色取值。这两个变量是「鼠标移过列表项白闪」的唯一修法：
+     浅色主题的 hover 背景/边框是近白色，深色下必须整体换成深色，
+     否则任何忘了写深色覆盖的新组件都会闪白。 */
+  --hover-bg: #161d29;
+  --hover-line: #2b3752;
+  --hover-line-strong: #35425e;
+
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.55), 0 28px 64px -30px rgba(0, 0, 0, 0.9);
   --shadow-soft: 0 1px 2px rgba(0, 0, 0, 0.5);
 }
@@ -34,6 +41,9 @@ html.dark.oled {
   --dock-bg: rgba(12, 12, 12, 0.9);
   --shadow-card: 0 0 0 1px rgba(255, 255, 255, 0.04);
   --shadow-soft: 0 0 0 1px rgba(255, 255, 255, 0.05);
+  --hover-bg: #141414;
+  --hover-line: #2a2a2a;
+  --hover-line-strong: #343434;
 }
 
 html.dark body {
@@ -152,6 +162,42 @@ html.dark .el-select-dropdown__item.is-selected.is-hovering {
   background: var(--accent-24) !important;
 }
 
+/* 下拉项 hover：Element 用 --el-fill-color-light，深色变量本身没问题，
+   但被 element-overrides 的 :root 值压过一层，这里显式钉死 */
+html.dark .el-select-dropdown__item:hover,
+html.dark .el-autocomplete-suggestion li:hover,
+html.dark .el-autocomplete-suggestion li.highlighted {
+  background: var(--hover-bg) !important;
+}
+
+/* 标签页关闭按钮：默认 hover 是 #fff 底，深色下是一小块白点 */
+html.dark .el-tabs__item .is-icon-close:hover {
+  background: var(--hover-line) !important;
+  color: var(--ink) !important;
+}
+
+/* 回到顶部按钮 */
+html.dark .el-backtop {
+  background: var(--surface) !important;
+  border-color: var(--line) !important;
+  color: var(--ink-2) !important;
+}
+html.dark .el-backtop:hover {
+  background: var(--hover-bg) !important;
+  color: var(--ink) !important;
+}
+
+/* 危险按钮：浅色底是 #fef7f6，深色下必须整体重算 */
+html.dark .btn--danger {
+  background: color-mix(in srgb, var(--bad) 12%, var(--surface)) !important;
+  border-color: color-mix(in srgb, var(--bad) 34%, transparent) !important;
+  color: var(--bad) !important;
+}
+html.dark .btn--danger:hover {
+  background: color-mix(in srgb, var(--bad) 20%, var(--surface)) !important;
+  border-color: color-mix(in srgb, var(--bad) 52%, transparent) !important;
+}
+
 html.dark .seg {
   background: var(--field) !important;
 }
@@ -211,7 +257,19 @@ html.dark select {
 }
 
 /* 表格斑马纹与悬浮 */
-html.dark .el-table tr:hover > td.el-table__cell {
+html.dark .el-table {
+  --el-table-row-hover-bg-color: var(--hover-bg) !important;
+}
+html.dark .el-table tr:hover > td.el-table__cell,
+html.dark .el-table__body tr.hover-row > td.el-table__cell {
+  background: var(--field) !important;
+}
+/* 固定列（操作列）走的是 --el-table-row-hover-bg-color，不跟着 td 覆盖走。
+   深色下该令牌曾是浅色 #fafbfd，横向滚动时操作列会闪一条白 —— 一并压掉。 */
+html.dark .el-table tr:hover > .el-table-fixed-column--left,
+html.dark .el-table tr:hover > .el-table-fixed-column--right,
+html.dark .el-table__body tr.hover-row > .el-table-fixed-column--left,
+html.dark .el-table__body tr.hover-row > .el-table-fixed-column--right {
   background: var(--field) !important;
 }
 

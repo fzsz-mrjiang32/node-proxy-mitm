@@ -19,6 +19,12 @@
   --ok: #0f9d6b;
   --bad: #e0483f;
   --warn: #b45309;
+
+  /* 交互态令牌。所有 hover 的背景/边框必须走这三个变量，禁止再写字面量浅色：
+     字面量浅色在深色主题下会闪出一圈近白（rule-card / key-btn / 表格行都踩过）。 */
+  --hover-bg: #f4f6fb;
+  --hover-line: #dfe4ef;
+  --hover-line-strong: #d6dae4;
   --mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
   --font: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
     sans-serif;
@@ -254,8 +260,8 @@ a {
   transition: transform 0.12s ease, box-shadow 0.15s ease, border-color 0.15s ease, background 0.15s ease;
 }
 .btn:hover {
-  border-color: #d6dae4;
-  background: #fcfcfe;
+  border-color: var(--hover-line-strong);
+  background: var(--hover-bg);
   color: var(--ink);
 }
 .btn:active {
@@ -289,12 +295,12 @@ a {
 }
 .btn--danger {
   color: var(--bad);
-  border-color: #f3d6d3;
-  background: #fef7f6;
+  border-color: color-mix(in srgb, var(--bad) 24%, transparent);
+  background: color-mix(in srgb, var(--bad) 6%, var(--surface));
 }
 .btn--danger:hover {
-  background: #fdeeec;
-  border-color: #eec3bf;
+  background: color-mix(in srgb, var(--bad) 12%, var(--surface));
+  border-color: color-mix(in srgb, var(--bad) 40%, transparent);
   color: var(--bad);
 }
 

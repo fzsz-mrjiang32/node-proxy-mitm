@@ -99,6 +99,12 @@ export class TrafficLogModel {
   @Field(() => String, { nullable: true }) matchedRuleId?: string | null;
   /** 命中规则的名称（查询时按 id 解析，规则被删后回落为 id） */
   @Field(() => String, { nullable: true }) matchedRuleName?: string | null;
+  /**
+   * 地址匹配到的全部规则 + 各自执行状态（JSON 数组字符串）。
+   * 每项 { id, name, action, priority, status, reason }，
+   * status: applied=已执行 / not_applied=匹配但未执行 / skipped=被早退动作短路。
+   */
+  @Field(() => String, { nullable: true }) matchedRules?: string | null;
   @Field(() => String, { nullable: true }) upstreamUrl?: string | null;
   @Field(() => String, { nullable: true }) contentType?: string | null;
   @Field() bodyIsBinary!: boolean;
@@ -173,6 +179,10 @@ export class ConfigModel {
   @Field(() => Int) minErrorSamples!: number;
   /** IP 封禁默认方式：drop / status403 */
   @Field() bannedDefaultMethod!: string;
+  /** OTA 更新源地址；空串=未配置（关闭在线更新） */
+  @Field() otaBaseUrl!: string;
+  /** OTA 更新源分享码；空串=不带 sharecode 参数 */
+  @Field() otaShareCode!: string;
 }
 
 @ObjectType('StatsBucket')
@@ -281,6 +291,8 @@ export class VersionInfoModel {
   @Field() updateAvailable!: boolean;
   @Field() changelog!: string;
   @Field(() => Date, { nullable: true }) checkedAt?: Date | null;
+  /** 本次检查用的更新源；null = 未配置（前端提示去设置页填写） */
+  @Field(() => String, { nullable: true }) source?: string | null;
 }
 
 @InputType()
@@ -376,6 +388,10 @@ export class UpdateConfigInput {
   @Field(() => Int, { nullable: true }) minErrorSamples?: number;
   /** IP 封禁默认方式：drop / status403 */
   @Field(() => String, { nullable: true }) bannedDefaultMethod?: string;
+  /** OTA 更新源地址；传空串表示关闭在线更新 */
+  @Field(() => String, { nullable: true }) otaBaseUrl?: string;
+  /** OTA 更新源分享码；传空串表示不带该参数 */
+  @Field(() => String, { nullable: true }) otaShareCode?: string;
 }
 
 /** 规则最近一次 JSON 响应样例（改写工具入参来源） */

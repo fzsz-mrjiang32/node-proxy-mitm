@@ -231,6 +231,10 @@ model TrafficLog {
   respBody      String?
   durationMs    Int
   matchedRuleId String?
+  /// 地址匹配到的全部规则 + 各自执行状态（JSON 数组）。
+  /// 与 matchedRuleId 的区别：matchedRuleId 只记「真正执行了」的那条，
+  /// 这里是「匹配了哪些、谁执行了、谁没执行、为什么」。
+  matchedRules  String?
   upstreamUrl   String?
   contentType   String?
   bodyIsBinary  Boolean  @default(false)
@@ -346,6 +350,10 @@ model AppConfig {
   minErrorSamples     Int      @default(20)
   /// IP 封禁默认方式：drop=丢弃连接 / status403=返回 403
   bannedDefaultMethod String   @default("drop")
+  /// OTA 更新源地址（不带 query）。留空=关闭在线更新，只在关于页提示「未配置更新源」
+  otaBaseUrl          String   @default("")
+  /// OTA 更新源分享码（拼成 ?sharecode=xxx；可为空）
+  otaShareCode        String   @default("")
   updatedAt           DateTime @updatedAt
 }
 

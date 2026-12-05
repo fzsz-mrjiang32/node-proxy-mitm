@@ -21,6 +21,7 @@ function toTrafficModel(t: TrafficLog): TrafficLogModel {
     respBody: t.respBody,
     durationMs: t.durationMs,
     matchedRuleId: t.matchedRuleId,
+    matchedRules: t.matchedRules ?? null,
     upstreamUrl: t.upstreamUrl,
     contentType: t.contentType,
     bodyIsBinary: t.bodyIsBinary,

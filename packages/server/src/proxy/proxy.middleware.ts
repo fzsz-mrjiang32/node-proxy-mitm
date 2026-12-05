@@ -24,6 +24,7 @@ import * as liveCredentials from '../common/live-credentials';
 import { MASK } from '../common/redact';
 import { AssetService } from '../rules/asset.service';
 import { extOf, inferContentType } from '../rules/content-type';
+import { buildRuleTrace, type RuleTraceEntry } from '../rules/rule-trace';
 import { requestUpstream } from './upstream-client';
 import { detectExploitProbe } from './exploit-guard';
 import { ResponseCache, buildCacheKey, isCacheable, isCacheableBody } from './response-cache';
@@ -377,7 +378,6 @@ export function createProxyMiddleware(app: INestApplication) {
       logger.warn(`规则匹配失败，按透传处理: ${String(e)}`);
     }
     const t1 = Date.now();
-    const firstRule = matchedRules.length > 0 ? matchedRules[0] : null;
     const assets = app.get(AssetService);
 
     // ---------- 条件 DSL（请求期） ----------
@@ -415,6 +415,34 @@ export function createProxyMiddleware(app: INestApplication) {
     const blockRule = requestRules.find((r) => r.action === 'block') ?? null;
     const mockRule = requestRules.find((r) => r.action === 'mock') ?? null;
     const rewriteRules = requestRules.filter((r) => r.action === 'rewrite');
+
+    // ---------- 命中轨迹 ----------
+    // 老实现只落 matchedRuleId，且写的是 matchedRules[0]（地址匹配到的第一条），
+    // 与「实际执行了哪条」无关。于是 matchPath='*' 的 WAF 规则只要优先级靠前，
+    // 流量面板就恒显示「已匹配」，哪怕它一条条件都没满足。
+    // 现在分开记：matchedRuleId=真执行的那条，matchedRules=全部匹配 + 执行状态。
+    const requestPassedIds = new Set(requestRules.map((r) => r.id));
+    /** 真正执行了动作的规则 */
+    const traceApplied = new Set<string>();
+    /** 一旦早退（drop/redirect/block/mock），后面的规则不再执行 */
+    let traceShortCircuit: { id: string; action: string } | null = null;
+
+    const traceFor = (): RuleTraceEntry[] =>
+      buildRuleTrace({
+        matched: matchedRules.map((r) => ({ id: r.id, name: r.name, action: r.action, priority: r.priority })),
+        requestPassed: requestPassedIds,
+        appliedIds: traceApplied,
+        shortCircuitBy: traceShortCircuit,
+      });
+
+    /** 实际执行的规则 id（按 priority 顺序取第一条已执行的） */
+    const appliedRuleId = (): string | null => matchedRules.find((r) => traceApplied.has(r.id))?.id ?? null;
+
+    /** 登记「这条规则真的执行了」，并把它记为早退点 */
+    const markApplied = (rule: { id: string; action: string }, shortCircuit = false): void => {
+      traceApplied.add(rule.id);
+      if (shortCircuit) traceShortCircuit = { id: rule.id, action: rule.action };
+    };
 
     /**
      * 取最终生效的状态码覆盖值。
@@ -455,7 +483,10 @@ export function createProxyMiddleware(app: INestApplication) {
       respBody: Buffer.alloc(0),
       respContentType: null,
       durationMs: Date.now() - started,
-      matchedRuleId: firstRule?.id ?? null,
+      // 注意：这里取的是「真正执行了」的规则，不是「地址匹配到的第一条」。
+      // 调用方会在 traceApplied 里先登记自己，再调本函数。
+      matchedRuleId: appliedRuleId(),
+      matchedRules: traceFor(),
       upstreamUrl: null,
       timingRuleMs: t1 - started,
       timingUpstreamMs: 0,
@@ -499,6 +530,7 @@ export function createProxyMiddleware(app: INestApplication) {
         logger.warn(`drop 断连异常，降级透传: ${String(e)}`);
       }
       if (dropped) {
+        markApplied(dropRule, true);
         await trafficService
           .record({
             ...(await earlyRecordBase()),
@@ -551,6 +583,7 @@ export function createProxyMiddleware(app: INestApplication) {
         res.setHeader('content-length', String(body.length));
         res.end(body.length > 0 ? body : undefined);
 
+        markApplied(redirectRule, true);
         await trafficService
           .record({
             ...(await earlyRecordBase()),
@@ -576,6 +609,7 @@ export function createProxyMiddleware(app: INestApplication) {
         res.setHeader('content-length', String(body.length));
         res.end(body);
 
+        markApplied(blockRule, true);
         await trafficService
           .record({
             ...(await earlyRecordBase()),
@@ -610,6 +644,7 @@ export function createProxyMiddleware(app: INestApplication) {
         res.setHeader('content-length', String(fileBuf.length));
         res.end(fileBuf);
 
+        markApplied(mockRule, true);
         await trafficService
           .record({
             ...(await earlyRecordBase()),
@@ -634,6 +669,8 @@ export function createProxyMiddleware(app: INestApplication) {
       res.setHeader('content-length', String(Buffer.byteLength(body, 'utf8')));
       res.end(body);
 
+      // mock 真正执行了，登记后再落库（否则日志里记的是优先级最高的那条匹配规则）
+      markApplied(mockRule, true);
       const mockLog = await trafficService.record({
         method,
         path: pathOnly,
@@ -646,7 +683,8 @@ export function createProxyMiddleware(app: INestApplication) {
         respBody: Buffer.from(body, 'utf8'),
         respContentType: mockContentType.base,
         durationMs: Date.now() - started,
-        matchedRuleId: firstRule?.id ?? null,
+        matchedRuleId: mockRule.id,
+        matchedRules: traceFor(),
         upstreamUrl: null,
         timingRuleMs: t1 - started,
         timingUpstreamMs: 0,
@@ -673,6 +711,14 @@ export function createProxyMiddleware(app: INestApplication) {
     }
 
     // ---------- 上游地址 ----------
+    // 走到这里说明没有任何早退动作生效：改写规则与透传规则从这一刻起真正执行。
+    // 先登记再落库，早退分支之外的记录才拿得到正确的 appliedRuleId()。
+    for (const r of rewriteRules) traceApplied.add(r.id);
+    {
+      const passthroughRule = requestRules.find((r) => r.action === 'passthrough');
+      if (passthroughRule) traceApplied.add(passthroughRule.id);
+    }
+
     const upstreamBase = resolvedSite ? siteUpstreamBase(resolvedSite) : cfg.upstreamBase;
     let target: URL;
     try {
@@ -698,7 +744,8 @@ export function createProxyMiddleware(app: INestApplication) {
         respBody: Buffer.from('{"status":400}'),
         respContentType: 'application/json',
         durationMs: Date.now() - started,
-        matchedRuleId: firstRule?.id ?? null,
+        matchedRuleId: appliedRuleId(),
+        matchedRules: traceFor(),
         upstreamUrl: null,
         timingRuleMs: t1 - started,
         errorType: 'bad_target',
@@ -822,7 +869,8 @@ export function createProxyMiddleware(app: INestApplication) {
               respBody: hit.body,
               respContentType: typeof hit.headers['content-type'] === 'string' ? hit.headers['content-type'] : null,
               durationMs: Date.now() - started,
-              matchedRuleId: firstRule?.id ?? null,
+              matchedRuleId: appliedRuleId(),
+        matchedRules: traceFor(),
               upstreamUrl: target.href,
               reqSize: reqBodyBuf?.length ?? 0,
               respSize: hit.body.length,
@@ -872,7 +920,8 @@ export function createProxyMiddleware(app: INestApplication) {
         respBody: Buffer.from('{"status":502,"msg":"upstream_error"}'),
         respContentType: 'application/json',
         durationMs: Date.now() - started,
-        matchedRuleId: firstRule?.id ?? null,
+        matchedRuleId: appliedRuleId(),
+        matchedRules: traceFor(),
         upstreamUrl: target.href,
         timingRuleMs: t1 - started,
         timingUpstreamMs: Date.now() - t2,
@@ -1106,7 +1155,8 @@ export function createProxyMiddleware(app: INestApplication) {
       respBody: outBuf,
       respContentType,
       durationMs: t4 - started,
-      matchedRuleId: firstRule?.id ?? null,
+      matchedRuleId: appliedRuleId(),
+      matchedRules: traceFor(),
       upstreamUrl: target.href,
       timingRuleMs: t1 - started,
       timingUpstreamMs: up.timing.totalMs,
