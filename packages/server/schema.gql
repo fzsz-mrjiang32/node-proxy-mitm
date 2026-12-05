@@ -88,6 +88,8 @@ type Config {
   loginExpiredMessage: String
   loginExpiredStatus: Int
   minErrorSamples: Int!
+  otaBaseUrl: String!
+  otaShareCode: String!
   theme: String!
   upstreamBase: String!
 }
@@ -580,6 +582,7 @@ type TrafficLog {
   kind: String
   matchedRuleId: String
   matchedRuleName: String
+  matchedRules: String
   method: String!
   note: String
   path: String!
@@ -623,6 +626,8 @@ input UpdateConfigInput {
   loginExpiredMessage: String
   loginExpiredStatus: Int
   minErrorSamples: Int
+  otaBaseUrl: String
+  otaShareCode: String
   upstreamBase: String
 }
 
@@ -670,6 +675,7 @@ type VersionInfo {
   checkedAt: DateTime
   current: String!
   latest: String
+  source: String
   updateAvailable: Boolean!
 }
 

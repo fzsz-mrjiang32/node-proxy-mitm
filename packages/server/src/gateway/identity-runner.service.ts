@@ -48,6 +48,18 @@ function pickUserName(d: Record<string, unknown>): string | null {
   return null;
 }
 
+/**
+ * 会话展示名：登录账号（userName，机器码式）+ 真实姓名（name / realName）。
+ * boeyu 协议里 userName 是 FZ4779118240 这类设备账号，真人姓名在 name 字段，
+ * 只显示账号时运维对不上人，所以合并成 `FZ4779118240（王玉玲）`；两者取其一存在即可。
+ */
+function displayUserName(d: Record<string, unknown>): string | null {
+  const account = pickUserName(d);
+  const realName = pickFromList(d, ['name', 'realName']);
+  if (account && realName && account !== realName) return `${account}（${realName}）`;
+  return account ?? realName;
+}
+
 function pickFromList(d: Record<string, unknown>, keys: string[]): string | null {
   for (const k of keys) {
     const v = d[k];
@@ -148,7 +160,7 @@ export class IdentityRunnerService {
     const d = (json.data ?? {}) as Record<string, unknown>;
     if (opts.isSessionEndpoint && json.status === 200) {
       const token = pickFromList(d, ['token', 'access_token', 'sessionId']) ?? opts.token;
-      const userName = pickUserName(d);
+      const userName = displayUserName(d);
       const deviceKey = pickFromList(d, ['device_key', 'deviceKey', 'deviceId']) ?? opts.deviceKey;
       // userId / uid 与 userName 是两条独立线索：有的响应只给 uid，用户名必须留空
       const accountKey = pickFromList(d, ['userId', 'user_id', 'uid', 'accountKey', 'id']) ?? null;
@@ -160,7 +172,7 @@ export class IdentityRunnerService {
     }
 
     if (opts.isStrategy && opts.token) {
-      const userName = pickUserName(d);
+      const userName = displayUserName(d);
       const deviceKey = pickFromList(d, ['device_key', 'deviceKey', 'deviceId']) ?? opts.deviceKey;
       const accountKey = pickFromList(d, ['userId', 'user_id', 'uid', 'accountKey', 'id']) ?? null;
       if (userName || accountKey) {
@@ -178,7 +190,7 @@ export class IdentityRunnerService {
     const d = (json.data ?? {}) as Record<string, unknown>;
     return {
       accountKey: pickFromList(d, ['userId', 'user_id', 'uid', 'accountKey', 'id']) ?? hint.deviceKey ?? 'unknown',
-      userName: pickUserName(d),
+      userName: displayUserName(d),
       deviceKey: pickFromList(d, ['device_key', 'deviceKey', 'deviceId']) ?? hint.deviceKey,
       token: hint.token,
     };

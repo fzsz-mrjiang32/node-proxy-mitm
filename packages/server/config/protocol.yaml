@@ -51,11 +51,14 @@ paths:
     method: POST
     path: user/updateControlState
 
-# 需要记录"会话"的接口（登录类）
+# 需要记录"会话"的接口（登录类 + 会话状态查询）
+# getUserStatus 虽然不是登录接口，但它的响应带完整用户身份（userId/userName/name），
+# 用户长期在线时只靠登录报文建档会漏人，所以同样纳入会话观测。
 sessionEndpoints:
   - user/userLoginByDeviceKey
   - user/userLoginByBoeyuUserName
   - user/groupQrCodeLogin
+  - user/user/getUserStatus
 
 # 敏感字段（入库脱敏，大小写不敏感）
 sensitiveKeys:
