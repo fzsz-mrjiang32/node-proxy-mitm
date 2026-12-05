@@ -1,6 +1,6 @@
 import './env';
 import 'reflect-metadata';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
@@ -117,8 +117,14 @@ async function bootstrap(): Promise<void> {
   if (webDist) {
     const indexFile = path.join(webDist, 'index.html');
     let cached = '';
+    let cachedMtime = 0;
     const readIndex = (): string => {
-      if (!cached) cached = readFileSync(indexFile, 'utf8');
+      // 按 mtime 失效缓存：原地重新构建（OTA/一键脚本）后不重启也不会吐旧 index
+      const mtime = statSync(indexFile).mtimeMs;
+      if (!cached || mtime !== cachedMtime) {
+        cached = readFileSync(indexFile, 'utf8');
+        cachedMtime = mtime;
+      }
       return cached;
     };
     // /events 是 SSE 长连接（无扩展名的 GET），必须在 SPA 回退之前被排除，
@@ -138,6 +144,8 @@ async function bootstrap(): Promise<void> {
       if (req.method !== 'GET' && req.method !== 'HEAD') return next();
       if (path.extname(req.path)) return next();
       if (API_SUBPATHS.some((p) => req.path === p || req.path.startsWith(p + '/'))) return next();
+      // index.html 带 hash 资源引用，绝不能让浏览器缓存：升级后旧缓存引用旧 hash 会全 404 白屏
+      res.set('Cache-Control', 'no-cache');
       res.type('html').send(readIndex().replaceAll('__CONSOLE_BASE_TOKEN__', consolePath));
     });
   }
