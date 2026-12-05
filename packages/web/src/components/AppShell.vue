@@ -4,6 +4,7 @@ import { RouterView, useRoute, useRouter } from 'vue-router';
 import { Moon, MoreFilled, Sunny } from '@element-plus/icons-vue';
 import LucideIcon from './LucideIcon.vue';
 import { locale, setLocale, t, type Locale } from '../i18n';
+import { APP_VERSION } from '../version';
 import { useAuthStore } from '../stores/auth';
 import { resolveDockHidden, useThemeStore } from '../stores/theme';
 
@@ -230,7 +231,7 @@ onUnmounted(() => observer?.disconnect());
         </div>
         <div class="brand-text">
           <div class="brand-name">{{ t('app.name') }}</div>
-          <div class="brand-ver mono">{{ t('app.version') }}</div>
+          <div class="brand-ver mono">{{ APP_VERSION }}</div>
         </div>
       </div>
 
@@ -284,7 +285,9 @@ onUnmounted(() => observer?.disconnect());
           @click="onDockNav"
         >
           <span class="dock-pill" aria-hidden="true"></span>
-          <el-icon :size="19"><component :is="item.icon" /></el-icon>
+          <!-- icon 是 lucide 图标名字符串，必须走 LucideIcon；el-icon 只认组件，
+               用 component :is 渲染字符串会静默画不出任何东西（v0.7.0 修复） -->
+          <LucideIcon :name="item.icon" :size="19" />
           <span class="dock-label">{{ t(item.key) }}</span>
         </RouterLink>
 
@@ -316,7 +319,7 @@ onUnmounted(() => observer?.disconnect());
               :class="{ active: isActive(item.path) }"
               @click="goMore(item.path)"
             >
-              <el-icon :size="15"><component :is="item.icon" /></el-icon>
+              <LucideIcon :name="item.icon" :size="15" />
               <span>{{ t(item.key) }}</span>
             </button>
           </div>

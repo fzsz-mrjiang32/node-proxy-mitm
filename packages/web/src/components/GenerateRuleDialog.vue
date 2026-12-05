@@ -35,6 +35,14 @@ const form = reactive({
   mockBody: DEFAULT_BODY,
 });
 
+/** mock 响应体语言自适应：JSON 高亮+校验，HTML 走标签高亮，其余纯文本 */
+const mockBodyLang = computed(() => {
+  const text = (form.mockBody || '').trimStart();
+  if (/^[{[]/.test(text)) return 'json';
+  if (/^</.test(text)) return 'html';
+  return 'plaintext';
+});
+
 const saving = ref(false);
 const initial = reactive({ name: '', method: '', path: '' });
 
@@ -181,7 +189,8 @@ async function submit(): Promise<void> {
         </div>
         <div class="field">
           <div class="label">{{ t('generate.body') }}</div>
-          <CodeEditor v-model="form.mockBody" language="json" :min-height="160" :max-height="320" />
+          <CodeEditor v-model="form.mockBody" :language="mockBodyLang" :min-height="160" :max-height="320" />
+          <div class="hint">{{ t('rules.mockBodyHint') }}</div>
         </div>
       </template>
     </div>

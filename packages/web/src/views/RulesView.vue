@@ -72,6 +72,13 @@ const form = reactive({
 });
 
 const isMock = computed(() => form.action === 'mock');
+/** mock 响应体语言自适应：JSON 高亮+校验，HTML 走标签高亮，其余纯文本 */
+const mockBodyLang = computed(() => {
+  const text = (form.mockBody || '').trimStart();
+  if (/^[{[]/.test(text)) return 'json';
+  if (/^</.test(text)) return 'html';
+  return 'plaintext';
+});
 const isRewrite = computed(() => form.action === 'rewrite');
 const isDrop = computed(() => form.action === 'drop');
 const isRedirect = computed(() => form.action === 'redirect');
@@ -830,7 +837,8 @@ onMounted(load);
               </div>
               <div class="field">
                 <div class="label">{{ t('rules.mockBody') }}</div>
-                <CodeEditor v-model="form.mockBody" language="json" :min-height="150" :max-height="300" />
+                <CodeEditor v-model="form.mockBody" :language="mockBodyLang" :min-height="150" :max-height="300" />
+                <div class="hint">{{ t('rules.mockBodyHint') }}</div>
               </div>
             </template>
 
@@ -895,6 +903,7 @@ onMounted(load);
             <div class="field">
               <div class="label">{{ t('rules.rewritePatch') }}</div>
               <CodeEditor v-model="form.rewritePatch" language="json" :min-height="120" :max-height="240" />
+              <div class="hint">{{ t('rules.rewritePatchHint') }}</div>
             </div>
             <div class="field">
               <div class="label">{{ t('rules.rewriteJsonPatch') }}</div>

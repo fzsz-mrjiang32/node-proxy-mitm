@@ -81,6 +81,21 @@ export function sanitizeRedirectTarget(raw: string): string | null {
   return url.toString();
 }
 
+/**
+ * mockBody 的 Content-Type 嗅探：默认 JSON 信封；一眼能看出是 HTML / XML 的
+ * 标记成对应类型，避免浏览器把网页当纯文本或触发下载。
+ */
+export function sniffMockContentType(body: string): { wire: string; base: string } {
+  const head = body.slice(0, 512).trimStart().toLowerCase();
+  if (/^<(!doctype\s+html|html[\s>]|head[\s>]|body[\s>]|div[\s>]|script[\s>]|style[\s>]|svg[\s>]|table[\s>])/.test(head)) {
+    return { wire: 'text/html; charset=utf-8', base: 'text/html' };
+  }
+  if (/^(<\?xml|<xml[\s>])/.test(head)) {
+    return { wire: 'application/xml; charset=utf-8', base: 'application/xml' };
+  }
+  return { wire: 'application/json; charset=utf-8', base: 'application/json' };
+}
+
 interface SessionEnvelope {
   status?: number;
   msg?: string;
@@ -591,8 +606,11 @@ export function createProxyMiddleware(app: INestApplication) {
       }
 
       const body = mockRule.mockBody ?? protocol.successJson();
+      // mockBody 是任意文本：HTML / XML 不能硬标 application/json，
+      // 否则浏览器会把网页当纯文本显示或触发下载（v0.7.0 修复）
+      const mockContentType = sniffMockContentType(body);
       res.statusCode = status;
-      res.setHeader('content-type', 'application/json; charset=utf-8');
+      res.setHeader('content-type', mockContentType.wire);
       res.setHeader('content-length', String(Buffer.byteLength(body, 'utf8')));
       res.end(body);
 
@@ -604,9 +622,9 @@ export function createProxyMiddleware(app: INestApplication) {
         reqBody: reqBodyBuf,
         reqContentType,
         status,
-        respHeaders: { 'content-type': 'application/json; charset=utf-8' },
+        respHeaders: { 'content-type': mockContentType.wire },
         respBody: Buffer.from(body, 'utf8'),
-        respContentType: 'application/json',
+        respContentType: mockContentType.base,
         durationMs: Date.now() - started,
         matchedRuleId: firstRule?.id ?? null,
         upstreamUrl: null,

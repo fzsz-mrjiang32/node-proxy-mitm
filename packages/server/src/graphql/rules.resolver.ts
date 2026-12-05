@@ -108,12 +108,27 @@ function normalizeContentType(raw: string | null | undefined): string | null {
   return text;
 }
 
-/** 校验并返回 JSON 文本（SQLite 无 Json 类型，统一以 TEXT 落库） */
-function parsePatch(text: string | null | undefined): string | undefined {
+/** 校验并返回 JSON 文本（SQLite 无 Json 类型，统一以 TEXT 落库）。导出仅供单测 */
+export function parsePatch(text: string | null | undefined): string | undefined {
   if (!text || text.trim() === '') return undefined;
-  const parsed = JSON.parse(text) as unknown;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text) as unknown;
+  } catch {
+    // 历史 bug：裸 SyntaxError 直接抛给前端，用户填 HTML 只看到一串英文报错。
+    // 这里给出明确指引：该字段是 JSON 合并补丁，任意文本请用 mock 响应体 / 响应文件。
+    throw new BadRequestException({
+      status: 400,
+      msg: 'rewritePatch（响应体替换）必须是 JSON 合并补丁对象。要返回 HTML / XML / 任意文本，请改用「Mock 响应体」（mock 动作）或「响应文件」。',
+      data: null,
+    });
+  }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    throw new Error('rewritePatch 必须是 JSON 对象');
+    throw new BadRequestException({
+      status: 400,
+      msg: 'rewritePatch（响应体替换）必须是 JSON 合并补丁对象。要返回 HTML / XML / 任意文本，请改用「Mock 响应体」（mock 动作）或「响应文件」。',
+      data: null,
+    });
   }
   return JSON.stringify(parsed);
 }

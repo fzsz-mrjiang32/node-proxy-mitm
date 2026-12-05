@@ -1,27 +1,84 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
-import { gql } from '../api';
+import { onMounted, onUnmounted, ref } from 'vue';
+import { ElMessage, ElMessageBox } from 'element-plus';
+import { authFetch, gql } from '../api';
 import { t } from '../i18n';
 import PageHeader from '../components/PageHeader.vue';
 import SectionTabs from '../components/SectionTabs.vue';
 import { CONSOLE_BASE } from '../base';
+import { APP_VERSION } from '../version';
 import type { VersionInfo } from '../types';
 import { formatTime } from '../utils/time';
 
 const info = ref<VersionInfo | null>(null);
 const loading = ref(false);
 
-async function load(): Promise<void> {
+async function load(refresh = false): Promise<void> {
   loading.value = true;
   try {
     const data = await gql<{ versionInfo: VersionInfo }>(
-      `query VersionInfo { versionInfo { current latest updateAvailable changelog checkedAt } }`,
+      `query VersionInfo($refresh: Boolean) { versionInfo(refresh: $refresh) { current latest updateAvailable changelog checkedAt } }`,
+      { refresh },
     );
     info.value = data.versionInfo;
+    if (refresh && data.versionInfo.checkedAt) {
+      ElMessage.success(t('about.checkedAt') + ': ' + formatTime(data.versionInfo.checkedAt));
+    }
+  } catch (e) {
+    if (refresh) ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
   } finally {
     loading.value = false;
   }
 }
+
+/* ---------------- OTA：从设置页整体移入关于页（v0.7.0） ---------------- */
+const otaRunning = ref(false);
+const otaStage = ref('');
+let healthTimer: number | undefined;
+
+/** 触发后台更新，然后轮询 /health 直到服务恢复 */
+async function otaUpdate(): Promise<void> {
+  try {
+    await ElMessageBox.confirm(t('about.otaConfirm'), t('about.otaTitle'), { type: 'warning' });
+  } catch {
+    return;
+  }
+  otaRunning.value = true;
+  otaStage.value = t('about.otaRunning');
+  try {
+    const res = await authFetch('/ota/apply', { method: 'POST' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  } catch (e) {
+    otaRunning.value = false;
+    otaStage.value = '';
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+    return;
+  }
+
+  let attempts = 0;
+  window.clearInterval(healthTimer);
+  healthTimer = window.setInterval(async () => {
+    attempts += 1;
+    try {
+      const res = await fetch('/health', { method: 'GET' });
+      if (res.ok && attempts > 1) {
+        window.clearInterval(healthTimer);
+        otaStage.value = t('about.otaDone');
+        window.setTimeout(() => location.reload(), 1200);
+      }
+    } catch {
+      /* 仍在重启中 */
+    }
+    if (attempts > 80) {
+      window.clearInterval(healthTimer);
+      otaRunning.value = false;
+      otaStage.value = '';
+      ElMessage.warning(t('about.otaTimeout'));
+    }
+  }, 3000);
+}
+
+onUnmounted(() => window.clearInterval(healthTimer));
 
 const SETTINGS_TABS = [
   { to: '/settings', key: 'nav.settings' },
@@ -30,7 +87,7 @@ const SETTINGS_TABS = [
   { to: '/settings/about', key: 'nav.about' },
 ];
 
-onMounted(load);
+onMounted(() => void load());
 </script>
 
 <template>
@@ -43,6 +100,7 @@ onMounted(load);
       <section class="card">
         <h2>{{ t('about.versionTitle') }}</h2>
         <div class="kv"><span class="label">{{ t('settingsExtra.aboutVersion') }}</span><span class="mono">{{ info?.current ?? '—' }}</span></div>
+        <div class="kv"><span class="label">{{ t('about.frontendVersion') }}</span><span class="mono">{{ APP_VERSION }}</span></div>
         <div class="kv"><span class="label">{{ t('about.latest') }}</span><span class="mono">{{ info?.latest ?? '—' }}</span></div>
         <div class="kv">
           <span class="label">{{ t('about.status') }}</span>
@@ -50,11 +108,27 @@ onMounted(load);
             {{ info?.updateAvailable ? t('about.updateAvailable') : t('about.upToDate') }}
           </span>
         </div>
+        <div class="actions">
+          <button class="btn btn--sm" type="button" :disabled="loading" @click="load(true)">
+            {{ t('about.checkUpdate') }}
+          </button>
+        </div>
         <div v-if="info?.changelog" class="changelog">
           <div class="label">{{ t('about.changelog') }}</div>
           <pre>{{ info.changelog }}</pre>
         </div>
         <div v-if="info?.checkedAt" class="hint">{{ t('about.checkedAt') }}: {{ formatTime(info.checkedAt) }}</div>
+      </section>
+
+      <section class="card">
+        <h2>{{ t('about.otaTitle') }}</h2>
+        <p class="hint mt0">{{ t('about.otaHint') }}</p>
+        <div class="actions">
+          <button class="btn btn--primary" type="button" :disabled="otaRunning" @click="otaUpdate">
+            {{ otaRunning ? t('common.loading') : t('about.applyUpdate') }}
+          </button>
+          <span v-if="otaStage" class="mono muted">{{ otaStage }}</span>
+        </div>
       </section>
 
       <section class="card">
@@ -103,6 +177,16 @@ h2 {
   min-width: 90px;
   color: var(--muted);
 }
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+.mt0 {
+  margin-top: 0;
+}
 .changelog {
   margin-top: 12px;
 }
@@ -121,6 +205,7 @@ h2 {
   margin-top: 8px;
   font-size: 11.5px;
   color: var(--muted);
+  line-height: 1.6;
 }
 @media (max-width: 899px) {
   .about-grid {

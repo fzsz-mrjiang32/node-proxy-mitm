@@ -81,8 +81,10 @@ export class ConfigResolver {
     };
   }
 
+  /** refresh=true 时清掉 1h 缓存立即回源（关于页「检查更新」按钮用） */
   @Query(() => VersionInfoModel)
-  async versionInfo(): Promise<VersionInfoModel> {
+  async versionInfo(@Args('refresh', { type: () => Boolean, nullable: true }) refresh?: boolean): Promise<VersionInfoModel> {
+    if (refresh) this.versionService.clearCache();
     return this.versionService.info();
   }
 }

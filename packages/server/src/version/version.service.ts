@@ -7,7 +7,7 @@ import { tryResolveRepoPath } from '../common/paths';
 const OTA_BASE = 'https://a1662ff231508e89b.app.workbuddy.host';
 const OTA_QUERY = 'sharecode=IQFSRUZ6T3';
 const CACHE_TTL_MS = 60 * 60 * 1000;
-const DEFAULT_VERSION = '0.4.0';
+const DEFAULT_VERSION = '0.7.0';
 
 export interface VersionInfo {
   current: string;
@@ -91,6 +91,11 @@ export class VersionService {
         this.inflight = null;
       });
     return this.inflight;
+  }
+
+  /** 清空远端版本缓存（关于页「检查更新」强制回源用） */
+  clearCache(): void {
+    this.cache = null;
   }
 
   async info(): Promise<VersionInfo> {

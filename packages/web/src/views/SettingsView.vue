@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
-import { ElMessage, ElMessageBox } from 'element-plus';
+import { ElMessage } from 'element-plus';
 import PageHeader from '../components/PageHeader.vue';
 import SectionTabs from '../components/SectionTabs.vue';
-import { authFetch, gql } from '../api';
+import { gql } from '../api';
 import { locale, setLocale, t, type Locale } from '../i18n';
 import { ACCENTS, useThemeStore } from '../stores/theme';
 import { readSilentRefresh, writeSilentRefresh } from '../utils/prefs';
@@ -12,7 +12,7 @@ import { formatTime } from '../utils/time';
 
 const theme = useThemeStore();
 
-type Category = 'general' | 'appearance' | 'console' | 'network' | 'security' | 'audit' | 'update' | 'about';
+type Category = 'general' | 'appearance' | 'console' | 'network' | 'security' | 'audit';
 const cat = ref<Category>('general');
 
 /**
@@ -119,8 +119,6 @@ const categories = computed<Array<{ id: Category; label: string }>>(() => [
   { id: 'network', label: t('settingsExtra.catNetwork') },
   { id: 'security', label: t('settingsExtra.catSecurity') },
   { id: 'audit', label: t('settingsExtra.catAudit') },
-  { id: 'update', label: t('settingsExtra.catUpdate') },
-  { id: 'about', label: t('settingsExtra.catAbout') },
 ]);
 
 const form = reactive({
@@ -136,8 +134,6 @@ const form = reactive({
 
 const processSaving = ref(false);
 const loading = ref(false);
-const otaRunning = ref(false);
-const otaStage = ref('');
 
 let healthTimer: number | undefined;
 
@@ -248,47 +244,7 @@ async function saveSampleThreshold(): Promise<void> {
   }
 }
 
-/** OTA：触发后台更新，然后轮询 /health 直到服务恢复 */
-async function otaUpdate(): Promise<void> {
-  try {
-    await ElMessageBox.confirm(t('settings.otaConfirm'), t('settings.ota'), { type: 'warning' });
-  } catch {
-    return;
-  }
-  otaRunning.value = true;
-  otaStage.value = t('settings.otaRunning');
-  try {
-    const res = await authFetch('/ota/apply', { method: 'POST' });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  } catch (e) {
-    otaRunning.value = false;
-    otaStage.value = '';
-    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
-    return;
-  }
-
-  let attempts = 0;
-  window.clearInterval(healthTimer);
-  healthTimer = window.setInterval(async () => {
-    attempts += 1;
-    try {
-      const res = await fetch('/health', { method: 'GET' });
-      if (res.ok && attempts > 1) {
-        window.clearInterval(healthTimer);
-        otaStage.value = t('settings.otaDone');
-        window.setTimeout(() => location.reload(), 1200);
-      }
-    } catch {
-      /* 仍在重启中 */
-    }
-    if (attempts > 80) {
-      window.clearInterval(healthTimer);
-      otaRunning.value = false;
-      otaStage.value = '';
-      ElMessage.warning(t('settings.otaTimeout'));
-    }
-  }, 3000);
-}
+/** OTA 更新已移到「关于」页（AboutView）：设置页不再重复提供入口 */
 
 const activeAccent = computed(() => theme.accentColor);
 
@@ -557,18 +513,6 @@ onUnmounted(() => window.clearInterval(healthTimer));
           </div>
         </section>
 
-        <!-- ============ 更新 ============ -->
-        <section v-show="cat === 'update'" class="pane">
-          <h2 class="pane-title">{{ t('settings.ota') }}</h2>
-          <p class="foot-hint mt0">{{ t('settings.updateHint') }}</p>
-          <div class="row">
-            <button class="btn btn--primary" :disabled="otaRunning" @click="otaUpdate">
-              {{ otaRunning ? t('common.loading') : t('settings.applyUpdate') }}
-            </button>
-            <span v-if="otaStage" class="mono muted">{{ otaStage }}</span>
-          </div>
-        </section>
-
         <!-- ============ 审计日志 ============ -->
         <section v-show="cat === 'audit'" class="pane">
           <h2 class="pane-title">{{ t('settingsExtra.catAudit') }}</h2>
@@ -593,37 +537,12 @@ onUnmounted(() => window.clearInterval(healthTimer));
             <div class="hint">{{ t('audit.total', { n: auditTotal }) }}</div>
           </div>
         </section>
-
-        <!-- ============ 关于 ============ -->
-        <section v-show="cat === 'about'" class="pane">
-          <h2 class="pane-title">{{ t('settingsExtra.catAbout') }}</h2>
-          <div class="about-link">
-            <router-link class="btn btn--primary" :to="{ name: 'settings-about' }">{{ t('settingsExtra.openAbout') }}</router-link>
-          </div>
-          <div class="group">
-            <div class="row-item">
-              <div class="row-main"><div class="row-label">{{ t('settingsExtra.aboutVersion') }}</div></div>
-              <span class="mono val">{{ t('app.version') }}</span>
-            </div>
-            <div class="row-item">
-              <div class="row-main"><div class="row-label">{{ t('settingsExtra.aboutConsole') }}</div></div>
-              <span class="mono val">{{ origin }}{{ form.consolePath }}/</span>
-            </div>
-            <div class="row-item">
-              <div class="row-main"><div class="row-label">{{ t('settingsExtra.aboutBackend') }}</div></div>
-              <span class="mono val">NestJS · Prisma · SQLite</span>
-            </div>
-          </div>
-        </section>
       </div>
     </div>
   </div>
 </template>
 
 <style scoped>
-.about-link {
-  margin-bottom: 12px;
-}
 .layout {
   display: grid;
   grid-template-columns: 190px minmax(0, 1fr);

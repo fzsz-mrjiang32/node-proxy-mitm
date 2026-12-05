@@ -2,11 +2,13 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type * as Monaco from 'monaco-editor';
 import { useIsMobile } from '../composables/useMedia';
+import { highlightCode } from '../utils/highlight';
 
 /**
  * 只读代码查看器。
  * 桌面走 Monaco；手机走 <pre>（可横向滑动、可长按选择复制），
  * 既不加载 1MB+ 的编辑器，也不会出现触屏光标错位。
+ * 手机端同样做轻量语法高亮（v0.7.0），与编辑器平替共用 utils/highlight。
  */
 const props = withDefaults(
   defineProps<{
@@ -20,6 +22,9 @@ const props = withDefaults(
 
 const isMobile = useIsMobile();
 const host = ref<HTMLDivElement | null>(null);
+
+/** 手机端 <pre> 的高亮内容（转义在 utils/highlight 内完成，可安全 v-html） */
+const highlighted = computed(() => highlightCode(props.value ?? '', props.language));
 
 let editor: Monaco.editor.IStandaloneCodeEditor | null = null;
 let offTheme: (() => void) | null = null;
@@ -87,7 +92,7 @@ onBeforeUnmount(() => {
     v-if="isMobile"
     class="code-pre mono"
     :style="{ maxHeight: `${mobileHeight}px` }"
-  >{{ value || ' ' }}</pre>
+  ><code class="code-pre-code" v-html="highlighted"></code></pre>
   <div v-else ref="host" class="code-viewer" :style="{ height: `${height}px` }"></div>
 </template>
 
@@ -110,5 +115,34 @@ onBeforeUnmount(() => {
   overflow: auto;
   white-space: pre;
   -webkit-overflow-scrolling: touch;
+}
+.code-pre-code {
+  font: inherit;
+}
+.code-pre :deep(.hl-key),
+.code-pre :deep(.hl-tag) {
+  color: #2f5cf6;
+}
+.code-pre :deep(.hl-str) {
+  color: #0f9d6b;
+}
+.code-pre :deep(.hl-num) {
+  color: #b45309;
+}
+.code-pre :deep(.hl-lit) {
+  color: #7c3aed;
+}
+:global(html.dark) .code-pre :deep(.hl-key),
+:global(html.dark) .code-pre :deep(.hl-tag) {
+  color: #8fa6ff;
+}
+:global(html.dark) .code-pre :deep(.hl-str) {
+  color: #4ecb9a;
+}
+:global(html.dark) .code-pre :deep(.hl-num) {
+  color: #e0a45c;
+}
+:global(html.dark) .code-pre :deep(.hl-lit) {
+  color: #c39bff;
 }
 </style>
