@@ -145,6 +145,7 @@ export default {
       auth: 'Login',
       log: 'Log',
     },
+    authRequest: 'Console login request',
     banIp: 'Ban',
     unbanIp: 'Unban',
     banIpTitle: 'Ban IP',

@@ -97,6 +97,8 @@ export class TrafficLogModel {
   @Field(() => String, { nullable: true }) respBody?: string | null;
   @Field(() => Int) durationMs!: number;
   @Field(() => String, { nullable: true }) matchedRuleId?: string | null;
+  /** 命中规则的名称（查询时按 id 解析，规则被删后回落为 id） */
+  @Field(() => String, { nullable: true }) matchedRuleName?: string | null;
   @Field(() => String, { nullable: true }) upstreamUrl?: string | null;
   @Field(() => String, { nullable: true }) contentType?: string | null;
   @Field() bodyIsBinary!: boolean;

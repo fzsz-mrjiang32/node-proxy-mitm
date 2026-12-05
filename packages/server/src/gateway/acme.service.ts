@@ -45,6 +45,8 @@ export class AcmeService implements OnModuleInit {
   private timer: NodeJS.Timeout | null = null;
   /** 证书变更后通知监听器重载（由 ListenerManager 注入） */
   private reloadHook: (() => void | Promise<void>) | null = null;
+  /** 正在签发的证书 id：防止续期扫描与手动签发并发重复下单 */
+  private readonly issuing = new Set<string>();
   /**
    * HTTP-01 挑战内存表：token -> keyAuthorization。
    * ListenerManager 在站点解析之前拦截 /.well-known/acme-challenge/*，
@@ -121,6 +123,16 @@ export class AcmeService implements OnModuleInit {
   }
 
   async issue(certId: string, opts: { staging?: boolean } = {}): Promise<IssueResult> {
+    if (this.issuing.has(certId)) return { ok: false, domain: '', error: '该证书正在签发中' };
+    this.issuing.add(certId);
+    try {
+      return await this.issueInner(certId, opts);
+    } finally {
+      this.issuing.delete(certId);
+    }
+  }
+
+  private async issueInner(certId: string, opts: { staging?: boolean } = {}): Promise<IssueResult> {
     const cert = await this.prisma.certificate.findUnique({ where: { id: certId } });
     if (!cert) return { ok: false, domain: '', error: '证书不存在' };
     if (cert.provider !== 'letsencrypt') {
@@ -267,7 +279,12 @@ export class AcmeService implements OnModuleInit {
     return { ok: true, domain, expiresAt: expiresAt.toISOString(), staging };
   }
 
-  /** 续期扫描：30 天内到期且允许自动续期的 LE 证书 */
+  /**
+   * 续期扫描：30 天内到期且允许自动续期的 LE 证书。
+   * status=pending 的证书也重试——签发中途进程退出（OTA / 断电）会留下永久 pending，
+   * 如果跳过它们，证书永远无法生效，HTTPS 只能一直回落自签。
+   * 正在签发的证书由 issue() 的 issuing 集合去重，扫描不会并发下单。
+   */
   async renewDueCertificates(): Promise<number> {
     const threshold = new Date(Date.now() + RENEW_BEFORE_MS);
     const due = await this.prisma.certificate.findMany({
@@ -277,13 +294,18 @@ export class AcmeService implements OnModuleInit {
         OR: [{ expiresAt: null }, { expiresAt: { lt: threshold } }],
       },
     });
+    // 老 DB 里 autoRenew 可能为 false：缺私钥的 pending/error 证书没有 expiresAt，
+    // 补一次扫描机会（手动签发仍以用户点击为准）
+    const stuck = await this.prisma.certificate.findMany({
+      where: { provider: 'letsencrypt', autoRenew: false, status: 'pending' },
+    });
+    const all = [...due, ...stuck.filter((s) => !due.some((d) => d.id === s.id))];
     let n = 0;
-    for (const cert of due) {
-      if (cert.status === 'pending') continue;
+    for (const cert of all) {
       const r = await this.issue(cert.id);
       if (r.ok) n++;
     }
-    if (due.length > 0) this.logger.log(`续期扫描：${due.length} 张待处理，成功 ${n} 张`);
+    if (all.length > 0) this.logger.log(`续期扫描：${all.length} 张待处理，成功 ${n} 张`);
     return n;
   }
 }

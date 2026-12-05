@@ -14,6 +14,8 @@ export interface TrafficRow {
   respBody: string | null;
   durationMs: number;
   matchedRuleId: string | null;
+  /** 命中规则名称（后端按 id 解析，规则已删时为 id） */
+  matchedRuleName: string | null;
   upstreamUrl: string | null;
   contentType: string | null;
   bodyIsBinary: boolean;

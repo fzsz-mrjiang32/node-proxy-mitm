@@ -145,6 +145,7 @@ export default {
       auth: '登录',
       log: '日志',
     },
+    authRequest: '控制台登录请求',
     banIp: '封禁',
     unbanIp: '解封',
     banIpTitle: 'IP 封禁',

@@ -431,6 +431,19 @@ onUnmounted(() => {
   height: 100%;
   transition: width 0.3s ease;
 }
+/* 图例圆点与色段同色：dot 复用 seg--* 类，背景色必须两类都给，否则暗色下圆点隐形 */
+.dot.seg--2xx {
+  background: var(--ok);
+}
+.dot.seg--3xx {
+  background: #3b82f6;
+}
+.dot.seg--4xx {
+  background: #f59e0b;
+}
+.dot.seg--5xx {
+  background: var(--bad);
+}
 .status-seg.seg--2xx {
   background: var(--ok);
 }

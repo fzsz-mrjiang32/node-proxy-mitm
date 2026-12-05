@@ -102,7 +102,7 @@ const HISTORY_QUERY = `query Near($id: ID!, $radius: Int) {
     anchorIndex
     items {
       id ts method path query status
-      durationMs matchedRuleId upstreamUrl contentType bodyIsBinary
+      durationMs matchedRuleId matchedRuleName upstreamUrl contentType bodyIsBinary
       timingRuleMs timingUpstreamMs timingBodyMs reqSize respSize errorType errorMessage
       clientIp clientIpGeo upstreamIp upstreamPort httpVersion tlsVersion
       timingDnsMs timingTcpMs timingTlsMs timingTtfbMs timingDownloadMs
@@ -143,7 +143,7 @@ function pickHistory(row: TrafficRow): void {
 const DETAIL_QUERY = `query Detail($id: ID!) {
   trafficDetail(id: $id) {
     id ts method path query reqHeaders reqBody status respHeaders respBody
-    durationMs matchedRuleId upstreamUrl contentType bodyIsBinary
+    durationMs matchedRuleId matchedRuleName upstreamUrl contentType bodyIsBinary
     timingRuleMs timingUpstreamMs timingBodyMs reqSize respSize errorType errorMessage
     clientIp clientIpGeo upstreamIp upstreamPort httpVersion tlsVersion
     timingDnsMs timingTcpMs timingTlsMs timingTtfbMs timingDownloadMs
@@ -242,6 +242,14 @@ function headerValue(pairs: HeaderPair[], name: string): string {
 }
 
 const respEncoding = computed(() => headerValue(respHeaders.value, 'content-encoding') || '—');
+
+const isAuthKind = computed(() => props.row?.kind === 'auth');
+
+/** 命中规则展示：优先规则名（可读），规则已删时回落显示 id */
+const ruleLabel = computed(() => {
+  if (!props.row?.matchedRuleId) return '';
+  return props.row.matchedRuleName || props.row.matchedRuleId.slice(0, 12);
+});
 
 const statusClass = computed(() => {
   const s = props.row?.status ?? 0;
@@ -391,7 +399,8 @@ watch(
     <template #header>
       <div v-if="row" class="dhead">
         <span class="pill pill--mono">{{ row.method }}</span>
-        <span class="mono dpath ellipsis">/{{ row.path }}</span>
+        <span v-if="isAuthKind" class="mono dpath">{{ t('traffic.authRequest') }}</span>
+        <span v-else class="mono dpath ellipsis">/{{ row.path }}</span>
         <span class="pill" :class="statusClass">{{ row.status }}</span>
         <span class="mono muted">{{ formatTime(row.ts) }}</span>
       </div>
@@ -439,14 +448,15 @@ watch(
         <div class="conn-cell conn-cell--wide">
           <span class="label">{{ t('detail.requestLine') }}</span>
           <span class="mono">
-            {{ row.method }} /{{ row.path }}{{ row.query ? `?${row.query}` : '' }}
+            <template v-if="isAuthKind">{{ t('traffic.authRequest') }}</template>
+            <template v-else>{{ row.method }} /{{ row.path }}{{ row.query ? `?${row.query}` : '' }}</template>
             <span class="muted"> · {{ formatMs(row.durationMs) }} · {{ formatBytes(row.respSize) }}</span>
           </span>
         </div>
         <div class="conn-cell conn-cell--wide">
           <span class="label">{{ t('detail.rule') }}</span>
           <span class="mono">
-            <span v-if="row.matchedRuleId" class="pill pill--warn">{{ row.matchedRuleId.slice(0, 12) }}</span>
+            <span v-if="row.matchedRuleId" class="pill pill--warn rule-pill">{{ ruleLabel }}</span>
             <span v-else class="muted">{{ t('detail.passthrough') }}</span>
           </span>
         </div>
@@ -628,6 +638,12 @@ watch(
   font-size: 13px;
   color: var(--ink);
   max-width: 46vw;
+}
+.rule-pill {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .warm-bad {
   color: var(--bad);

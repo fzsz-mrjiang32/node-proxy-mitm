@@ -194,6 +194,15 @@ html.dark .wf-track {
   background: var(--field) !important;
 }
 
+/* 流量详情抽屉的错误条：浅色红底在暗色下是刺眼白块 */
+html.dark .error-bar {
+  background: rgba(255, 106, 94, 0.1) !important;
+  border-color: rgba(255, 106, 94, 0.3) !important;
+}
+html.dark .error-bar .err-msg {
+  color: #ff9c92 !important;
+}
+
 /* 输入类 */
 html.dark input,
 html.dark textarea,
