@@ -1,28 +1,72 @@
 /**
  * 入库脱敏。原文只在内存中用于转发，任何持久化路径都必须先过这里。
- * 命名规则：password / token / device_key / authorization 为核心字段，
- * 另外把 cookie / set-cookie / access_token / sessionid 一并处理（防御性）。
+ *
+ * v0.7.6（审计 M-5）增强：
+ * 1. 精确匹配集合扩容（passwd/pwd/secret/api_key/refresh_token 等常见变体）；
+ * 2. 键名正则兜底：pass/pwd/secret/token/credential/auth/cookie/session/key 等词根
+ *    （带词边界，不误伤 design/keyboard/author）；
+ * 3. 值形态兜底：JWT（eyJ…三段式）无论字段名一律打码。
  */
 const SENSITIVE = new Set([
   'password',
+  'passwd',
+  'pwd',
+  'pass',
   'token',
   'access_token',
+  'refresh_token',
+  'id_token',
+  'user_token',
+  'auth_token',
   'device_key',
+  'devicekey',
+  'device-keys',
   'authorization',
+  'proxy-authorization',
   'cookie',
   'set-cookie',
   'sessionid',
   'session_id',
+  'phpsessid',
+  'jsessionid',
+  'secret',
+  'client_secret',
+  'secret_key',
+  'secretkey',
+  'api_key',
+  'apikey',
+  'api-key',
+  'access_key',
+  'accesskey',
+  'signkey',
+  'sign_key',
+  'private_key',
+  'credentials',
 ]);
+
+/** 词根级兜底匹配：token/pass/secret/key/auth/session/credential/cookie/sign（词边界） */
+const SENSITIVE_KEY_RE =
+  /(?:^|[^a-z0-9])(pass(?:word)?|pwd|secret|token|credential|auth|cookie|session|sign|key|apikey)(?:[^a-z0-9]|$)/i;
+
+/** JWT 形态（三段 base64url） */
+const JWT_VALUE_RE = /^eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/;
 
 export const MASK = '***';
 
+function isSensitiveKeyName(key: string): boolean {
+  const lower = key.toLowerCase();
+  return SENSITIVE.has(lower) || SENSITIVE_KEY_RE.test(lower);
+}
+
 export function isSensitiveKey(key: string): boolean {
-  return SENSITIVE.has(key.toLowerCase());
+  return isSensitiveKeyName(key);
 }
 
 export function redactValue(key: string, value: unknown): unknown {
-  return isSensitiveKey(key) ? MASK : value;
+  if (isSensitiveKeyName(key)) return MASK;
+  // 值形态兜底：JWT 无论字段名一律打码
+  if (typeof value === 'string' && JWT_VALUE_RE.test(value)) return MASK;
+  return value;
 }
 
 /** 深拷贝并脱敏对象（数组 / 嵌套对象都处理） */
@@ -33,7 +77,8 @@ export function redactObject<T>(input: T): T {
   if (input && typeof input === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
-      if (isSensitiveKey(k)) out[k] = MASK;
+      if (isSensitiveKeyName(k)) out[k] = MASK;
+      else if (typeof v === 'string' && JWT_VALUE_RE.test(v)) out[k] = MASK;
       else if (v && typeof v === 'object') out[k] = redactObject(v);
       else out[k] = v;
     }

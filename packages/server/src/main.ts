@@ -53,7 +53,17 @@ async function bootstrap(): Promise<void> {
   if (consolePath !== '/') app.setGlobalPrefix(consolePath.replace(/^\//, ''));
 
   app.use(cookieParser());
-  app.enableCors({ origin: true, credentials: true });
+  // CORS：默认反射任意 Origin（控制台与部署域不固定的历史行为）；
+  // 生产建议设置 CORS_ORIGINS=https://a.example.com,https://b.example.com 收紧为白名单（审计 M-1）
+  const corsOrigins = (process.env.CORS_ORIGINS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  app.enableCors(
+    corsOrigins.length > 0
+      ? { origin: corsOrigins, credentials: true }
+      : { origin: true, credentials: true },
+  );
 
   const webDist = resolveWebDist();
   if (webDist) {

@@ -61,7 +61,8 @@ const CONSOLE_PATH = normalizeConsolePath(process.env.CONSOLE_PATH);
       autoSchemaFile: path.join(process.cwd(), 'schema.gql'),
       sortSchema: true,
       csrfPrevention: false,
-      introspection: true,
+      // 默认关闭 introspection（减少 API 面暴露）；调试需要时设 GRAPHQL_INTROSPECTION=1
+      introspection: process.env.GRAPHQL_INTROSPECTION === '1',
       // GraphQL 不受 setGlobalPrefix 影响，路径要显式带上控制台前缀
       path: `${CONSOLE_PATH}/graphql`,
       context: ({ req, res }: { req: unknown; res: unknown }) => ({ req, res }),

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { createHash, generateKeyPairSync, sign as signData } from 'node:crypto';
 import { normalizeOtaBaseUrl, normalizeOtaShareCode } from '../src/config/app-config.service';
-import { buildOtaScript } from '../src/ota/ota.controller';
+import { buildManifestStringToSign, buildOtaWrapperScript, verifyManifestSignature } from '../src/ota/ota.controller';
 
 describe('normalizeOtaBaseUrl', () => {
   it('空输入表示关闭在线更新', () => {
@@ -77,30 +78,54 @@ describe('normalizeOtaShareCode', () => {
   });
 });
 
-describe('buildOtaScript', () => {
-  it('把更新源拼成 <base>/update?sharecode=xxx', () => {
-    const script = buildOtaScript('https://upd.example.com', 'ABC123');
-    expect(script).toContain("URL='https://upd.example.com/update?sharecode=ABC123'");
-    // 必须用单引号包裹，否则 shell 会解释 URL 里的 & 和 ?
-    expect(script).toMatch(/URL='[^']*'/);
+describe('buildOtaWrapperScript / manifest 签名', () => {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+
+  const manifest = {
+    version: '0.7.6',
+    generatedAt: '2026-12-05T12:00:00.000Z',
+    files: {
+      'update.sh': createHash('sha256').update('echo hi').digest('hex'),
+      'project.b64': createHash('sha256').update('Zm9v').digest('hex'),
+    },
+    signature: '',
+  };
+
+  function sign(m: { version: string; generatedAt: string; files: Record<string, string> }): string {
+    // ed25519：算法传 null（纯 EdDSA）
+    const sig = signData(null, Buffer.from(buildManifestStringToSign(m), 'utf8'), privateKey);
+    return sig.toString('base64');
+  }
+
+  it('正确签名可验过，篡改任一字段即失败', () => {
+    const signed = { ...manifest, signature: sign(manifest) };
+    expect(verifyManifestSignature(signed, pubPem)).toBe(true);
+
+    const tampered = { ...signed, version: '9.9.9' };
+    expect(verifyManifestSignature(tampered, pubPem)).toBe(false);
+
+    const tamperedFiles = { ...signed, files: { ...signed.files, 'update.sh': '0'.repeat(64) } };
+    expect(verifyManifestSignature(tamperedFiles, pubPem)).toBe(false);
   });
 
-  it('没有分享码时不带 query', () => {
-    const script = buildOtaScript('https://upd.example.com', '');
-    expect(script).toContain("URL='https://upd.example.com/update'");
-    expect(script).not.toContain('sharecode');
+  it('base64 裸公钥与 PEM 均可验签；错误公钥验不过', () => {
+    const signed = { ...manifest, signature: sign(manifest) };
+    const b64 = pubPem.replace(/-----[A-Z ]*-----|\n/g, '');
+    expect(verifyManifestSignature(signed, b64)).toBe(true);
+    const other = generateKeyPairSync('ed25519');
+    const otherPem = other.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    expect(verifyManifestSignature(signed, otherPem)).toBe(false);
   });
 
-  it('脚本自带失败即停与日志重定向', () => {
-    const script = buildOtaScript('https://upd.example.com', 'X');
+  it('包装脚本：project sha 与版本通过环境变量传给 update.sh，update.sh 不需要可执行位', () => {
+    const script = buildOtaWrapperScript('/data/ota/update-1.sh', '/var/log/cloudctl-ota.log', manifest.files['project.b64'], manifest.version);
     expect(script).toContain('set -euo pipefail');
     expect(script).toContain('/var/log/cloudctl-ota.log');
-    // 下载失败必须中断，不能把半截脚本丢给 bash
-    expect(script).toContain('curl -fsSL');
-  });
-
-  it('不再把更新源写死在源码里', () => {
-    const script = buildOtaScript('https://any.example.org', '');
+    expect(script).toContain(`OTA_PROJECT_SHA256='${manifest.files['project.b64']}'`);
+    expect(script).toContain(`bash '/data/ota/update-1.sh'`);
+    expect(script).not.toContain('/tmp/');
+    // 不再把更新源写死在源码里
     expect(script).not.toContain('a1662ff231508e89b');
     expect(script).not.toContain('IQFSRUZ6T3');
   });

@@ -36,10 +36,12 @@ export const HMAC_EXEMPT_PATHS: readonly string[] = ['/health', '/auth/login', '
  *
  * 为什么不是"除豁免外全部"：本服务同时是 Android 客户端的反向代理，
  * 客户端请求（及其它厂商流量）不可能带 signKey；静态控制台资源同理。
- * 因此验签只覆盖控制台自身的 API 面（/graphql、/replay、/auth、/tools、/ota），
+ * 因此验签只覆盖控制台自身的 API 面（/graphql、/replay、/auth、/tools、/ota、/rule-asset），
  * 代理流量与静态资源放行。
+ * （/raw 与 /events 因浏览器 window.open / EventSource 无法加自定义头，仅 JWT 保护，
+ *  详见 README「安全」一节的如实说明。）
  */
-export const HMAC_ENFORCED_PREFIXES: readonly string[] = ['/graphql', '/replay', '/auth', '/tools', '/ota'];
+export const HMAC_ENFORCED_PREFIXES: readonly string[] = ['/graphql', '/replay', '/auth', '/tools', '/ota', '/rule-asset'];
 
 /** 时钟容差：±300 秒 */
 export const HMAC_CLOCK_SKEW_MS = 300_000;

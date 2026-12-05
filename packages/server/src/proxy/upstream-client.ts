@@ -51,6 +51,14 @@ export interface UpstreamRequestOptions {
   timeoutMs: number;
   /** 保留 Host 透传时，TLS SNI 也用原始域名 */
   servername?: string;
+  /** 响应体上限（字节）；超限即中断并报 EUPSTREAM_TOO_LARGE。默认 64MB（PROXY_MAX_RES_BYTES 可调） */
+  maxBytes?: number;
+}
+
+/** 默认响应体上限：64MB（可用 PROXY_MAX_RES_BYTES 覆盖） */
+function resLimit(): number {
+  const n = Number(process.env.PROXY_MAX_RES_BYTES);
+  return Number.isFinite(n) && n > 0 ? n : 64 * 1024 * 1024;
 }
 
 /** 归一化对端地址：去掉 IPv4-mapped IPv6 前缀 */
@@ -106,8 +114,18 @@ export async function requestUpstream(url: URL, opts: UpstreamRequestOptions): P
       req = doRequest(options, (res) => {
         firstByteAt = performance.now();
         const chunks: Buffer[] = [];
+        let received = 0;
+        const maxBytes = opts.maxBytes ?? resLimit();
 
-        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('data', (c: Buffer) => {
+          received += c.length;
+          // 响应体超限：立刻断开并报错，防止把进程内存打爆（审计 H-3）
+          if (received > maxBytes) {
+            res.destroy(Object.assign(new Error(`upstream body exceeds ${maxBytes} bytes`), { code: 'EUPSTREAM_TOO_LARGE' }));
+            return;
+          }
+          chunks.push(c);
+        });
         res.on('error', (e) => fail(e));
         res.on('end', () => {
           if (settled) return;

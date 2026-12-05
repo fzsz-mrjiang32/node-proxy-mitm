@@ -48,11 +48,14 @@
 
 **安全**
 
-- 控制台 API 全字段 HMAC 签名（`METHOD\nPATH\nTS\nNONCE\nsha256(body)`，±300s 时钟容差，nonce 5 分钟防重放）
+- 控制台 API 全字段 HMAC 签名（`METHOD\nPATH\nTS\nNONCE\nsha256(body)`，±300s 时钟容差，nonce 5 分钟防重放）；覆盖 `/graphql` `/replay` `/auth` `/tools` `/ota` `/rule-asset`。`/raw` 与 `/events` 因浏览器 `window.open` / `EventSource` 无法加自定义头，仅 JWT + 会话保护
+- OTA 信任链：更新源 manifest 用 ed25519 验签（公钥内嵌，`OTA_SIGN_PUBKEY` 可换），`update.sh` / `project.b64` 哈希与 manifest 逐一对齐，脚本落在数据目录私有子目录（0700/0600）执行，不再使用 `/tmp`
 - 出站 URL 强制同 origin + 同路径前缀，`../` 越界直接拒绝（SSRF）
-- 入库前脱敏：`password` / `token` / `authorization` / `cookie` / `device_key` 等一律替换为 `***`
-- 活凭证只存进程内存（LRU，30 分钟 TTL），绝不落库
-- 管理端 bcrypt + JWT（HttpOnly cookie）+ 登录限流 + 单会话
+- 代理请求体默认 32MB、上游响应体默认 64MB 硬上限，超限即断，防内存打爆
+- 入库前脱敏：敏感字段名集合 + 词根正则 + JWT 值形态三层匹配，一律替换为 `***`
+- 活凭证只存进程内存（LRU，30 分钟 TTL），绝不落库；管理会话 signKey 由 `JWT_SECRET` + sid 运行时派生，不落库
+- 管理端 bcrypt + JWT（HttpOnly cookie，`COOKIE_SECURE=1` 可强制 secure）+ 登录限流 + 单会话
+- 可信代理白名单（`TRUSTED_PROXIES`）、CORS 白名单（`CORS_ORIGINS`）、`/events` 本机免认证默认关闭
 
 ## 快速开始
 
@@ -109,6 +112,16 @@ pnpm dev:web      # 5173，Vite 把 /graphql /auth /raw 代理到 8080
 | `LOGIN_EXPIRED_STATUS` | 空 | 上游"登录失效"判定码，留空不改写 |
 | `OTA_BASE_URL` | 空 | OTA 更新源，留空关闭在线更新；也可在设置页改 |
 | `OTA_SHARE_CODE` | 空 | OTA 更新源分享码 |
+| `OTA_ENFORCE_SIGNATURE` | `1` | OTA manifest 强制 ed25519 验签；置 `0` 跳过（仅排障用） |
+| `OTA_SIGN_PUBKEY` | 空 | 自定义验签公钥（PEM 或 base64 SPKI）；默认用代码内嵌公钥 |
+| `OTA_ALLOW_HTTP` | `0` | 置 `1` 允许 http 更新源（默认拒绝，防中间人换脚本） |
+| `COOKIE_SECURE` | `0` | 置 `1` 让管理 cookie 仅经 HTTPS 传输（生产 TLS 后建议开启） |
+| `CORS_ORIGINS` | 空 | 逗号分隔的 CORS 白名单；留空 = 反射任意 Origin（历史行为） |
+| `TRUSTED_PROXIES` | 空 | 逗号分隔 IP/CIDR；设置后仅列表内来源可信 `X-Forwarded-For` |
+| `EVENTS_LOCAL_BYPASS` | `0` | 置 `1` 才允许本机免认证访问 `/events` 统计（默认关闭） |
+| `PROXY_MAX_REQ_BYTES` | 32MB | 代理请求体上限，超限回 413 |
+| `PROXY_MAX_RES_BYTES` | 64MB | 上游响应体上限，超限中断转发 |
+| `GRAPHQL_INTROSPECTION` | `0` | 置 `1` 开启 GraphQL introspection |
 
 改 `AppConfig` 里的运行时配置（上游、封禁方式、错误率阈值、更新源等）不需要重启，在控制台设置页保存即生效。
 

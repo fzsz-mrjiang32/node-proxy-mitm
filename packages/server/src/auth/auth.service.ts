@@ -54,12 +54,27 @@ export class AuthService implements OnModuleInit {
   }
 
   private stateFor(ip: string): IpState {
+    this.pruneIpStates();
     let s = this.ipState.get(ip);
     if (!s) {
       s = { windowStart: Date.now(), windowCount: 0, lockedUntil: 0 };
       this.ipState.set(ip, s);
     }
     return s;
+  }
+
+  /**
+   * 定期清理过期限流状态：窗口已过且未在锁定期内的条目直接删除，
+   * 防止 Map 只增不减（伪造 XFF 可加速膨胀，审计 M-3）。
+   */
+  private lastPrune = 0;
+  private pruneIpStates(): void {
+    const now = Date.now();
+    if (now - this.lastPrune < 60_000) return;
+    this.lastPrune = now;
+    for (const [key, st] of this.ipState) {
+      if (st.lockedUntil <= now && now - st.windowStart > WINDOW_MS * 5) this.ipState.delete(key);
+    }
   }
 
   async login(ip: string, password: string, userAgent: string | null = null): Promise<LoginResult> {

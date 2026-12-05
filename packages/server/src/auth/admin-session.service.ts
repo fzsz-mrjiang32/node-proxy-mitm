@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 
 /** lastSeenAt 写库节流：同一会话 10 秒内只写一次，避免每个请求都打 SQLite */
@@ -11,8 +11,10 @@ const TOUCH_THROTTLE_MS = 10_000;
  * - 同一时间只允许一个未 revoked 的会话：新建时把其它会话全部置 revoked，
  *   旧浏览器下一次请求就会 401（JWT 里的 sid 还在，但会话已失效）。
  * - 每条会话带独立 signKey（32 字节随机），HMAC 中间件按 sid 取出后重算签名。
- * - 只存库不存内存：进程重启后旧 token 仍然失效（sid 已 revoked 且新建时清空），
- *   实现上更简单，也不用担心内存与库不一致。
+ * - v0.7.6（审计 M-4）：signKey 不再明文落库，改为运行时派生
+ *   HMAC-SHA256(JWT_SECRET, "admin-signkey:"+sid)。数据库只存空串，
+ *   DB 文件泄露不再等于 HMAC 密钥泄露；派生值仍逐会话唯一。
+ * - 只存库不存内存：进程重启后旧 token 仍然失效（sid 已 revoked 且新建时清空）。
  */
 @Injectable()
 export class AdminSessionService {
@@ -22,6 +24,12 @@ export class AdminSessionService {
 
   constructor(private readonly prisma: PrismaService) {}
 
+  /** 由 sid + JWT_SECRET 派生该会话的 HMAC signKey（不落库，审计 M-4） */
+  private deriveSignKey(sid: string): string {
+    const secret = process.env.JWT_SECRET ?? '';
+    return createHmac('sha256', secret).update(`admin-signkey:${sid}`).digest('hex');
+  }
+
   /** 新建会话，并把其它所有未撤销会话置 revoked（同一时间只允许一个活跃） */
   async create(ip: string | null, ua: string | null): Promise<{ sid: string; signKey: string }> {
     const revoked = await this.prisma.adminSession.updateMany({
@@ -30,13 +38,12 @@ export class AdminSessionService {
     });
     if (revoked.count > 0) this.logger.log(`已顶掉 ${revoked.count} 个旧管理会话`);
 
-    const signKey = randomBytes(32).toString('hex');
     const row = await this.prisma.adminSession.create({
-      data: { ip, userAgent: ua, signKey },
+      data: { ip, userAgent: ua, signKey: '' },
     });
     this.touchedAt.set(row.id, Date.now());
     this.logger.log(`新建管理会话 ${row.id}（ip=${ip ?? '-'}）`);
-    return { sid: row.id, signKey };
+    return { sid: row.id, signKey: this.deriveSignKey(row.id) };
   }
 
   /** JWT 校验时调用：sid 存在且未 revoked */
@@ -69,14 +76,14 @@ export class AdminSessionService {
     this.touchedAt.clear();
   }
 
-  /** 取签名密钥（HMAC 中间件用）：sid 不存在或已 revoke 返回 null */
+  /** 取签名密钥（HMAC 中间件用）：sid 不存在或已 revoke 返回 null；密钥运行时派生，不读库 */
   async signKeyFor(sid: string): Promise<string | null> {
     if (!sid) return null;
     const row = await this.prisma.adminSession.findUnique({
       where: { id: sid },
-      select: { signKey: true, revoked: true },
+      select: { revoked: true },
     });
     if (!row || row.revoked) return null;
-    return row.signKey;
+    return this.deriveSignKey(sid);
   }
 }

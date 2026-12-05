@@ -1,53 +1,129 @@
-import { Controller, Post, UseGuards, Logger, HttpException } from '@nestjs/common';
+import { Controller, Post, UseGuards, Logger, HttpException, HttpCode } from '@nestjs/common';
 import { spawn } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { createHash, createPublicKey, verify as cryptoVerify } from 'node:crypto';
+import { mkdirSync, writeFileSync, readdirSync, unlinkSync } from 'node:fs';
+import path from 'node:path';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
-import { AppConfigService } from '../config/app-config.service';
+import { AppConfigService, resolveDataDir } from '../config/app-config.service';
 import { VersionService } from '../version/version.service';
+import { requestUpstream } from '../proxy/upstream-client';
 
 /**
- * 生成 OTA 脚本。
+ * 生成 OTA 包装脚本。
  *
- * 更新源不再写死在源码里（原先 BASE / SC 是常量，换个部署环境就得改代码再构建），
- * 改为从 AppConfig 读取，由设置页维护。
+ * v0.7.6 安全改造（修复审计 H-1）：
+ * - update.sh 不再落 /tmp 固定路径：先下载到数据目录私有子目录（ota/，0700），
+ *   文件 mode 0600，通过 `bash <file>` 执行（无需可执行位，杜绝 symlink / TOCTOU）；
+ * - update.sh 的 sha256 必须与已验签 manifest 中的值一致才执行；
+ * - project.b64 的 sha256 通过环境变量 OTA_PROJECT_SHA256 传给 update.sh，
+ *   由 update.sh 在解包前二次校验（信任链：内嵌公钥 → manifest 签名 → update.sh / project.b64 哈希）。
  *
- * 安全性：baseUrl / shareCode 在入库前已被 AppConfigService 白名单校验过
- * （只允许 http(s) + URL-safe 字符），这里再用单引号包裹，
- * 保证即使出现意外字符也无法跳出字符串上下文。
+ * manifest.json 格式（由更新源的 sign-release.mjs 生成）：
+ *   {
+ *     "version": "0.7.6",
+ *     "generatedAt": "<ISO>",
+ *     "files": { "update.sh": "<sha256hex>", "project.b64": "<sha256hex>" },
+ *     "signature": "<base64(ed25519)>"
+ *   }
+ * 待签串（UTF-8）：`${version}\n${generatedAt}\n${updateShSha}\n${projectB64Sha}`
  */
-export function buildOtaScript(baseUrl: string, shareCode: string): string {
-  const url = `${baseUrl}/update${shareCode ? `?sharecode=${shareCode}` : ''}`;
+export function buildOtaWrapperScript(
+  updateShPath: string,
+  logFile: string,
+  projectSha: string,
+  version: string,
+  sourceUrl = '',
+  shareCode = '',
+): string {
   return `#!/bin/bash
 set -euo pipefail
-exec >>/var/log/cloudctl-ota.log 2>&1
-echo "=== OTA $(date) ==="
+exec >>${logFile} 2>&1
+echo "=== OTA $(date) version=${version} ==="
 sleep 2
 
-# 更新源由控制台「设置 → 更新源」维护，不再写死在源码里
-URL='${url}'
+# project.b64 sha256 来自已验签 manifest，由 update.sh 在解包前校验
+export OTA_PROJECT_SHA256='${projectSha}'
+export OTA_EXPECTED_VERSION='${version}'
+export OTA_SOURCE_URL='${sourceUrl}'
+export OTA_SHARE_CODE='${shareCode}'
 
-# 更新逻辑统一由更新源上的 update.sh 提供，避免 OTA 脚本与部署脚本漂移
-curl -fsSL "$URL" -o /tmp/cloudctl-update.sh
-bash /tmp/cloudctl-update.sh
-rm -f /tmp/cloudctl-update.sh
+bash '${updateShPath}'
 
 echo "=== OTA 完成 $(date) ==="
 `;
 }
 
+/** manifest.json 的形状 */
+interface OtaManifest {
+  version: string;
+  generatedAt: string;
+  files: Record<string, string>;
+  signature: string;
+}
+
+/** 内嵌的 OTA 签名公钥（base64 SPKI DER）；可用 OTA_SIGN_PUBKEY 覆盖（PEM 或 base64） */
+export const DEFAULT_OTA_SIGN_PUBKEY_B64 = 'MCowBQYDK2VwAyEAro2arlRLmDl9coQlLlbEAe7n4O7PbS75ByxFnuCSUlg=';
+
+/** 待签串：与更新源的 sign-release.mjs 逐字对齐 */
+export function buildManifestStringToSign(m: Pick<OtaManifest, 'version' | 'generatedAt' | 'files'>): string {
+  const updateSha = String(m.files?.['update.sh'] ?? '');
+  const projectSha = String(m.files?.['project.b64'] ?? '');
+  return `${m.version}\n${m.generatedAt}\n${updateSha}\n${projectSha}`;
+}
+
+/** ed25519 验签（signature 为 base64） */
+export function verifyManifestSignature(m: OtaManifest, pubkeyInput: string): boolean {
+  let keyPem = pubkeyInput.trim();
+  if (!keyPem.includes('-----BEGIN')) {
+    keyPem = `-----BEGIN PUBLIC KEY-----\n${keyPem}\n-----END PUBLIC KEY-----`;
+  }
+  const key = createPublicKey(keyPem);
+  const sig = Buffer.from(m.signature, 'base64');
+  return cryptoVerify(null, Buffer.from(buildManifestStringToSign(m), 'utf8'), key, sig);
+}
+
+function sha256HexOf(buf: Buffer): string {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+const OTA_FETCH_TIMEOUT_MS = 15_000;
+const OTA_MANIFEST_MAX_BYTES = 1024 * 1024;
+const OTA_SCRIPT_MAX_BYTES = 512 * 1024;
+const SHA256_RE = /^[a-f0-9]{64}$/;
+
+function shaEquals(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase() && SHA256_RE.test(a);
+}
+
 @Controller('ota')
 @UseGuards(JwtAuthGuard)
 export class OtaController {
-  private readonly logger = new Logger(OtaController.name);
+  private readonly logger = new Logger('Ota');
 
   constructor(
     private readonly appConfig: AppConfigService,
     private readonly versionService: VersionService,
   ) {}
 
-  /** 触发后台 OTA 更新：下载新代码 → 构建 → 重启服务 */
+  /** 拉取一个文本资源（带大小上限保护） */
+  private async fetchText(url: string, maxBytes: number): Promise<string> {
+    const up = await requestUpstream(new URL(url), {
+      method: 'GET',
+      headers: { 'user-agent': 'cloudctl-ota' },
+      body: null,
+      timeoutMs: OTA_FETCH_TIMEOUT_MS,
+      maxBytes,
+    });
+    if (up.status !== 200) {
+      throw new Error(`下载失败: ${url} -> HTTP ${up.status}`);
+    }
+    return up.body.toString('utf8');
+  }
+
+  /** 触发后台 OTA 更新：验签 → 核对哈希 → 私有目录执行 */
   @Post('apply')
-  async apply(): Promise<{ ok: boolean; message: string; source: string }> {
+  @HttpCode(200)
+  async apply(): Promise<{ ok: boolean; message: string; source: string; version: string }> {
     const source = await this.appConfig.getOtaSource();
     if (!source) {
       throw new HttpException(
@@ -61,25 +137,105 @@ export class OtaController {
       );
     }
 
-    const scriptPath = '/tmp/cloudctl-ota.sh';
-    writeFileSync(scriptPath, buildOtaScript(source.baseUrl, source.shareCode), { mode: 0o755 });
+    // 明文 HTTP 源默认拒绝（中间人可替换脚本；应急可用 OTA_ALLOW_HTTP=1 临时放行）
+    if (source.baseUrl.startsWith('http://') && process.env.OTA_ALLOW_HTTP !== '1') {
+      throw new HttpException(
+        { status: 400, msg: 'ota_source_insecure', data: null, detail: 'OTA 更新源必须是 https（应急可用 OTA_ALLOW_HTTP=1 放行）' },
+        400,
+      );
+    }
 
-    // detached + unref：子进程独立于父进程，
-    // systemctl restart 杀掉当前 Node 进程后子进程继续执行
-    const child = spawn('bash', [scriptPath], {
+    const enforce = process.env.OTA_ENFORCE_SIGNATURE !== '0';
+    const base = source.baseUrl.replace(/\/+$/, '');
+    const shareQs = source.shareCode ? `?sharecode=${encodeURIComponent(source.shareCode)}` : '';
+
+    // 1) 拉取并验签 manifest
+    let manifest: OtaManifest;
+    try {
+      manifest = JSON.parse(await this.fetchText(`${base}/manifest.json${shareQs}`, OTA_MANIFEST_MAX_BYTES)) as OtaManifest;
+    } catch (e) {
+      throw new HttpException({ status: 502, msg: `ota_manifest_failed: ${String(e instanceof Error ? e.message : e)}`, data: null }, 502);
+    }
+    if (!manifest?.version || !manifest.files || !manifest.signature) {
+      throw new HttpException({ status: 502, msg: 'ota_manifest_invalid', data: null }, 502);
+    }
+    if (enforce) {
+      const pubkey = process.env.OTA_SIGN_PUBKEY || DEFAULT_OTA_SIGN_PUBKEY_B64;
+      let ok = false;
+      try {
+        ok = verifyManifestSignature(manifest, pubkey);
+      } catch {
+        ok = false;
+      }
+      if (!ok) {
+        this.logger.error(`OTA manifest 验签失败（源: ${source.baseUrl}），拒绝更新`);
+        throw new HttpException({ status: 502, msg: 'ota_signature_invalid', data: null }, 502);
+      }
+    } else {
+      this.logger.warn('OTA_ENFORCE_SIGNATURE=0：跳过 manifest 验签（仅排障用，勿长期开启）');
+    }
+
+    const updateSha = String(manifest.files['update.sh'] ?? '');
+    const projectSha = String(manifest.files['project.b64'] ?? '');
+    if (!SHA256_RE.test(updateSha) || !SHA256_RE.test(projectSha)) {
+      throw new HttpException({ status: 502, msg: 'ota_manifest_invalid_hashes', data: null }, 502);
+    }
+
+    // 2) 拉取 update.sh 并核对哈希（与已验签 manifest 对齐）。
+    //    路径用 /update-script（WAF 对 .sh 后缀不友好）；/update 保留给 v0.7.5 旧客户端。
+    let updateSh: string;
+    try {
+      updateSh = await this.fetchText(`${base}/update-script${shareQs}`, OTA_SCRIPT_MAX_BYTES);
+    } catch (e) {
+      throw new HttpException({ status: 502, msg: `ota_script_failed: ${String(e instanceof Error ? e.message : e)}`, data: null }, 502);
+    }
+    if (!shaEquals(sha256HexOf(Buffer.from(updateSh, 'utf8')), updateSha)) {
+      this.logger.error('OTA update.sh sha256 与 manifest 不一致，拒绝执行');
+      throw new HttpException({ status: 502, msg: 'ota_script_hash_mismatch', data: null }, 502);
+    }
+
+    // 3) 写入数据目录私有子目录（0700/0600），不再用 /tmp 固定路径
+    const otaDir = path.join(resolveDataDir(), 'ota');
+    mkdirSync(otaDir, { recursive: true, mode: 0o700 });
+    const stamp = Date.now();
+    const scriptPath = path.join(otaDir, `update-${stamp}.sh`);
+    const wrapperPath = path.join(otaDir, `run-${stamp}.sh`);
+    const logFile = '/var/log/cloudctl-ota.log';
+    writeFileSync(scriptPath, updateSh, { mode: 0o600 });
+    writeFileSync(
+      wrapperPath,
+      buildOtaWrapperScript(scriptPath, logFile, projectSha, manifest.version, source.baseUrl, source.shareCode),
+      { mode: 0o600 },
+    );
+
+    // 4) detached + unref：systemctl restart 杀掉当前 Node 后子进程继续执行
+    const child = spawn('bash', [wrapperPath], {
       detached: true,
       stdio: 'ignore',
+      env: { ...process.env, OTA_PROJECT_SHA256: projectSha, OTA_EXPECTED_VERSION: manifest.version },
     });
     child.unref();
 
-    // 更新源可能刚改过，版本缓存立刻作废，否则关于页还显示旧源的版本号
+    // 清理旧产物（保留最近 3 个）
+    try {
+      const old = readdirSync(otaDir)
+        .filter((f) => /^(update|run)-\d+\.sh$/.test(f))
+        .sort()
+        .slice(0, -3);
+      for (const f of old) unlinkSync(path.join(otaDir, f));
+    } catch {
+      /* 清理失败不影响更新 */
+    }
+
+    // 更新源可能刚改过，版本缓存立刻作废
     this.versionService.clearCache();
 
-    this.logger.log(`OTA 更新已启动（源: ${source.baseUrl}，日志: /var/log/cloudctl-ota.log）`);
+    this.logger.log(`OTA 更新已启动（源: ${source.baseUrl}，目标版本: ${manifest.version}，日志: ${logFile}）`);
     return {
       ok: true,
-      message: '更新已启动（后台执行，约 1-3 分钟）。期间页面会短暂断开，服务重启后自动恢复；失败会自动回滚，日志见 /var/log/cloudctl-ota.log',
+      message: `更新已启动（目标版本 ${manifest.version}，后台执行约 1-3 分钟）。失败会自动回滚，日志见 ${logFile}`,
       source: source.baseUrl,
+      version: manifest.version,
     };
   }
 }

@@ -124,8 +124,12 @@ export class EventsController implements OnModuleDestroy {
 
   private async authorize(req: Request): Promise<boolean> {
     const token = this.tokenOf(req);
-    // 无凭证 + 本机回环：放行（仅用于本机 curl 调试）
-    if (!token) return this.isLoopback(req);
+    // 无凭证 + 本机回环：仅当 EVENTS_LOCAL_BYPASS=1 时放行（默认 0）。
+    // 历史默认放行在本机反代（nginx 同机）部署下等于对外零认证，v0.7.6 起改为显式开关。
+    if (!token) {
+      if (process.env.EVENTS_LOCAL_BYPASS === '1' && this.isLoopback(req)) return true;
+      return false;
+    }
 
     let payload: JwtPayload;
     try {

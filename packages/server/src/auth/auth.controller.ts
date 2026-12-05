@@ -35,7 +35,8 @@ export class AuthController {
       res.cookie(AUTH_COOKIE, token, {
         httpOnly: true,
         sameSite: 'lax',
-        secure: false, // App/浏览器可能走 http；生产置于 TLS 终止之后可改 true
+        // 默认 false（App/浏览器可能走 http）；置于 TLS 之后建议 COOKIE_SECURE=1（审计 H-2）
+        secure: process.env.COOKIE_SECURE === '1',
         maxAge,
         path: '/',
       });

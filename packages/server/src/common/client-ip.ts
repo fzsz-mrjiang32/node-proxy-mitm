@@ -7,10 +7,121 @@ import type { Request } from 'express';
  * 否则直接取 socket 对端地址，避免外部客户端伪造来源 IP 影响审计与封禁。
  */
 
+/**
+ * 可信代理白名单（TRUSTED_PROXIES 环境变量）。
+ *
+ * 设置后：只有列表中的来源（IP 或 CIDR，逗号分隔）才被信任 XFF / X-Real-Ip，
+ * 其余一律取 socket 对端——解决"私网 LB 后客户端伪造 XFF 绕过限流/封禁"（审计 M-2）。
+ * 未设置时保持历史行为：本机回环 + 全部私网/ULA 可信（兼容现有单机部署）。
+ *
+ * 例：TRUSTED_PROXIES="127.0.0.1,::1,10.0.0.0/8,192.168.1.0/24"
+ */
+
+let trustedList: { exact: Set<string>; cidrs: Array<{ base: bigint; bits: number; family: 4 | 6 }> } | null = null;
+let trustedParsedFrom = '';
+
+function ipv4ToBigInt(ip: string): bigint | null {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  let out = 0n;
+  for (const p of parts) {
+    const n = Number(p);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    out = (out << 8n) | BigInt(n);
+  }
+  return out;
+}
+
+function ipv6ToBigInt(ip: string): bigint | null {
+  // 处理 :: 缩写与 IPv4-mapped
+  const s = stripMappedIpv4(ip);
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(s)) {
+    const v = ipv4ToBigInt(s);
+    return v === null ? null : v; // 映射段精确匹配即可
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const parseGroups = (part: string): Array<number | null> => part.split(':').map((g) => (/^[0-9a-fA-F]{1,4}$/.test(g) ? parseInt(g, 16) : null));
+  const head = parseGroups(halves[0] ?? '');
+  const tail = parseGroups(halves[1] ?? '');
+  if (head.some((g) => g === null) || tail.some((g) => g === null)) return null;
+  const groups = [...head];
+  if (halves.length === 2) {
+    while (groups.length + tail.length < 8) groups.push(0);
+  }
+  groups.push(...tail);
+  if (groups.length !== 8) return null;
+  let out = 0n;
+  for (const g of groups) out = (out << 16n) | BigInt(g as number);
+  return out;
+}
+
+function parseTrustedProxies(): void {
+  const raw = (process.env.TRUSTED_PROXIES ?? '').trim();
+  if (raw === trustedParsedFrom) return;
+  trustedParsedFrom = raw;
+  if (!raw) {
+    trustedList = null;
+    return;
+  }
+  const exact = new Set<string>();
+  const cidrs: Array<{ base: bigint; bits: number; family: 4 | 6 }> = [];
+  for (const item of raw.split(',')) {
+    const entry = item.trim();
+    if (!entry) continue;
+    const slash = entry.indexOf('/');
+    const ip = slash >= 0 ? entry.slice(0, slash) : entry;
+    const bits = slash >= 0 ? Number(entry.slice(slash + 1)) : -1;
+    const v4 = ipv4ToBigInt(stripMappedIpv4(ip));
+    if (v4 !== null && /^\d+\.\d+\.\d+\.\d+$/.test(stripMappedIpv4(ip))) {
+      if (slash >= 0 && (bits < 0 || bits > 32)) continue;
+      cidrs.push({ base: v4, bits: slash >= 0 ? bits : 32, family: 4 });
+      continue;
+    }
+    const v6 = ipv6ToBigInt(ip);
+    if (v6 !== null) {
+      if (slash >= 0 && (bits < 0 || bits > 128)) continue;
+      cidrs.push({ base: v6, bits: slash >= 0 ? bits : 128, family: 6 });
+      continue;
+    }
+    exact.add(ip);
+  }
+  trustedList = { exact, cidrs };
+}
+
+/** 是否命中 TRUSTED_PROXIES 白名单 */
+function inTrustedList(ip: string): boolean {
+  parseTrustedProxies();
+  if (!trustedList) return false;
+  const bare = stripMappedIpv4(ip);
+  if (trustedList.exact.has(bare)) return true;
+  const v4 = ipv4ToBigInt(bare);
+  if (v4 !== null) {
+    for (const c of trustedList.cidrs) {
+      if (c.family !== 4) continue;
+      const masked = (v4 >> BigInt(32 - c.bits)) << BigInt(32 - c.bits);
+      if (masked === c.base) return true;
+    }
+    return false;
+  }
+  const v6 = ipv6ToBigInt(bare);
+  if (v6 !== null) {
+    for (const c of trustedList.cidrs) {
+      if (c.family !== 6) continue;
+      const masked = (v6 >> BigInt(128 - c.bits)) << BigInt(128 - c.bits);
+      if (masked === c.base) return true;
+    }
+  }
+  return false;
+}
+
 /** 是否为可信代理来源（可信任其 XFF 声明） */
 export function isTrustedPeer(raw: string | null | undefined): boolean {
   if (!raw) return false;
   const ip = stripMappedIpv4(raw);
+  parseTrustedProxies();
+  // 显式配置优先：只有白名单内的来源可信（审计 M-2）
+  if (trustedParsedFrom !== '') return inTrustedList(ip);
   if (ip === '127.0.0.1' || ip === '::1') return true;
   if (/^10\./.test(ip)) return true;
   if (/^192\.168\./.test(ip)) return true;

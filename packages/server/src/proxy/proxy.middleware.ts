@@ -112,6 +112,7 @@ function classifyError(e: unknown): { type: string; message: string } {
   if (code === 'ENOTFOUND' || code === 'EAI_AGAIN' || msg.includes('ENOTFOUND') || msg.includes('getaddrinfo'))
     return { type: 'dns_failed', message: msg };
   if (code === 'ECONNREFUSED') return { type: 'conn_refused', message: msg };
+  if (code === 'EUPSTREAM_TOO_LARGE') return { type: 'upstream_body_too_large', message: msg };
   if (code === 'ETIMEDOUT' || code === 'ECONNRESET' || code === 'ABORT_ERR' || msg.toLowerCase().includes('timeout'))
     return { type: 'timeout', message: msg };
   if (
@@ -162,8 +163,25 @@ export function createProxyMiddleware(app: INestApplication) {
     const queryOnly = urlPath;
     const pathOnly = normalizePath(urlPath);
     const queryParams = parseQuery(queryString);
-    // 代理 handler 不经过 express，请求体要自己读
-    const reqBodyBuf = await readBody(req);
+    // 代理 handler 不经过 express，请求体要自己读（超限 413，不无限缓冲）
+    let reqBodyBuf: Buffer;
+    try {
+      reqBodyBuf = await readBody(req, PROXY_REQ_LIMIT);
+    } catch (e) {
+      if (e instanceof BodyTooLargeError) {
+        discardRequest(req);
+        res.statusCode = 413;
+        try {
+          res.setHeader('content-type', 'text/plain; charset=utf-8');
+          res.setHeader('content-length', '18');
+          res.end('payload too large');
+        } catch {
+          req.socket?.destroy();
+        }
+        return;
+      }
+      throw e;
+    }
 
     const rulesService = app.get(RulesService);
     const trafficService = app.get(TrafficService);
@@ -850,6 +868,7 @@ export function createProxyMiddleware(app: INestApplication) {
           res.statusCode = hit.status;
           for (const [k, v] of Object.entries(hit.headers)) {
             if (k.toLowerCase() === 'content-length') continue;
+            if (!isSafeHeaderValue(v)) continue;
             res.setHeader(k, v);
           }
           res.setHeader('x-cache', 'HIT');
@@ -1094,6 +1113,10 @@ export function createProxyMiddleware(app: INestApplication) {
     const outStatus = pickOverrideStatus(resSubject, 'response') ?? up.status;
     res.statusCode = outStatus;
     for (const [k, v] of Object.entries(respHeadersOut)) {
+      if (!isSafeHeaderValue(v)) {
+        logger.warn(`丢弃非法上游响应头 ${k}（含 CR/LF/NUL）`);
+        continue;
+      }
       res.setHeader(k, v);
     }
     // cookie 由代理原样透传，不受头改写影响
@@ -1251,15 +1274,57 @@ function ensureSlash(base: string): string {
   return base.endsWith('/') ? base : base + '/';
 }
 
-/** 轻量 query 解析（不引 qs，代理只用到一层键值） */
+/** 请求体上限：默认 32MB（PROXY_MAX_REQ_BYTES 可调）。超限直接 413，不再无限缓冲（审计 H-3） */
+const PROXY_REQ_LIMIT = (() => {
+  const n = Number(process.env.PROXY_MAX_REQ_BYTES);
+  return Number.isFinite(n) && n > 0 ? n : 32 * 1024 * 1024;
+})();
+
+class BodyTooLargeError extends Error {
+  constructor() {
+    super('proxy request body too large');
+  }
+}
+
+/** 读取请求体；express 已解析过就直接复用；超过 limit 抛 BodyTooLargeError */
+async function readBody(req: Request, limit: number): Promise<Buffer> {
+  const cached = (req as Request & { body?: unknown }).body;
+  if (Buffer.isBuffer(cached)) return cached;
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
+    total += buf.length;
+    if (total > limit) throw new BodyTooLargeError();
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
+}
+
+/** 丢弃剩余请求体（413 后让客户端能收到响应） */
+function discardRequest(req: Request): void {
+  req.removeAllListeners('data');
+  req.removeAllListeners('end');
+  req.resume();
+}
+
+/** 轻量 query 解析（不引 qs，代理只用到一层键值）；畸形 percent-encoding 保留原文不再抛错 */
+function safeDecode(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
 function parseQuery(raw: string): Record<string, string | string[]> {
   const out: Record<string, string | string[]> = {};
   if (!raw) return out;
   for (const pair of raw.split('&')) {
     if (!pair) continue;
     const eq = pair.indexOf('=');
-    const k = decodeURIComponent(eq >= 0 ? pair.slice(0, eq) : pair);
-    const v = eq >= 0 ? decodeURIComponent(pair.slice(eq + 1)) : '';
+    const k = safeDecode(eq >= 0 ? pair.slice(0, eq) : pair);
+    const v = eq >= 0 ? safeDecode(pair.slice(eq + 1)) : '';
     if (!k) continue;
     const prev = out[k];
     if (prev === undefined) out[k] = v;
@@ -1269,13 +1334,10 @@ function parseQuery(raw: string): Record<string, string | string[]> {
   return out;
 }
 
-/** 读取请求体；express 已解析过就直接复用 */
-async function readBody(req: Request): Promise<Buffer> {
-  const cached = (req as Request & { body?: unknown }).body;
-  if (Buffer.isBuffer(cached)) return cached;
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string));
-  }
-  return Buffer.concat(chunks);
+/**
+ * 回写给客户端的头必须干净：含 CR/LF/NUL 的值直接丢弃该头，
+ * 避免 Node setHeader 抛 ERR_INVALID_CHAR 导致整条请求 500（审计 L-3）。
+ */
+function isSafeHeaderValue(v: string): boolean {
+  return !/[\r\n\0]/.test(v);
 }
