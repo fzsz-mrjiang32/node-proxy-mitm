@@ -47,9 +47,11 @@ if [ ! -f packages/server/dist/main.js ]; then
 fi
 
 if [ "$SKIP_MIGRATE" -eq 0 ]; then
+  # pnpm workspace 布局下根目录不一定有 prisma bin，依次回退到 server 包内
   PRISMA_BIN="node_modules/.bin/prisma"
+  [ -x "$PRISMA_BIN" ] || PRISMA_BIN="packages/server/node_modules/.bin/prisma"
   if [ ! -x "$PRISMA_BIN" ]; then
-    echo "[start] 找不到 prisma CLI（$PRISMA_BIN），请先执行 pnpm install" >&2
+    echo "[start] 找不到 prisma CLI（根目录与 packages/server 均无），请先执行 pnpm install" >&2
     exit 1
   fi
   echo "[start] 应用数据库迁移（幂等）…"
