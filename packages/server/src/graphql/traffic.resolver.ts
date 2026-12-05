@@ -76,6 +76,12 @@ export class TrafficResolver {
     return { items: items.map(toTrafficModel), total, hasMore };
   }
 
+  /** 单条详情：列表不再带请求/响应体，点开抽屉时按需拉取 */
+  @Query(() => TrafficLogModel)
+  async trafficDetail(@Args('id', { type: () => ID }) id: string): Promise<TrafficLogModel> {
+    return toTrafficModel(await this.trafficService.findById(id));
+  }
+
   /** 用户筛选下拉选项 */
   @Query(() => [String])
   async trafficUserOptions(@Args('search', { type: () => String, nullable: true }) search?: string): Promise<string[]> {

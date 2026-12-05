@@ -136,6 +136,8 @@ export interface AuditLog {
   target: string | null;
   operator: string;
   sourceIp: string | null;
+  /** 来源 IP 归属（国家/省/市） */
+  geo: string;
   detail: string;
   createdAt: string;
 }
@@ -292,6 +294,31 @@ export interface Site {
   updatedAt: string;
 }
 
+/** 证书详情（PEM 解析结果，解析失败时解析字段为空串） */
+export interface CertificateDetail {
+  id: string;
+  domain: string;
+  altNames: string;
+  provider: string;
+  challenge: string;
+  status: string;
+  keyType: string;
+  autoRenew: boolean;
+  hasKey: boolean;
+  expiresAt: string | null;
+  daysLeft: number | null;
+  lastError: string | null;
+  subject: string;
+  issuer: string;
+  serialNumber: string;
+  signatureAlgorithm: string;
+  validFrom: string;
+  validTo: string;
+  subjectAltNames: string;
+  publicKey: string;
+  chainCount: number;
+}
+
 /** TLS 证书 */
 export interface CertificateRow {
   id: string;
@@ -344,9 +371,25 @@ export interface PluginInfo {
   version: string;
   enabled: boolean;
   config: string;
+  /** 配置表单定义（JSON 数组字符串） */
+  configSchema?: string;
   note: string | null;
   capabilities: string[];
   description: string | null;
+}
+
+/** 端口管理一行（声明 + 运行时状态） */
+export interface GatewayPortRow {
+  id: string;
+  port: number;
+  tls: boolean;
+  enabled: boolean;
+  note: string | null;
+  listening: boolean;
+  sites: number;
+  console: boolean;
+  error: string | null;
+  source: 'declared' | 'site' | 'console';
 }
 
 /** 端口状态 */

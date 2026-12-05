@@ -1,6 +1,18 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 
+export interface PluginFieldDef {
+  key: string;
+  /** 中文标签；前端按 i18n 键覆盖，缺省直接用 */
+  label: string;
+  type: 'boolean' | 'number' | 'string' | 'select';
+  hint?: string;
+  min?: number;
+  max?: number;
+  options?: Array<{ value: string | number; label: string }>;
+  default?: unknown;
+}
+
 export interface PluginDef {
   id: string;
   name: string;
@@ -10,6 +22,8 @@ export interface PluginDef {
   capabilities: string[];
   defaultEnabled: boolean;
   defaultConfig: Record<string, unknown>;
+  /** 配置表单字段（UI 渲染依据，避免让用户手写 JSON） */
+  fields: PluginFieldDef[];
 }
 
 /**
@@ -26,6 +40,11 @@ export const PLUGIN_DEFS: PluginDef[] = [
     capabilities: ['identity'],
     defaultEnabled: true,
     defaultConfig: { parseLogin: true, parseStrategy: true, ttlHours: 12 },
+    fields: [
+      { key: 'parseLogin', label: '解析登录响应', type: 'boolean', hint: '从登录接口响应中提取用户名 / deviceKey / token' },
+      { key: 'parseStrategy', label: '解析策略下发', type: 'boolean', hint: '策略接口返回的用户组信息也写入身份映射' },
+      { key: 'ttlHours', label: '身份缓存（小时）', type: 'number', min: 1, max: 168, hint: '超过该时长未再出现则视为离线' },
+    ],
   },
   {
     id: 'dns.cloudflare',
@@ -35,6 +54,20 @@ export const PLUGIN_DEFS: PluginDef[] = [
     capabilities: ['dns'],
     defaultEnabled: true,
     defaultConfig: { defaultProxied: false, defaultTtl: 300 },
+    fields: [
+      { key: 'defaultProxied', label: '默认开启云代理', type: 'boolean', hint: '新建 A/AAAA/CNAME 记录时默认打开橙色云' },
+      {
+        key: 'defaultTtl',
+        label: '默认 TTL',
+        type: 'select',
+        options: [
+          { value: 60, label: '1 分钟' },
+          { value: 300, label: '5 分钟' },
+          { value: 3600, label: '1 小时' },
+          { value: 86400, label: '1 天' },
+        ],
+      },
+    ],
   },
   {
     id: 'cert.letsencrypt',
@@ -44,6 +77,19 @@ export const PLUGIN_DEFS: PluginDef[] = [
     capabilities: ['certificate'],
     defaultEnabled: true,
     defaultConfig: { directory: 'production', renewBeforeDays: 30 },
+    fields: [
+      {
+        key: 'directory',
+        label: 'ACME 环境',
+        type: 'select',
+        options: [
+          { value: 'production', label: '生产（正式证书）' },
+          { value: 'staging', label: '测试（不受信任）' },
+        ],
+        hint: '测试环境适合先验证 DNS/HTTP-01 链路，避免触发正式环境频率限制',
+      },
+      { key: 'renewBeforeDays', label: '提前续期（天）', type: 'number', min: 1, max: 90 },
+    ],
   },
   {
     id: 'security.ipban',
@@ -53,6 +99,7 @@ export const PLUGIN_DEFS: PluginDef[] = [
     capabilities: ['security'],
     defaultEnabled: false,
     defaultConfig: {},
+    fields: [],
   },
   {
     id: 'gateway.multisite',
@@ -62,6 +109,7 @@ export const PLUGIN_DEFS: PluginDef[] = [
     capabilities: ['proxy'],
     defaultEnabled: true,
     defaultConfig: {},
+    fields: [],
   },
 ];
 
@@ -101,6 +149,7 @@ export class PluginService implements OnModuleInit {
         ...def,
         enabled: row?.enabled ?? def.defaultEnabled,
         config: row?.config ?? JSON.stringify(def.defaultConfig),
+        configSchema: JSON.stringify(def.fields ?? []),
         note: row?.note ?? def.description,
       };
     });

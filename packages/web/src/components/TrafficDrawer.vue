@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, ref, watch } from 'vue';
-import { ElMessage } from 'element-plus';
+import { ElMessage, ElMessageBox } from 'element-plus';
+import { banIp, unbanIp } from '../api';
 import { ArrowDown } from '@element-plus/icons-vue';
 // Monaco 体积较大，按需加载：只有真正打开详情抽屉时才拉取编辑器 chunk
 const CodeViewer = defineAsyncComponent(() => import('./CodeViewer.vue'));
@@ -15,6 +16,34 @@ import { scaleValue } from '../utils/scale';
 import type { TrafficRow } from '../types';
 
 const props = defineProps<{ modelValue: boolean; row: TrafficRow | null }>();
+
+/** 抽屉内封禁状态：仅在抽屉里点过封/解封时切换（权威状态以 IP 身份页为准） */
+const drawerBanned = ref(false);
+watch(
+  () => props.row?.id,
+  () => {
+    drawerBanned.value = false;
+  },
+);
+
+async function toggleBan(ip: string): Promise<void> {
+  if (!ip) return;
+  try {
+    if (drawerBanned.value) {
+      await ElMessageBox.confirm(t('traffic.unbanConfirm', { ip }), t('traffic.banIpTitle'), { type: 'warning' });
+      await unbanIp(ip);
+      drawerBanned.value = false;
+      ElMessage.success(t('traffic.unbanDone'));
+    } else {
+      await ElMessageBox.confirm(t('traffic.banConfirm', { ip }), t('traffic.banIpTitle'), { type: 'warning' });
+      await banIp(ip, t('traffic.banReason'));
+      drawerBanned.value = true;
+      ElMessage.success(t('traffic.banDone', { ip }));
+    }
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close' && e instanceof Error) ElMessage.error(e.message);
+  }
+}
 const emit = defineEmits<{ 'update:modelValue': [boolean]; select: [TrafficRow] }>();
 
 const isMobile = useIsMobile();
@@ -39,12 +68,15 @@ const respHdrOpen = ref(false);
 const historyRows = ref<TrafficRow[]>([]);
 const historyAnchor = ref(0);
 const historyLoading = ref(false);
+/** 默认折叠：历史请求是额外一次查询，展开时才发 */
+const historyOpen = ref(false);
+const historyLoaded = ref(false);
 
 const HISTORY_QUERY = `query Near($id: ID!, $radius: Int) {
   trafficNear(id: $id, radius: $radius) {
     anchorIndex
     items {
-      id ts method path query reqHeaders reqBody status respHeaders respBody
+      id ts method path query status
       durationMs matchedRuleId upstreamUrl contentType bodyIsBinary
       timingRuleMs timingUpstreamMs timingBodyMs reqSize respSize errorType errorMessage
       clientIp clientIpGeo upstreamIp upstreamPort httpVersion tlsVersion
@@ -63,11 +95,17 @@ async function loadHistory(id: string): Promise<void> {
     });
     historyRows.value = r.trafficNear.items;
     historyAnchor.value = r.trafficNear.anchorIndex ?? 0;
+    historyLoaded.value = true;
   } catch {
     historyRows.value = [];
   } finally {
     historyLoading.value = false;
   }
+}
+
+async function toggleHistory(): Promise<void> {
+  historyOpen.value = !historyOpen.value;
+  if (historyOpen.value && !historyLoaded.value && props.row?.id) await loadHistory(props.row.id);
 }
 
 function pickHistory(row: TrafficRow): void {
@@ -77,11 +115,38 @@ function pickHistory(row: TrafficRow): void {
   body?.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
+const DETAIL_QUERY = `query Detail($id: ID!) {
+  trafficDetail(id: $id) {
+    id ts method path query reqHeaders reqBody status respHeaders respBody
+    durationMs matchedRuleId upstreamUrl contentType bodyIsBinary
+    timingRuleMs timingUpstreamMs timingBodyMs reqSize respSize errorType errorMessage
+    clientIp clientIpGeo upstreamIp upstreamPort httpVersion tlsVersion
+    timingDnsMs timingTcpMs timingTlsMs timingTtfbMs timingDownloadMs
+    reqContentType userName accountKey deviceKey tokenHash kind siteName siteId
+  }
+}`;
+
+/** 详情按需拉取：列表接口不再传请求/响应体，点开抽屉后补一次 */
+async function loadDetail(id: string): Promise<void> {
+  try {
+    const d = await gql<{ trafficDetail: TrafficRow }>(DETAIL_QUERY, { id });
+    if (props.row?.id !== id) return;
+    Object.assign(props.row, d.trafficDetail);
+  } catch {
+    /* 详情失败时保留列表已有字段 */
+  }
+}
+
 watch(
   () => props.row?.id,
   (id) => {
-    if (id) void loadHistory(id);
-    else historyRows.value = [];
+    historyRows.value = [];
+    historyAnchor.value = 0;
+    historyLoaded.value = false;
+    historyOpen.value = false;
+    if (id) {
+      void loadDetail(id);
+    }
   },
   { immediate: true },
 );
@@ -317,6 +382,16 @@ watch(
           <span class="label">{{ t('detail.client') }}</span>
           <span class="mono">{{ row.clientIp || '—' }}</span>
           <span v-if="geoText(row.clientIpGeo)" class="geo mono muted">{{ geoText(row.clientIpGeo) }}</span>
+          <el-button
+            v-if="row.clientIp"
+            link
+            size="small"
+            :type="drawerBanned ? 'warning' : 'danger'"
+            class="ip-ban-btn"
+            @click="toggleBan(row.clientIp)"
+          >
+            {{ drawerBanned ? t('traffic.unbanIp') : t('traffic.banIp') }}
+          </el-button>
         </div>
         <div class="conn-cell">
           <span class="label">{{ t('detail.upstream') }}</span>
@@ -399,12 +474,14 @@ watch(
 
       <!-- 3.5 单点回溯：这个接口的历史请求 -->
       <section class="hist">
-        <div class="hist-head">
+        <button class="hist-head hist-toggle" type="button" @click="toggleHistory">
           <span class="label">{{ t('traffic.history') }}</span>
           <span class="grow"></span>
-          <span class="mono muted">{{ t('traffic.historyHint') }}</span>
-        </div>
-        <div v-if="historyLoading" class="mono muted hist-empty">{{ t('common.loading') }}</div>
+          <span class="mono muted">{{ historyOpen ? t('traffic.historyHint') : t('traffic.historyExpand') }}</span>
+          <el-icon class="chev" :class="{ open: historyOpen }" :size="13"><ArrowDown /></el-icon>
+        </button>
+        <div v-if="!historyOpen" class="mono muted hist-empty">{{ t('traffic.historyExpand') }}</div>
+        <div v-else-if="historyLoading" class="mono muted hist-empty">{{ t('common.loading') }}</div>
         <div v-else-if="historyRows.length <= 1" class="mono muted hist-empty">{{ t('traffic.historyEmpty') }}</div>
         <div v-else class="hist-list">
           <button
@@ -730,6 +807,19 @@ watch(
 }
 .hist-head .mono {
   font-size: 10.5px;
+}
+.hist-toggle {
+  width: 100%;
+  appearance: none;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  padding: 4px 0;
+}
+.hist-toggle:hover .label {
+  color: var(--accent);
 }
 .hist-empty {
   font-size: 11.5px;

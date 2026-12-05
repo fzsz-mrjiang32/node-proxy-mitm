@@ -337,7 +337,21 @@ model AppConfig {
   defaultProxy        Boolean  @default(true)
   /// 暗色主题（仅前端偏好，存库便于多端一致）
   theme               String   @default("light")
+  /// 错误率「样本不足」阈值：窗口内请求数低于该值时前端显示「样本不足」
+  minErrorSamples     Int      @default(20)
   updatedAt           DateTime @updatedAt
+}
+
+/// 网关监听端口（站点里写死的端口之外，运维可额外声明端口）
+/// 绑定失败不影响进程启动，只在端口管理页标记为不可用。
+model GatewayPort {
+  id        String   @id @default(cuid())
+  port      Int      @unique
+  /// true = 该端口强制 TLS（使用默认证书 / 站点证书）
+  tls       Boolean  @default(false)
+  enabled   Boolean  @default(true)
+  note      String?
+  createdAt DateTime @default(now())
 }
 
 /// 插件开关与配置（编译期插件 + 运行期启用，避免动态加载导致 OTA 包不可控）

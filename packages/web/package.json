@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0",
-    "build": "vue-tsc --noEmit && vite build",
+    "build": "vue-tsc --noEmit && vite build && node scripts/fix-base.mjs",
     "preview": "vite preview --host 0.0.0.0",
     "lint": "vue-tsc --noEmit",
     "test": "echo \"web: no unit tests\" && exit 0"

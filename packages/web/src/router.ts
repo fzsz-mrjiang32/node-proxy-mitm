@@ -19,13 +19,29 @@ export const router = createRouter({
         { path: '', name: 'overview', component: () => import('./views/DashboardView.vue') },
         { path: 'traffic', name: 'traffic', component: () => import('./views/TrafficView.vue') },
         { path: 'rules', name: 'rules', component: () => import('./views/RulesView.vue') },
+
+        // 网关：站点 / 端口 / DNS 三个子页
         { path: 'gateway', name: 'gateway', component: () => import('./views/GatewayView.vue') },
-        { path: 'ip-identities', name: 'ip-identities', component: () => import('./views/IpIdentitiesView.vue') },
-        { path: 'dns', name: 'dns', component: () => import('./views/DnsView.vue') },
-        { path: 'plugins', name: 'plugins', component: () => import('./views/PluginsView.vue') },
-        { path: 'sessions', name: 'sessions', component: () => import('./views/SessionsView.vue') },
+        { path: 'gateway/ports', name: 'gateway-ports', component: () => import('./views/GatewayPortsView.vue') },
+        { path: 'gateway/dns', name: 'gateway-dns', component: () => import('./views/DnsView.vue') },
+
+        // 用户：会话 / IP 身份
+        { path: 'users', redirect: '/users/sessions' },
+        { path: 'users/sessions', name: 'users-sessions', component: () => import('./views/SessionsView.vue') },
+        { path: 'users/identities', name: 'users-identities', component: () => import('./views/IpIdentitiesView.vue') },
+
+        // 设置：常规安全 / 插件 / 日志 / 关于
         { path: 'settings', name: 'settings', component: () => import('./views/SettingsView.vue') },
-        { path: 'about', name: 'about', component: () => import('./views/AboutView.vue') },
+        { path: 'settings/plugins', name: 'settings-plugins', component: () => import('./views/PluginsView.vue') },
+        { path: 'settings/logs', name: 'settings-logs', component: () => import('./views/LogsView.vue') },
+        { path: 'settings/about', name: 'settings-about', component: () => import('./views/AboutView.vue') },
+
+        // 旧地址永久迁移，避免书签失效
+        { path: 'dns', redirect: '/gateway/dns' },
+        { path: 'sessions', redirect: '/users/sessions' },
+        { path: 'ip-identities', redirect: '/users/identities' },
+        { path: 'plugins', redirect: '/settings/plugins' },
+        { path: 'about', redirect: '/settings/about' },
       ],
     },
     { path: '/:pathMatch(.*)*', redirect: '/' },

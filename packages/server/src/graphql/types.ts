@@ -75,6 +75,8 @@ export class AuditLogModel {
   @Field(() => String, { nullable: true }) target?: string | null;
   @Field() operator!: string;
   @Field(() => String, { nullable: true }) sourceIp?: string | null;
+  /** 来源 IP 归属（国家/省/市），查不到为空串 */
+  @Field() geo!: string;
   @Field() detail!: string;
   @Field(() => Date) createdAt!: Date;
 }
@@ -162,6 +164,7 @@ export class ConfigModel {
   @Field(() => Int) consolePort!: number;
   @Field() defaultProxy!: boolean;
   @Field() theme!: string;
+  @Field(() => Int) minErrorSamples!: number;
 }
 
 @ObjectType('StatsBucket')
@@ -359,6 +362,8 @@ export class UpdateConfigInput {
   @Field(() => String, { nullable: true }) upstreamBase?: string;
   @Field(() => Int, { nullable: true }) loginExpiredStatus?: number;
   @Field(() => String, { nullable: true }) loginExpiredMessage?: string;
+  /** 错误率样本阈值（1..100000） */
+  @Field(() => Int, { nullable: true }) minErrorSamples?: number;
 }
 
 /** 规则最近一次 JSON 响应样例（改写工具入参来源） */
@@ -399,4 +404,23 @@ export class JsonStepInput {
   /** literal=按字面量字符串写入｜type-preserve=按样例原类型转换 */
   @Field(() => String, { nullable: true, defaultValue: 'literal' }) valueMode?: string;
   @Field(() => String, { nullable: true }) value?: string;
+}
+
+/* ------------------------------ 控制台日志 ------------------------------ */
+
+@ObjectType('ConsoleLog')
+export class ConsoleLogModel {
+  @Field(() => Int) seq!: number;
+  @Field(() => Date) ts!: Date;
+  /** debug | log | info | warn | error */
+  @Field() level!: string;
+  @Field() text!: string;
+}
+
+@ObjectType('ConsoleLogPage')
+export class ConsoleLogPageModel {
+  @Field(() => [ConsoleLogModel]) items!: ConsoleLogModel[];
+  @Field(() => Int) total!: number;
+  /** 当前缓冲里最大的序号，前端可据此增量拉取 */
+  @Field(() => Int) lastSeq!: number;
 }

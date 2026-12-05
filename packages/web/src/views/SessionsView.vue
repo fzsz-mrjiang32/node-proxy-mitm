@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Refresh } from '@element-plus/icons-vue';
 import PageHeader from '../components/PageHeader.vue';
+import SectionTabs from '../components/SectionTabs.vue';
 import { copyText, gql } from '../api';
 import { t } from '../i18n';
 import { useIsMobile } from '../composables/useMedia';
@@ -212,6 +213,11 @@ async function exportSelected(): Promise<void> {
   }
 }
 
+const USERS_TABS = [
+  { to: '/users/sessions', key: 'nav.usersSessions' },
+  { to: '/users/identities', key: 'nav.usersIdentities' },
+];
+
 onMounted(load);
 </script>
 
@@ -226,6 +232,8 @@ onMounted(load);
         </button>
       </template>
     </PageHeader>
+
+    <SectionTabs :items="USERS_TABS" />
 
     <!-- 批量工具条 -->
     <div class="card batch-card">

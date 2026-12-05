@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import PageHeader from '../components/PageHeader.vue';
+import SectionTabs from '../components/SectionTabs.vue';
 import { authFetch, gql } from '../api';
 import { locale, setLocale, t, type Locale } from '../i18n';
 import { ACCENTS, useThemeStore } from '../stores/theme';
@@ -32,7 +33,7 @@ const auditTotal = ref(0);
 async function loadAudit(): Promise<void> {
   try {
     const data = await gql<{ auditLogs: { items: AuditLog[]; total: number } }>(
-      `query Audit($limit: Int) { auditLogs(limit: $limit) { total items { id action target operator sourceIp detail createdAt } } }`,
+      `query Audit($limit: Int) { auditLogs(limit: $limit) { total items { id action target operator sourceIp geo detail createdAt } } }`,
       { limit: 100 },
     );
     auditLogs.value = data.auditLogs.items;
@@ -129,6 +130,8 @@ const form = reactive({
   consoleEnabled: true,
   // 运行时
   defaultProxy: true,
+  /** 错误率可信所需的最小样本数 */
+  minErrorSamples: 20,
 });
 
 const processSaving = ref(false);
@@ -176,12 +179,14 @@ async function load(): Promise<void> {
         consolePort: number;
         consoleEnabled: boolean;
         defaultProxy: boolean;
+        minErrorSamples: number;
       };
-    }>(`query { config { consolePath consolePort consoleEnabled defaultProxy } }`);
+    }>(`query { config { consolePath consolePort consoleEnabled defaultProxy minErrorSamples } }`);
     form.consolePath = data.config.consolePath;
     form.consolePort = data.config.consolePort;
     form.consoleEnabled = data.config.consoleEnabled;
     form.defaultProxy = data.config.defaultProxy;
+    form.minErrorSamples = data.config.minErrorSamples ?? 20;
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
   } finally {
@@ -219,6 +224,24 @@ async function saveRuntime(): Promise<void> {
     await gql<{ saveRuntimeConfig: string }>(`mutation($d: Boolean) { saveRuntimeConfig(defaultProxy: $d) }`, {
       d: form.defaultProxy,
     });
+    ElMessage.success(t('common.saved'));
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  }
+}
+
+/** 错误率样本阈值：低于该值时概览显示「样本不足」，不再硬算百分比 */
+async function saveSampleThreshold(): Promise<void> {
+  const n = Math.round(Number(form.minErrorSamples));
+  if (!Number.isFinite(n) || n < 1) {
+    ElMessage.warning(t('settingsExtra.sampleInvalid'));
+    return;
+  }
+  try {
+    await gql(
+      `mutation($input: UpdateConfigInput!) { updateConfig(input: $input) { minErrorSamples } }`,
+      { input: { minErrorSamples: n } },
+    );
     ElMessage.success(t('common.saved'));
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
@@ -269,6 +292,13 @@ async function otaUpdate(): Promise<void> {
 
 const activeAccent = computed(() => theme.accentColor);
 
+const SETTINGS_TABS = [
+  { to: '/settings', key: 'nav.settings' },
+  { to: '/settings/plugins', key: 'nav.plugins' },
+  { to: '/settings/logs', key: 'nav.logs' },
+  { to: '/settings/about', key: 'nav.about' },
+];
+
 onMounted(() => {
   void load();
   void loadHealth();
@@ -283,6 +313,8 @@ onUnmounted(() => window.clearInterval(healthTimer));
         <span v-if="loading" class="mono muted">{{ t('common.loading') }}</span>
       </template>
     </PageHeader>
+
+    <SectionTabs :items="SETTINGS_TABS" />
 
     <div class="layout">
       <!-- 分类：桌面左侧固定，移动端横向 chip -->
@@ -441,6 +473,21 @@ onUnmounted(() => window.clearInterval(healthTimer));
             </div>
             <div class="row-item">
               <div class="row-main">
+                <div class="row-label">{{ t('settingsExtra.minErrorSamples') }}</div>
+                <div class="row-hint">{{ t('settingsExtra.minErrorSamplesHint') }}</div>
+              </div>
+              <div class="ctl ctl--sm">
+                <el-input-number
+                  v-model="form.minErrorSamples"
+                  :min="1"
+                  :max="100000"
+                  controls-position="right"
+                  @change="saveSampleThreshold"
+                />
+              </div>
+            </div>
+            <div class="row-item">
+              <div class="row-main">
                 <div class="row-label">{{ t('settings.currentOrigin') }}</div>
                 <div class="row-hint">{{ isHttps ? t('settings.tlsOn') : t('settings.tlsOff') }}</div>
               </div>
@@ -533,7 +580,12 @@ onUnmounted(() => window.clearInterval(healthTimer));
               <el-table-column :label="t('audit.action')" min-width="150" prop="action" />
               <el-table-column :label="t('audit.target')" min-width="140" prop="target" />
               <el-table-column :label="t('audit.operator')" min-width="110" prop="operator" />
-              <el-table-column :label="t('audit.ip')" min-width="120" prop="sourceIp" />
+              <el-table-column :label="t('audit.ip')" min-width="130">
+                <template #default="{ row }"><span class="mono small">{{ row.sourceIp || '—' }}</span></template>
+              </el-table-column>
+              <el-table-column :label="t('audit.geo')" min-width="130">
+                <template #default="{ row }"><span class="small muted">{{ row.geo || '—' }}</span></template>
+              </el-table-column>
               <el-table-column :label="t('audit.detail')" min-width="200">
                 <template #default="{ row }"><span class="mono small ellipsis" :title="row.detail">{{ row.detail }}</span></template>
               </el-table-column>
@@ -546,7 +598,7 @@ onUnmounted(() => window.clearInterval(healthTimer));
         <section v-show="cat === 'about'" class="pane">
           <h2 class="pane-title">{{ t('settingsExtra.catAbout') }}</h2>
           <div class="about-link">
-            <router-link class="btn btn--primary" :to="{ name: 'about' }">{{ t('settingsExtra.openAbout') }}</router-link>
+            <router-link class="btn btn--primary" :to="{ name: 'settings-about' }">{{ t('settingsExtra.openAbout') }}</router-link>
           </div>
           <div class="group">
             <div class="row-item">

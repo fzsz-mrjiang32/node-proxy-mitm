@@ -398,6 +398,20 @@
   font-size: 12.5px;
   background: transparent;
 }
+/* 固定列（操作列）必须有实心底：全局表格透明后，横向滚动时
+   操作列会与左侧数据重叠透字（网关 TLS 页最先暴露） */
+.el-table .el-table-fixed-column--left,
+.el-table .el-table-fixed-column--right {
+  background: var(--surface);
+}
+.el-table tr:hover .el-table-fixed-column--left,
+.el-table tr:hover .el-table-fixed-column--right {
+  background: var(--el-table-row-hover-bg-color);
+}
+html.dark .el-table .el-table-fixed-column--left,
+html.dark .el-table .el-table-fixed-column--right {
+  background: var(--surface);
+}
 .el-table th.el-table__cell {
   background: transparent;
   padding: 8px 0;

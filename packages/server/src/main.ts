@@ -17,6 +17,7 @@ import { normalizeConsolePath } from './config/app-config.service';
 import { ListenerManager } from './gateway/listener.manager';
 import { AcmeService } from './gateway/acme.service';
 import { TlsService } from './gateway/tls.service';
+import { installLogCapture } from './common/log-buffer';
 
 /** 控制台构建产物可能出现的几种位置 */
 function resolveWebDist(): string | null {
@@ -36,6 +37,8 @@ function captureRawBody(req: Request, _res: Response, buf: Buffer): void {
 }
 
 async function bootstrap(): Promise<void> {
+  // 最早安装：Nest 启动日志、端口绑定失败等信息都要能在「设置 → 日志」里看到
+  installLogCapture();
   const logger = new Logger('Bootstrap');
   const limit = process.env.BODY_LIMIT ?? '2mb';
   const port = Number(process.env.PORT ?? process.env.HTTP_PORT ?? 8080);

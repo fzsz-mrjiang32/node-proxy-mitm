@@ -89,7 +89,8 @@ export class RulesService {
   }
 
   async remove(id: string): Promise<boolean> {
-    await this.prisma.rule.delete({ where: { id } });
+    // 幂等删除：规则已不存在时也返回成功，避免因为另一个标签页先删了而报错
+    await this.prisma.rule.deleteMany({ where: { id } });
     this.invalidate();
     return true;
   }

@@ -1,16 +1,17 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { Refresh } from '@element-plus/icons-vue';
+import { ElMessage, ElMessageBox } from 'element-plus';
 import PageHeader from '../components/PageHeader.vue';
 import TrafficDrawer from '../components/TrafficDrawer.vue';
-import { gql } from '../api';
+import { banIp, gql, unbanIp } from '../api';
 import { t } from '../i18n';
 import { useIsMobile } from '../composables/useMedia';
 import { formatBytes, formatMs, formatTime } from '../utils/time';
 import type { TrafficFilter, TrafficRow } from '../types';
 
 /** 每次拉取 100 条；「加载更多」按 offset 累加（不做无限滚动，避免和下拉刷新打架） */
-const PAGE_SIZE = 100;
+const PAGE_SIZE = 60;
 
 const rows = ref<TrafficRow[]>([]);
 /** 上一次列表对应的服务端总数（判断「有没有新流量」的基准） */
@@ -67,6 +68,61 @@ function applyRange(key: string): void {
   void load(true);
 }
 
+/* ------------------------------ IP 封禁 ------------------------------ */
+/** 已封禁 IP 集合（进入页面时拉一次；封/解封后本地同步维护） */
+const bannedSet = ref<Set<string>>(new Set());
+/** 本机地址：封禁等于把自己锁死，按钮直接禁用（服务端仍会二次拦截） */
+const localIps = ref<string[]>([]);
+const busyIp = ref('');
+
+async function loadBanState(): Promise<void> {
+  try {
+    const data = await gql<{ bannedIps: Array<{ ip: string }>; localMachineIps: string[] }>(
+      `query { bannedIps { ip } localMachineIps }`,
+    );
+    bannedSet.value = new Set(data.bannedIps.map((r) => r.ip));
+    localIps.value = data.localMachineIps ?? [];
+  } catch {
+    /* 封禁状态拉取失败不阻塞列表：按钮按未封禁展示，点了服务端会兜底 */
+  }
+}
+
+function isLocalIp(ip: string): boolean {
+  return localIps.value.includes(ip);
+}
+
+/** 流量页一键封禁 / 解封：确认后调 mutation，成功即更新本地集合 */
+async function toggleBan(ip: string): Promise<void> {
+  if (!ip) return;
+  if (isLocalIp(ip)) {
+    ElMessage.warning(t('traffic.banLocal'));
+    return;
+  }
+  const banned = bannedSet.value.has(ip);
+  busyIp.value = ip;
+  try {
+    if (banned) {
+      await ElMessageBox.confirm(t('traffic.unbanConfirm', { ip }), t('traffic.banIpTitle'), { type: 'warning' });
+      busyIp.value = ip;
+      await unbanIp(ip);
+      bannedSet.value.delete(ip);
+      ElMessage.success(t('traffic.unbanDone'));
+    } else {
+      await ElMessageBox.confirm(t('traffic.banConfirm', { ip }), t('traffic.banIpTitle'), { type: 'warning' });
+      busyIp.value = ip;
+      await banIp(ip, t('traffic.banReason'));
+      bannedSet.value.add(ip);
+      ElMessage.success(t('traffic.banDone', { ip }));
+    }
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close' && e instanceof Error) {
+      ElMessage.error(e.message);
+    }
+  } finally {
+    busyIp.value = '';
+  }
+}
+
 const drawerOpen = ref(false);
 const current = ref<TrafficRow | null>(null);
 
@@ -86,7 +142,7 @@ const LIST_QUERY = `query Traffic($filter: TrafficFilterInput) {
     total
     hasMore
     items {
-      id ts method path query reqHeaders reqBody status respHeaders respBody
+      id ts method path query status
       durationMs matchedRuleId upstreamUrl contentType bodyIsBinary
       timingRuleMs timingUpstreamMs timingBodyMs reqSize respSize errorType errorMessage
       clientIp clientIpGeo upstreamIp upstreamPort httpVersion tlsVersion
@@ -225,12 +281,36 @@ function clock(iso: string): string {
 
 const totalLabel = computed(() => t('traffic.count', { n: knownTotal.value }));
 
+/* ------------------------------- 滑动加载 ------------------------------- */
+const sentinel = ref<HTMLElement | null>(null);
+let io: IntersectionObserver | null = null;
+
+function observeSentinel(): void {
+  io?.disconnect();
+  if (!sentinel.value) return;
+  io = new IntersectionObserver(
+    (entries) => {
+      if (!entries[0]?.isIntersecting) return;
+      if (hasMore.value && !loadingMore.value && !loading.value) void load(false);
+    },
+    { rootMargin: '240px 0px' },
+  );
+  io.observe(sentinel.value);
+}
+
+watch(sentinel, () => observeSentinel());
+
 let timer: number | undefined;
 onMounted(async () => {
+  void loadBanState();
   await load(true);
+  observeSentinel();
   timer = window.setInterval(() => void probe(), 10000);
 });
-onUnmounted(() => window.clearInterval(timer));
+onUnmounted(() => {
+  window.clearInterval(timer);
+  io?.disconnect();
+});
 </script>
 
 <template>
@@ -369,6 +449,18 @@ onUnmounted(() => window.clearInterval(timer));
           <template #default="{ row }">
             <span class="mono">{{ row.clientIp || t('common.none') }}</span>
             <span v-if="row.clientIpGeo" class="geo muted">{{ row.clientIpGeo }}</span>
+            <el-button
+              v-if="row.clientIp && !isLocalIp(row.clientIp)"
+              link
+              size="small"
+              :type="bannedSet.has(row.clientIp) ? 'warning' : 'danger'"
+              :loading="busyIp === row.clientIp"
+              class="ip-ban-btn"
+              @click.stop="toggleBan(row.clientIp)"
+            >
+              {{ bannedSet.has(row.clientIp) ? t('traffic.unbanIp') : t('traffic.banIp') }}
+            </el-button>
+            <span v-else-if="row.clientIp" class="geo muted">{{ t('traffic.banLocal') }}</span>
           </template>
         </el-table-column>
         <el-table-column :label="t('traffic.path')" min-width="180">
@@ -413,22 +505,30 @@ onUnmounted(() => window.clearInterval(timer));
           <span class="pill" :class="statusClass(row.status)">{{ row.status }}</span>
         </div>
         <div class="t-line2">
-          <span class="mono ellipsis">
+          <span class="mono ellipsis t-who">
             {{ row.userName || t('common.none') }} · {{ row.siteName || t('traffic.defaultSite') }} ·
-            {{ row.clientIp || t('common.none') }} ·
+            {{ row.clientIp || t('common.none') }}
           </span>
-          <span class="mono" :class="durationClass(row.durationMs)">{{ formatMs(row.durationMs) }}</span>
-          <span class="mono muted"> · {{ formatBytes(row.respSize) }}</span>
-          <span class="grow"></span>
-          <span class="mono muted">{{ clock(row.ts) }}</span>
+          <button
+            v-if="row.clientIp && !isLocalIp(row.clientIp)"
+            class="ip-ban-chip"
+            :class="{ banned: bannedSet.has(row.clientIp) }"
+            @click.stop="toggleBan(row.clientIp)"
+          >
+            {{ bannedSet.has(row.clientIp) ? t('traffic.unbanIp') : t('traffic.banIp') }}
+          </button>
+          <span class="t-metrics">
+            <span class="mono" :class="durationClass(row.durationMs)">{{ formatMs(row.durationMs) }}</span>
+            <span class="mono muted">{{ formatBytes(row.respSize) }}</span>
+            <span class="mono muted t-clock">{{ clock(row.ts) }}</span>
+          </span>
         </div>
       </div>
     </div>
 
-    <div class="load-more">
-      <button v-if="hasMore" class="btn" :disabled="loadingMore" @click="load(false)">
-        {{ loadingMore ? t('common.loading') : t('traffic.loadMore') }}
-      </button>
+    <div ref="sentinel" class="load-more">
+      <span v-if="loadingMore" class="mono muted">{{ t('common.loading') }}</span>
+      <span v-else-if="hasMore" class="mono muted">{{ t('traffic.scrollMore') }}</span>
       <span v-else-if="rows.length > 0" class="mono muted">{{ t('traffic.noMore') }}</span>
     </div>
 
@@ -573,21 +673,30 @@ onUnmounted(() => window.clearInterval(timer));
 .t-line2 {
   display: flex;
   align-items: center;
-  gap: 0;
+  gap: 10px;
   margin-top: 7px;
   font-size: 11.5px;
   color: var(--ink-2);
   min-width: 0;
   overflow: hidden;
 }
-/* 第一段（用户·站点·IP）可收缩省略，其余时长/大小/时间保持完整 */
-.t-line2 > .ellipsis {
+/* 第一段（用户·站点·IP）可收缩省略 */
+.t-who {
   flex: 1 1 auto;
   min-width: 0;
 }
-.t-line2 > span:not(.ellipsis):not(.grow) {
-  flex: 0 0 auto;
+/* 时长 / 大小 / 时间三块用独立间距，避免出现「67.6KB08:52:40」粘连 */
+.t-metrics {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
   white-space: nowrap;
+}
+.t-clock {
+  padding-left: 2px;
+  border-left: 1px solid var(--line);
+  padding-left: 10px;
 }
 
 .pull {
@@ -637,5 +746,26 @@ onUnmounted(() => window.clearInterval(timer));
   display: block;
   font-size: 10.5px;
   margin-top: 2px;
+}
+
+.ip-ban-btn {
+  margin-left: 6px;
+  font-size: 11px;
+}
+.ip-ban-chip {
+  flex: none;
+  appearance: none;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--danger, #dc2626);
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ip-ban-chip.banned {
+  color: var(--warn, #d97706);
+  border-color: currentColor;
 }
 </style>

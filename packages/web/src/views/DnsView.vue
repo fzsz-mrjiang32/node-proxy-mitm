@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Cloudy, Plus, Refresh } from '@element-plus/icons-vue';
 import PageHeader from '../components/PageHeader.vue';
+import SectionTabs from '../components/SectionTabs.vue';
 import { deleteDnsRecord, fetchDnsRecords, fetchDnsZones, gql, upsertDnsRecord } from '../api';
 import { t } from '../i18n';
 import { useMediaQuery } from '../composables/useMedia';
@@ -31,6 +32,12 @@ const TTL_OPTIONS: Array<{ value: number; labelKey: string }> = [
   { value: 300, labelKey: 'dns.ttl300' },
   { value: 3600, labelKey: 'dns.ttl3600' },
   { value: 86400, labelKey: 'dns.ttl86400' },
+];
+
+const GATEWAY_TABS = [
+  { to: '/gateway', key: 'nav.gatewaySites' },
+  { to: '/gateway/ports', key: 'nav.gatewayPorts' },
+  { to: '/gateway/dns', key: 'nav.gatewayDns' },
 ];
 
 const currentAccount = computed(() => accounts.value.find((a) => a.id === accountId.value) ?? null);
@@ -244,6 +251,8 @@ onMounted(async () => {
         </button>
       </template>
     </PageHeader>
+
+    <SectionTabs :items="GATEWAY_TABS" />
 
     <!-- 账号 / Zone 联动 -->
     <div class="selector">

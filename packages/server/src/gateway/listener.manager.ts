@@ -14,6 +14,10 @@ export interface PortStatus {
   console: boolean;
   listening: boolean;
   error?: string;
+  /** 是否由「端口管理」显式声明（用于前端区分站点端口 / 手工端口） */
+  declared?: boolean;
+  /** 手工端口的备注 */
+  note?: string | null;
 }
 
 export interface ListenerWiring {
@@ -201,7 +205,15 @@ export class ListenerManager implements OnModuleDestroy {
         this.logger.error(`监听 ${port} 失败: ${status.error}`);
         done();
       });
-      server.listen(port, '0.0.0.0');
+      try {
+        server.listen(port, '0.0.0.0');
+      } catch (e) {
+        // 非法端口（NaN / 越界）会同步抛错，必须吞掉：一个端口配置错了不能拖垮整个进程
+        status.listening = false;
+        status.error = e instanceof Error ? e.message : String(e);
+        this.logger.error(`监听 ${port} 失败: ${status.error}`);
+        done();
+      }
     });
 
     if (status.listening) this.servers.set(port, server);
@@ -294,6 +306,13 @@ export class ListenerManager implements OnModuleDestroy {
     const w = this.wiring;
     if (!w) return;
 
+    // 端口管理里手工声明的监听端口（没有站点也要占住端口）
+    const extraRows = await this.prisma.gatewayPort.findMany({ where: { enabled: true } });
+    const extraTls = new Map<number, boolean>();
+    for (const row of extraRows) {
+      if (Number.isInteger(row.port) && row.port > 0 && row.port < 65536) extraTls.set(row.port, row.tls);
+    }
+
     const byPortRaw = await this.sites.bindingsByPort();
     const byPort = new Map<number, Site[]>();
     const tlsPorts = new Set<number>();
@@ -306,7 +325,7 @@ export class ListenerManager implements OnModuleDestroy {
     }
     this.warnHttp2Unsupported(byPort);
 
-    const desired = new Set<number>([w.mainPort, ...byPort.keys()]);
+    const desired = new Set<number>([w.mainPort, ...byPort.keys(), ...extraTls.keys()]);
     if (w.httpsPort && w.httpsPort > 0) desired.add(w.httpsPort);
     if (w.consolePort > 0 && w.consoleEnabled) desired.add(w.consolePort);
     if (!w.consoleEnabled && w.consolePort > 0 && w.consolePort !== w.mainPort) desired.delete(w.consolePort);
@@ -321,7 +340,7 @@ export class ListenerManager implements OnModuleDestroy {
 
     for (const port of [...desired].sort((a, b) => a - b)) {
       const consoleOnly = w.consolePort > 0 && port === w.consolePort && port !== w.mainPort;
-      const wantTls = tlsPorts.has(port) || w.httpsPort === port;
+      const wantTls = tlsPorts.has(port) || w.httpsPort === port || extraTls.get(port) === true;
       // 协议模式从 http 改成 https（或反之）时，端口必须重开才能换 server 类型
       const existing = this.statuses.get(port);
       if (existing?.listening && existing.tls !== wantTls) {
@@ -335,6 +354,8 @@ export class ListenerManager implements OnModuleDestroy {
     for (const [port, status] of this.statuses) {
       status.sites = byPort.get(port)?.length ?? 0;
       status.console = port === w.mainPort || port === w.consolePort;
+      status.declared = extraTls.has(port);
+      status.note = extraRows.find((r) => r.port === port)?.note ?? null;
     }
   }
 

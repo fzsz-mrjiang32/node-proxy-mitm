@@ -4,7 +4,8 @@ import { onMounted, onUnmounted, ref, type Ref } from 'vue';
  * 响应式断点：用 matchMedia 监听，避免 resize 事件在滚动时反复触发。
  */
 export function useMediaQuery(query: string): Ref<boolean> {
-  const matches = ref(false);
+  // 首帧就给出真实值：工具栏/编辑器若等到 onMounted 才切换，会先加载桌面组件再闪回
+  const matches = ref(typeof window !== 'undefined' ? window.matchMedia(query).matches : false);
   let mql: MediaQueryList | null = null;
 
   const update = (e: MediaQueryList | MediaQueryListEvent): void => {

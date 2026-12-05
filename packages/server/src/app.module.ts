@@ -26,6 +26,7 @@ import { SessionsResolver } from './graphql/sessions.resolver';
 import { ConfigResolver } from './graphql/config.resolver';
 import { RuleGroupResolver } from './graphql/rule-group.resolver';
 import { AuditResolver } from './graphql/audit.resolver';
+import { LogResolver } from './graphql/log.resolver';
 import { KickResolver } from './graphql/kick.resolver';
 import { WafResolver } from './graphql/waf.resolver';
 import { IpIdentityResolver } from './graphql/ip-identity.resolver';
@@ -106,6 +107,7 @@ const CONSOLE_PATH = normalizeConsolePath(process.env.CONSOLE_PATH);
     ConfigResolver,
     RuleGroupResolver,
     AuditResolver,
+    LogResolver,
     KickResolver,
     // WAF 预设组：把预设展开成普通 block 规则，规则页可继续微调
     WafResolver,

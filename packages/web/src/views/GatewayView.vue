@@ -4,10 +4,11 @@ import { useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Plus, Refresh } from '@element-plus/icons-vue';
 import PageHeader from '../components/PageHeader.vue';
+import SectionTabs from '../components/SectionTabs.vue';
 import { gql } from '../api';
 import { t } from '../i18n';
 import { useIsMobile } from '../composables/useMedia';
-import type { CertificateRow, DnsAccount, IdentityModule, PortStatus, Site } from '../types';
+import type { CertificateDetail, CertificateRow, DnsAccount, IdentityModule, PortStatus, Site } from '../types';
 
 const router = useRouter();
 const isMobile = useIsMobile();
@@ -273,6 +274,29 @@ async function runQuick(): Promise<void> {
 /* ---------------- 证书 ---------------- */
 
 const certDialog = ref(false);
+const certDetailOpen = ref(false);
+const certDetail = ref<CertificateDetail | null>(null);
+const certDetailLoading = ref(false);
+
+async function openCertDetail(c: CertificateRow): Promise<void> {
+  certDetailOpen.value = true;
+  certDetailLoading.value = true;
+  certDetail.value = null;
+  try {
+    const d = await gql<{ certificateDetail: CertificateDetail }>(
+      `query($id: ID!) { certificateDetail(id: $id) { id domain altNames provider challenge status keyType autoRenew
+        hasKey expiresAt daysLeft lastError subject issuer serialNumber signatureAlgorithm
+        validFrom validTo subjectAltNames publicKey chainCount } }`,
+      { id: c.id },
+    );
+    certDetail.value = d.certificateDetail;
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+    certDetailOpen.value = false;
+  } finally {
+    certDetailLoading.value = false;
+  }
+}
 const certMode = ref<'acme' | 'self' | 'upload'>('acme');
 const certForm = reactive({
   domain: '',
@@ -589,6 +613,12 @@ async function loadAll(): Promise<void> {
 
 onMounted(loadAll);
 
+const GATEWAY_TABS = [
+  { to: '/gateway', key: 'nav.gatewaySites' },
+  { to: '/gateway/ports', key: 'nav.gatewayPorts' },
+  { to: '/gateway/dns', key: 'nav.gatewayDns' },
+];
+
 const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "Let's Encrypt" : p === 'selfsigned' ? 'Self-signed' : 'Manual'));
 </script>
 
@@ -597,6 +627,8 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
     <PageHeader :title="t('gateway.title')" :subtitle="t('gateway.subtitle')">
       <el-button :icon="Refresh" :loading="loading" @click="loadAll">{{ t('common.refresh') }}</el-button>
     </PageHeader>
+
+    <SectionTabs :items="GATEWAY_TABS" />
 
     <!-- 端口状态 -->
     <div class="ports">
@@ -722,8 +754,9 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
                 <span v-else :class="{ warn: row.daysLeft < 20 }">{{ t('gateway.certDaysLeft').replace('{n}', String(row.daysLeft)) }}</span>
               </template>
             </el-table-column>
-            <el-table-column :label="t('common.actions')" width="170" fixed="right">
+            <el-table-column :label="t('common.actions')" width="210" fixed="right">
               <template #default="{ row }">
+                <el-button link type="primary" @click="openCertDetail(row)">{{ t('gateway.certDetail') }}</el-button>
                 <el-button v-if="row.provider === 'letsencrypt'" link type="primary" :loading="busy === row.id" @click="issueCert(row)">
                   {{ t('gateway.certIssue') }}
                 </el-button>
@@ -1027,6 +1060,29 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
         <el-button @click="certDialog = false">{{ t('common.cancel') }}</el-button>
         <el-button type="primary" :loading="saving" @click="submitCert">{{ t('common.save') }}</el-button>
       </template>
+    </el-dialog>
+
+    <!-- ============ 证书详情弹窗 ============ -->
+    <el-dialog v-model="certDetailOpen" class="site-dialog" :title="certDetail?.domain || t('gateway.certDetail')" :width="isMobile ? '96%' : '620px'" append-to-body>
+      <div v-loading="certDetailLoading" class="cert-detail">
+        <template v-if="certDetail">
+          <div v-if="certDetail.status === 'error' && certDetail.lastError" class="cert-err">{{ certDetail.lastError }}</div>
+          <div class="cert-grid">
+            <div class="cert-kv"><span class="k">{{ t('gateway.certSubject') }}</span><span class="v mono">{{ certDetail.subject || '—' }}</span></div>
+            <div class="cert-kv"><span class="k">{{ t('gateway.certIssuer') }}</span><span class="v">{{ certDetail.issuer || '—' }}</span></div>
+            <div class="cert-kv"><span class="k">{{ t('gateway.certSerial') }}</span><span class="v mono">{{ certDetail.serialNumber || '—' }}</span></div>
+            <div class="cert-kv"><span class="k">{{ t('gateway.certSignature') }}</span><span class="v">{{ certDetail.signatureAlgorithm || '—' }}</span></div>
+            <div class="cert-kv"><span class="k">{{ t('gateway.certValidFrom') }}</span><span class="v mono">{{ certDetail.validFrom ? new Date(certDetail.validFrom).toLocaleString() : '—' }}</span></div>
+            <div class="cert-kv"><span class="k">{{ t('gateway.certValidTo') }}</span><span class="v mono">{{ certDetail.validTo ? new Date(certDetail.validTo).toLocaleString() : (certDetail.expiresAt ? new Date(certDetail.expiresAt).toLocaleString() : '—') }}</span></div>
+            <div class="cert-kv"><span class="k">{{ t('gateway.certSan') }}</span><span class="v mono">{{ certDetail.subjectAltNames || certDetail.altNames || '—' }}</span></div>
+            <div class="cert-kv"><span class="k">{{ t('gateway.certKey') }}</span><span class="v">{{ certDetail.publicKey || certDetail.keyType }}</span></div>
+            <div class="cert-kv"><span class="k">{{ t('gateway.certChallenge') }}</span><span class="v">{{ certDetail.challenge === 'dns-01' ? 'DNS-01' : 'HTTP-01' }}</span></div>
+            <div class="cert-kv"><span class="k">{{ t('gateway.certChain') }}</span><span class="v">{{ certDetail.chainCount }} {{ t('gateway.certChainUnit') }}</span></div>
+            <div class="cert-kv"><span class="k">{{ t('gateway.certAutoRenew') }}</span><span class="v">{{ certDetail.autoRenew ? t('common.yes') : t('common.no') }}</span></div>
+            <div class="cert-kv"><span class="k">{{ t('gateway.certHasPrivateKey') }}</span><span class="v">{{ certDetail.hasKey ? t('common.yes') : t('common.no') }}</span></div>
+          </div>
+        </template>
+      </div>
     </el-dialog>
 
     <!-- ============ DNS 账号弹窗 ============ -->
@@ -1448,5 +1504,46 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
     min-width: calc(50% - 5px);
     flex: 1 1 calc(50% - 5px);
   }
+}
+
+.cert-detail {
+  min-height: 120px;
+}
+.cert-err {
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--danger-soft, rgba(220, 38, 38, 0.08));
+  color: var(--danger, #b91c1c);
+  font-size: 12.5px;
+  word-break: break-all;
+}
+.cert-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0;
+}
+.cert-kv {
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line-soft);
+  min-width: 0;
+}
+.cert-kv:last-child {
+  border-bottom: 0;
+}
+.cert-kv .k {
+  flex: none;
+  width: 92px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.cert-kv .v {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  word-break: break-all;
 }
 </style>

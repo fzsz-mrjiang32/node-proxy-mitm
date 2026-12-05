@@ -1,11 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <defs>
-    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#2f5cf6"/>
-      <stop offset="100%" stop-color="#0f9d6b"/>
-    </linearGradient>
-  </defs>
-  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#g)"/>
-  <path d="M18 38c-5 0-8-3-8-7s3-7 8-7c1-6 6-10 12-10 7 0 12 5 12 11 5 0 9 4 9 8s-4 8-9 8H18z" fill="#fff" opacity="0.95"/>
-  <path d="M22 34l5 5 9-11" fill="none" stroke="#0f9d6b" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+<!-- @license lucide-static v0.468.0 - ISC（Lucide 官方 waypoints 图标，仅将描边改为品牌色） -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#2f5cf6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="4.5" r="2.5" />
+  <path d="m10.2 6.3-3.9 3.9" />
+  <circle cx="4.5" cy="12" r="2.5" />
+  <path d="M7 12h10" />
+  <circle cx="19.5" cy="12" r="2.5" />
+  <path d="m13.8 17.7 3.9-3.9" />
+  <circle cx="12" cy="19.5" r="2.5" />
 </svg>

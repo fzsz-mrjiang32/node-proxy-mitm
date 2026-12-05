@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import type { BannedIp } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { isLocalMachineIp, normalizeIp } from '../common/local-ip';
 
 /** 整表快照缓存 TTL：与设备封禁同档 */
 const CACHE_TTL_MS = 1_500;
@@ -57,8 +58,16 @@ export class BannedIpService {
   }
 
   async ban(ip: string, reason?: string, expiresAt?: Date | null): Promise<BannedIp> {
-    const key = typeof ip === 'string' ? ip.trim().replace(/^::ffff:/i, '') : '';
+    const key = normalizeIp(ip);
     if (!key) throw new BadRequestException({ status: 400, msg: 'ip 不能为空', data: null });
+    // 硬性保护：本机地址一律不允许封禁，否则控制台会把自己锁死
+    if (isLocalMachineIp(key)) {
+      throw new BadRequestException({
+        status: 400,
+        msg: '这是本机 IP，封禁后你自己也会被挡在门外，已拒绝',
+        data: null,
+      });
+    }
     const row = await this.prisma.bannedIp.upsert({
       where: { ip: key },
       update: { reason: reason?.trim() || null, expiresAt: expiresAt ?? null },

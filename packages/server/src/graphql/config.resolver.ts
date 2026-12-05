@@ -27,6 +27,7 @@ export class ConfigResolver {
       consolePort: c.consolePort,
       defaultProxy: c.defaultProxy,
       theme: c.theme,
+      minErrorSamples: c.minErrorSamples,
     };
   }
 
@@ -36,6 +37,7 @@ export class ConfigResolver {
       upstreamBase: input.upstreamBase,
       loginExpiredStatus: input.loginExpiredStatus,
       loginExpiredMessage: input.loginExpiredMessage,
+      minErrorSamples: input.minErrorSamples,
     });
     return {
       upstreamBase: c.upstreamBase,
@@ -46,12 +48,14 @@ export class ConfigResolver {
       consolePort: c.consolePort,
       defaultProxy: c.defaultProxy,
       theme: c.theme,
+      minErrorSamples: c.minErrorSamples,
     };
   }
 
   @Query(() => StatsModel)
   async stats(@Args('range', { type: () => Int, nullable: true }) range?: number): Promise<StatsModel> {
-    const s = await this.trafficService.stats(range ?? 24);
+    const c = await this.appConfig.get();
+    const s = await this.trafficService.stats(range ?? 24, c.minErrorSamples);
     // 显式映射：Service 的返回结构不直接暴露给 GraphQL Schema，
     // 以后 Service 内部字段调整（例如新增内部诊断字段）不会破坏对外的 GraphQL 契约。
     return {

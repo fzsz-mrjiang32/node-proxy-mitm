@@ -9,3 +9,6 @@ packages/server/schema.gql.bak
 packages/web/dist/
 packages/server/prisma/data/
 packages/server/prisma/migrations/dev.db*
+project.b64
+.codebuddy/
+*.db-journal

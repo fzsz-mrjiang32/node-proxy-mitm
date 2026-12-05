@@ -34,7 +34,9 @@ const RULE_FIELDS = `id name enabled priority matchMethod matchPath action mockS
 const sites = ref<Array<{ id: string; name: string; listenPort: number }>>([]);
 const ruleGroups = ref<RuleGroup[]>([]);
 const userGroups = ref<UserGroup[]>([]);
-const selected = ref<Rule[]>([]);
+/** 批量模式：按下「多选」后每张卡片左侧出现复选框 */
+const batchMode = ref(false);
+const selectedIds = ref<string[]>([]);
 
 const form = reactive({
   name: '',
@@ -419,30 +421,69 @@ async function moveRule(i: number, dir: -1 | 1): Promise<void> {
 }
 
 /* ---------------------------- 批量操作 ---------------------------- */
-const selectedIds = computed(() => selected.value.map((r) => r.id));
+function toggleBatchMode(): void {
+  batchMode.value = !batchMode.value;
+  if (!batchMode.value) selectedIds.value = [];
+}
+
+function toggleSelect(id: string): void {
+  const i = selectedIds.value.indexOf(id);
+  if (i >= 0) selectedIds.value.splice(i, 1);
+  else selectedIds.value.push(id);
+}
+
+function onCardClick(rule: Rule): void {
+  if (batchMode.value) {
+    toggleSelect(rule.id);
+    return;
+  }
+  if (sortMode.value) return;
+  openEdit(rule);
+}
+
+function selectAll(): void {
+  selectedIds.value = selectedIds.value.length === rules.value.length ? [] : rules.value.map((r) => r.id);
+}
 
 function onGroupChange(g: string | null): void {
   if (g) void batch('moveRulesToGroup', { groupId: g });
 }
 
-function onSelectionChange(rows: Rule[]): void {
-  selected.value = rows;
-}
-
+/**
+ * 批量操作。
+ *
+ * 每个 mutation 的参数签名不同（GraphQL 会校验「未知参数」），
+ * 因此必须按 action 生成各自的 document，不能把所有变量都塞进去——
+ * 之前统一塞 enabled/start/step/groupId，导致批量删除直接报
+ * 「Unknown argument ...」而整批失败。
+ */
 async function batch(action: string, extra: Record<string, unknown> = {}): Promise<void> {
   if (selectedIds.value.length === 0) {
     ElMessage.warning(t('batch.selectFirst'));
     return;
   }
+  const ids = [...selectedIds.value];
+  let query = '';
+  let vars: Record<string, unknown> = { ids };
+  if (action === 'batchToggleRules') {
+    query = `mutation($ids: [ID!]!, $enabled: Boolean!) { result: batchToggleRules(ids: $ids, enabled: $enabled) { count } }`;
+    vars = { ids, enabled: extra.enabled === true };
+  } else if (action === 'batchSetPriority') {
+    query = `mutation($ids: [ID!]!, $start: Int!, $step: Int!) { result: batchSetPriority(ids: $ids, start: $start, step: $step) { count } }`;
+    vars = { ids, start: Number(extra.start ?? 100), step: Number(extra.step ?? 10) };
+  } else if (action === 'moveRulesToGroup') {
+    query = `mutation($ids: [ID!]!, $groupId: ID) { result: moveRulesToGroup(ids: $ids, groupId: $groupId) { count } }`;
+    vars = { ids, groupId: extra.groupId ?? null };
+  } else if (action === 'batchDeleteRules') {
+    query = `mutation($ids: [ID!]!) { result: batchDeleteRules(ids: $ids) { count } }`;
+  } else {
+    ElMessage.error(t('common.failed'));
+    return;
+  }
   try {
-    const data = await gql<{ result: BatchResult }>(
-      `mutation($ids: [ID!]!, $enabled: Boolean, $start: Int, $step: Int, $groupId: ID) {
-        result: ${action}(ids: $ids, enabled: $enabled, start: $start, step: $step, groupId: $groupId) { count }
-      }`,
-      { ids: selectedIds.value, enabled: true, start: 100, step: 10, groupId: null, ...extra },
-    );
+    const data = await gql<{ result: BatchResult }>(query, vars);
     ElMessage.success(t('batch.done', { n: data.result.count }));
-    selected.value = [];
+    selectedIds.value = [];
     await load();
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
@@ -505,6 +546,7 @@ async function setUserGroupScope(): Promise<void> {
       { ids: selectedIds.value, scope: value },
     );
     ElMessage.success(t('batch.done', { n: data.result.count }));
+    selectedIds.value = [];
     await load();
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
@@ -538,8 +580,11 @@ onMounted(load);
       :subtitle="touchUI ? t('rules.priorityHintMobile') : t('rules.priorityHintDesktop')"
     >
       <template #actions>
-        <button v-if="touchUI" class="btn" @click="sortMode = !sortMode">
+        <button v-if="touchUI && !batchMode" class="btn" @click="sortMode = !sortMode">
           {{ sortMode ? t('rules.exitSort') : t('rules.sortMode') }}
+        </button>
+        <button class="btn" :class="{ 'btn--primary': batchMode }" @click="toggleBatchMode">
+          {{ batchMode ? t('batch.exit') : t('batch.enter') }}
         </button>
         <button class="btn btn--primary" @click="openCreate">
           <el-icon :size="14"><Plus /></el-icon>
@@ -548,47 +593,6 @@ onMounted(load);
       </template>
     </PageHeader>
 
-    <!-- 批量管理：多选表格 + 工具条 -->
-    <div class="card batch-card">
-      <div class="batch-bar">
-        <span class="label">{{ t('batch.title') }} ({{ selectedIds.length }})</span>
-        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="batch('batchToggleRules', { enabled: true })">
-          {{ t('batch.enable') }}
-        </button>
-        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="batch('batchToggleRules', { enabled: false })">
-          {{ t('batch.disable') }}
-        </button>
-        <button class="btn btn--sm btn--danger" :disabled="!selectedIds.length" @click="batchDelete">
-          {{ t('common.delete') }}
-        </button>
-        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="batch('batchSetPriority', { start: 100, step: 10 })">
-          {{ t('batch.priority') }}
-        </button>
-        <el-select
-          :placeholder="t('batch.moveToGroup')"
-          clearable
-          class="batch-select"
-          @change="onGroupChange"
-        >
-          <el-option v-for="g in ruleGroups" :key="g.id" :label="g.name" :value="g.id" />
-        </el-select>
-        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="batch('moveRulesToGroup', { groupId: null })">
-          {{ t('batch.moveOut') }}
-        </button>
-        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="exportSelected">{{ t('batch.export') }}</button>
-        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="setUserGroupScope">
-          {{ t('batch.userScope') }}
-        </button>
-      </div>
-      <el-table :data="rules" size="small" @selection-change="onSelectionChange">
-        <el-table-column type="selection" width="44" />
-        <el-table-column :label="t('rules.name')" min-width="140" prop="name" />
-        <el-table-column :label="t('rules.method')" min-width="90" prop="matchMethod" />
-        <el-table-column :label="t('rules.path')" min-width="180" prop="matchPath" />
-        <el-table-column :label="t('rules.rewriteMode')" min-width="110" prop="rewriteMode" />
-      </el-table>
-    </div>
-
     <div v-if="rules.length === 0 && !loading" class="card card--tight empty">{{ t('rules.empty') }}</div>
 
     <div class="rule-list">
@@ -596,15 +600,28 @@ onMounted(load);
         v-for="(rule, i) in rules"
         :key="rule.id"
         class="rule-card"
-        :class="{ dragging: dragIndex === i, 'drag-over': overIndex === i, sorting: sortMode }"
-        :draggable="!touchUI && !sortMode"
+        :class="{
+          dragging: dragIndex === i,
+          'drag-over': overIndex === i,
+          sorting: sortMode,
+          selecting: batchMode,
+          picked: selectedIds.includes(rule.id),
+        }"
+        :draggable="!touchUI && !sortMode && !batchMode"
         @dragstart="onDragStart(i)"
         @dragover.prevent="onDragOver(i)"
         @drop.prevent="onDrop(i)"
         @dragend="dragIndex = null; overIndex = null"
-        @click="openEdit(rule)"
+        @click="onCardClick(rule)"
       >
-        <div v-if="sortMode" class="sort-btns" @click.stop>
+        <label v-if="batchMode" class="rule-check" @click.stop>
+          <input
+            type="checkbox"
+            :checked="selectedIds.includes(rule.id)"
+            @change="toggleSelect(rule.id)"
+          />
+        </label>
+        <div v-if="sortMode && !batchMode" class="sort-btns" @click.stop>
           <button class="sort-btn" :disabled="i === 0" :title="t('rules.moveUp')" @click="moveRule(i, -1)">
             <el-icon :size="13"><ArrowUp /></el-icon>
           </button>
@@ -617,7 +634,7 @@ onMounted(load);
             <el-icon :size="13"><ArrowDown /></el-icon>
           </button>
         </div>
-        <div v-else-if="!touchUI" class="drag-handle" :title="t('rules.dragHint')" aria-hidden="true">⠿</div>
+        <div v-else-if="!touchUI && !batchMode" class="drag-handle" :title="t('rules.dragHint')" aria-hidden="true">⠿</div>
 
         <div class="rule-main">
           <div class="rule-name-row">
@@ -632,7 +649,7 @@ onMounted(load);
           </div>
         </div>
 
-        <div class="rule-side" @click.stop>
+        <div v-if="!batchMode" class="rule-side" @click.stop>
           <el-switch v-model="rule.enabled" @change="toggle(rule)" />
           <button class="btn btn--sm" @click="openEdit(rule)">{{ t('common.edit') }}</button>
           <button v-if="touchUI && !sortMode" class="btn btn--sm" @click="sortMode = true">
@@ -640,6 +657,45 @@ onMounted(load);
           </button>
         </div>
       </article>
+    </div>
+
+    <!-- 批量操作条：固定在底部，给列表留出 padding，不遮挡任何卡片 -->
+    <div v-if="batchMode" class="batch-dock">
+      <div class="batch-dock-inner">
+        <button class="btn btn--sm" @click="selectAll">
+          {{ selectedIds.length === rules.length && rules.length > 0 ? t('batch.clear') : t('batch.selectAll') }}
+        </button>
+        <span class="batch-count">{{ t('batch.selected', { n: selectedIds.length }) }}</span>
+        <span class="grow"></span>
+        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="batch('batchToggleRules', { enabled: true })">
+          {{ t('batch.enable') }}
+        </button>
+        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="batch('batchToggleRules', { enabled: false })">
+          {{ t('batch.disable') }}
+        </button>
+        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="batch('batchSetPriority', { start: 100, step: 10 })">
+          {{ t('batch.priority') }}
+        </button>
+        <el-select
+          :placeholder="t('batch.moveToGroup')"
+          clearable
+          class="batch-select"
+          :disabled="!selectedIds.length"
+          @change="onGroupChange"
+        >
+          <el-option v-for="g in ruleGroups" :key="g.id" :label="g.name" :value="g.id" />
+        </el-select>
+        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="batch('moveRulesToGroup', { groupId: null })">
+          {{ t('batch.moveOut') }}
+        </button>
+        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="exportSelected">{{ t('batch.export') }}</button>
+        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="setUserGroupScope">
+          {{ t('batch.userScope') }}
+        </button>
+        <button class="btn btn--sm btn--danger" :disabled="!selectedIds.length" @click="batchDelete">
+          {{ t('common.delete') }}
+        </button>
+      </div>
     </div>
 
     <el-dialog
@@ -887,16 +943,68 @@ onMounted(load);
 </template>
 
 <style scoped>
-.batch-card {
-  padding: 10px 14px;
-  margin-bottom: 12px;
-  /* 操作栏吸顶：长列表滚动时按钮仍可达；必须有实心底 + 轻阴影，
-     否则下方卡片会从操作栏底部透出，文字重叠 */
-  position: sticky;
-  top: 8px;
-  z-index: 6;
+.rule-check {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  cursor: pointer;
+}
+.rule-check input {
+  width: 17px;
+  height: 17px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.rule-card.selecting {
+  cursor: pointer;
+}
+.rule-card.picked {
+  border-color: var(--accent-40);
+  background: var(--accent-8);
+}
+.batch-dock {
+  position: fixed;
+  left: 232px;
+  right: 0;
+  bottom: 0;
+  z-index: 25;
+  padding: 10px 28px calc(10px + env(safe-area-inset-bottom));
   background: var(--surface);
-  box-shadow: 0 8px 16px -12px rgba(0, 0, 0, 0.5);
+  border-top: 1px solid var(--line);
+  box-shadow: 0 -10px 30px -20px rgba(15, 23, 42, 0.6);
+}
+.batch-dock-inner {
+  max-width: 1180px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.batch-count {
+  font-size: 12px;
+  color: var(--muted);
+}
+/* 批量条固定后，列表底部要留出等高的空白，否则最后一屏卡片被压住 */
+.rule-list {
+  padding-bottom: 0;
+}
+.rule-list:has(+ .batch-dock) {
+  padding-bottom: 96px;
+}
+@media (max-width: 899px) {
+  .batch-dock {
+    left: 0;
+    bottom: 0;
+    padding: 10px 12px calc(78px + env(safe-area-inset-bottom));
+    border-radius: 16px 16px 0 0;
+  }
+  .batch-dock-inner {
+    overflow-x: auto;
+    flex-wrap: nowrap;
+  }
 }
 .batch-bar {
   display: flex;

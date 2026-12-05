@@ -3,6 +3,7 @@ import { onMounted, reactive, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Plus } from '@element-plus/icons-vue';
 import PageHeader from '../components/PageHeader.vue';
+import SectionTabs from '../components/SectionTabs.vue';
 import { gql } from '../api';
 import { t } from '../i18n';
 import type { BannedIp, DnsAccount, PluginInfo } from '../types';
@@ -13,11 +14,52 @@ const loading = ref(false);
 const saving = ref(false);
 const busy = ref<string | null>(null);
 
-const PLUGIN_FIELDS = `id name version enabled config note capabilities description`;
+const PLUGIN_FIELDS = `id name version enabled config configSchema note capabilities description`;
 const DNS_FIELDS = `id name provider apiTokenMasked zoneId autoDns publicIp note createdAt`;
 
 const configOpen = ref(false);
-const configForm = reactive({ id: '', config: '' });
+interface FieldDef {
+  key: string;
+  label: string;
+  type: 'boolean' | 'number' | 'string' | 'select';
+  hint?: string;
+  min?: number;
+  max?: number;
+  options?: Array<{ value: string | number; label: string }>;
+  default?: unknown;
+}
+const configTarget = ref<PluginInfo | null>(null);
+const configFields = ref<FieldDef[]>([]);
+const configValues = reactive<Record<string, unknown>>({});
+const configRaw = ref('{}');
+function setField(key: string, value: unknown): void {
+  configValues[key] = value;
+}
+
+/** 解析插件配置：schema 决定表单，未知键原样保留，避免保存时丢配置 */
+function openConfig(p: PluginInfo): void {
+  configTarget.value = p;
+  let parsed: Record<string, unknown> = {};
+  try {
+    parsed = JSON.parse(p.config || '{}') as Record<string, unknown>;
+  } catch {
+    parsed = {};
+  }
+  configRaw.value = JSON.stringify(parsed, null, 2);
+  let fields: FieldDef[] = [];
+  try {
+    fields = JSON.parse(p.configSchema || '[]') as FieldDef[];
+  } catch {
+    fields = [];
+  }
+  configFields.value = fields;
+  for (const k of Object.keys(configValues)) delete configValues[k];
+  for (const [k, v] of Object.entries(parsed)) configValues[k] = v;
+  for (const f of fields) {
+    if (configValues[f.key] === undefined) configValues[f.key] = f.default ?? (f.type === 'boolean' ? false : '');
+  }
+  configOpen.value = true;
+}
 
 const dnsOpen = ref(false);
 const dnsForm = reactive({ id: '', name: 'Cloudflare', apiToken: '', zoneId: '', autoDns: true, publicIp: '' });
@@ -61,18 +103,20 @@ async function toggle(p: PluginInfo): Promise<void> {
   }
 }
 
-function openConfig(p: PluginInfo): void {
-  configForm.id = p.id;
-  configForm.config = p.config || '{}';
-  configOpen.value = true;
-}
-
 async function saveConfig(): Promise<void> {
+  if (!configTarget.value) return;
   saving.value = true;
   try {
+    const payload: Record<string, unknown> = {};
+    if (configFields.value.length === 0) {
+      // 没有声明字段的插件才退回 JSON；正常情况下都走表单
+      Object.assign(payload, JSON.parse(configRaw.value || '{}'));
+    } else {
+      for (const [k, v] of Object.entries(configValues)) payload[k] = v;
+    }
     const r = await gql<{ savePluginConfig: PluginInfo[] }>(
       `mutation($id: ID!, $config: String!) { savePluginConfig(id: $id, config: $config) { ${PLUGIN_FIELDS} } }`,
-      { id: configForm.id, config: configForm.config },
+      { id: configTarget.value.id, config: JSON.stringify(payload) },
     );
     plugins.value = r.savePluginConfig;
     configOpen.value = false;
@@ -186,12 +230,21 @@ async function removeDns(a: DnsAccount): Promise<void> {
   await load();
 }
 
+const SETTINGS_TABS = [
+  { to: '/settings', key: 'nav.settings' },
+  { to: '/settings/plugins', key: 'nav.plugins' },
+  { to: '/settings/logs', key: 'nav.logs' },
+  { to: '/settings/about', key: 'nav.about' },
+];
+
 onMounted(load);
 </script>
 
 <template>
   <div>
     <PageHeader :title="t('plugins.title')" :subtitle="t('plugins.subtitle')" />
+
+    <SectionTabs :items="SETTINGS_TABS" />
 
     <div class="grid" v-loading="loading">
       <div v-for="p in plugins" :key="p.id" class="card" :class="{ off: !p.enabled }">
@@ -265,8 +318,43 @@ onMounted(load);
       </el-table>
     </div>
 
-    <el-dialog v-model="configOpen" :title="t('plugins.config')" width="520px">
-      <el-input v-model="configForm.config" type="textarea" :rows="10" class="mono" />
+    <el-dialog v-model="configOpen" :title="`${t('plugins.config')} · ${configTarget?.name ?? ''}`" width="520px">
+      <div v-if="configFields.length > 0" class="cfg-form">
+        <div v-for="f in configFields" :key="f.key" class="cfg-row">
+          <div class="cfg-main">
+            <div class="cfg-label">{{ f.label }}</div>
+            <div v-if="f.hint" class="cfg-hint">{{ f.hint }}</div>
+          </div>
+          <div class="cfg-ctl">
+            <el-switch
+              v-if="f.type === 'boolean'"
+              :model-value="Boolean(configValues[f.key])"
+              @update:model-value="(v: string | number | boolean) => setField(f.key, Boolean(v))"
+            />
+            <el-input-number
+              v-else-if="f.type === 'number'"
+              :model-value="Number(configValues[f.key] ?? 0)"
+              :min="f.min"
+              :max="f.max"
+              controls-position="right"
+              @update:model-value="(v: number | undefined) => setField(f.key, Number(v ?? 0))"
+            />
+            <el-select
+              v-else-if="f.type === 'select'"
+              :model-value="configValues[f.key]"
+              @update:model-value="(v: unknown) => setField(f.key, v)"
+            >
+              <el-option v-for="o in f.options ?? []" :key="String(o.value)" :label="o.label" :value="o.value" />
+            </el-select>
+            <el-input
+              v-else
+              :model-value="String(configValues[f.key] ?? '')"
+              @update:model-value="(v: string) => setField(f.key, v)"
+            />
+          </div>
+        </div>
+      </div>
+      <el-input v-else v-model="configRaw" type="textarea" :rows="8" class="mono" />
       <template #footer>
         <el-button @click="configOpen = false">{{ t('common.cancel') }}</el-button>
         <el-button type="primary" :loading="saving" @click="saveConfig">{{ t('plugins.saveConfig') }}</el-button>
@@ -410,5 +498,40 @@ onMounted(load);
 }
 .small {
   font-size: 11.5px;
+}
+.cfg-form {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.cfg-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line-soft);
+}
+.cfg-row:last-child {
+  border-bottom: 0;
+}
+.cfg-main {
+  min-width: 0;
+}
+.cfg-label {
+  font-size: 13px;
+  font-weight: 600;
+}
+.cfg-hint {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+.cfg-ctl {
+  flex: none;
+  width: 190px;
+  display: flex;
+  justify-content: flex-end;
 }
 </style>

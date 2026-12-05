@@ -319,7 +319,7 @@ export class TrafficService implements OnModuleInit {
     };
   }
 
-  async stats(rangeHours = 24): Promise<StatsSnapshot> {
+  async stats(rangeHours = 24, minSamples = MIN_SAMPLES_FOR_ERROR_RATE): Promise<StatsSnapshot> {
     const from = new Date(Date.now() - rangeHours * 3600 * 1000);
     const logs = await this.prisma.trafficLog.findMany({
       where: { ts: { gte: from } },
@@ -397,8 +397,8 @@ export class TrafficService implements OnModuleInit {
       matched,
       avgDurationMs: Math.round(avg * 100) / 100,
       // 样本不足时错误率按 0 展示，并由 errorRateReady=false 告知前端显示「样本不足」
-      errorRate: total >= MIN_SAMPLES_FOR_ERROR_RATE ? Math.round((errors / total) * 10000) / 10000 : 0,
-      errorRateReady: total >= MIN_SAMPLES_FOR_ERROR_RATE && logs.every((l) => l.status > 0),
+      errorRate: total >= minSamples ? Math.round((errors / total) * 10000) / 10000 : 0,
+      errorRateReady: total >= minSamples && logs.every((l) => l.status > 0),
       p50,
       p95,
       p99,

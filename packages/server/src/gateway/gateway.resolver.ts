@@ -1,3 +1,4 @@
+import { X509Certificate, createHash } from 'node:crypto';
 import { Args, ID, Int, Mutation, Query, Resolver } from '@nestjs/graphql';
 import { BadRequestException, Logger, UseGuards } from '@nestjs/common';
 import type { Prisma, Site } from '@prisma/client';
@@ -12,10 +13,14 @@ import { ListenerManager } from './listener.manager';
 import { PluginService } from '../plugins/plugin.service';
 import { SystemService } from './system.service';
 import { BannedIpService } from '../traffic/banned-ip.service';
+import { listLocalMachineIps } from '../common/local-ip';
 import {
+  CertificateDetailModel,
   CertificateModel,
   DnsAccountModel,
   IdentityModuleModel,
+  GatewayPortInput,
+  GatewayPortModel,
   PluginModel,
   PortStatusModel,
   SiteInput,
@@ -250,6 +255,73 @@ export class GatewayResolver {
       }));
   }
 
+  /**
+   * 证书详情：解析 certPem，展示签发者 / 序列号 / 签名算法 / SAN / 公钥等。
+   * PEM 缺失或解析失败时各解析字段返回空串，不抛错——详情页不应该打不开。
+   */
+  @Query(() => CertificateDetailModel)
+  async certificateDetail(@Args('id', { type: () => ID }) id: string): Promise<CertificateDetailModel> {
+    const row = await this.prisma.certificate.findUnique({ where: { id } });
+    if (!row) throw new BadRequestException({ status: 404, msg: '证书不存在', data: null });
+    const base = {
+      id: row.id,
+      domain: row.domain,
+      altNames: row.altNames,
+      provider: row.provider,
+      challenge: row.challenge,
+      status: row.status,
+      keyType: row.keyType,
+      autoRenew: row.autoRenew,
+      hasKey: Boolean(row.keyPem),
+      expiresAt: row.expiresAt,
+      daysLeft: daysLeft(row.expiresAt),
+      lastError: row.lastError,
+    };
+    const empty = {
+      subject: '',
+      issuer: '',
+      serialNumber: '',
+      signatureAlgorithm: '',
+      validFrom: '',
+      validTo: '',
+      subjectAltNames: '',
+      publicKey: '',
+      chainCount: 0,
+    };
+    if (!row.certPem) return { ...base, ...empty };
+    try {
+      // PEM 可能是证书链：逐段解析，取第一张（叶子）作为展示主体
+      const blocks = row.certPem.split(/(?=-----BEGIN CERTIFICATE-----)/).filter((b) => b.includes('-----BEGIN CERTIFICATE-----'));
+      const leaf = new X509Certificate(blocks[0]);
+      const key = leaf.publicKey;
+      let publicKey = '';
+      try {
+        const type = key.asymmetricKeyType ?? 'unknown';
+        // deriveBits/size 需要类型断言，size 在 KeyObject 上以 (key as any).asymmetricKeyTypeSize 提供
+        const size = (key as unknown as { asymmetricKeyTypeSize?: number }).asymmetricKeyTypeSize;
+        publicKey = `${type.toUpperCase()}${size ? ` ${size} bit` : ''}`;
+      } catch {
+        publicKey = 'unknown';
+      }
+      return {
+        ...base,
+        subject: leaf.subject.replaceAll('\n', ', ').trim(),
+        issuer: leaf.issuer.replaceAll('\n', ', ').trim(),
+        // 每两个 hex 字符一组加冒号（01:AB:...），与 openssl -serial 输出一致
+        serialNumber: leaf.serialNumber.match(/.{1,2}/g)?.join(':') ?? '',
+        signatureAlgorithm: (leaf as unknown as { signatureAlgorithm?: string }).signatureAlgorithm ?? '',
+        validFrom: new Date(leaf.validFrom).toISOString(),
+        validTo: new Date(leaf.validTo).toISOString(),
+        subjectAltNames: leaf.subjectAltName ?? '',
+        publicKey,
+        chainCount: blocks.length,
+      };
+    } catch (e) {
+      logger.warn(`解析证书 ${row.domain} 失败: ${String(e)}`);
+      return { ...base, ...empty, serialNumber: createHash('sha256').update(row.certPem).digest('hex').slice(0, 32) };
+    }
+  }
+
   @Mutation(() => CertificateModel)
   async createCertificate(
     @Args('domain') domain: string,
@@ -395,6 +467,12 @@ export class GatewayResolver {
       createdAt: r.createdAt,
       expiresAt: r.expiresAt,
     }));
+  }
+
+  /** 本机地址（前端据此禁用封禁按钮，服务端仍会二次校验） */
+  @Query(() => [String])
+  async localMachineIps(): Promise<string[]> {
+    return listLocalMachineIps();
   }
 
   @Mutation(() => BannedIpModel)
@@ -578,6 +656,7 @@ export class GatewayResolver {
       version: r.version,
       enabled: r.enabled,
       config: r.config,
+      configSchema: r.configSchema,
       note: r.note,
       capabilities: r.capabilities,
       description: r.description,
@@ -596,6 +675,7 @@ export class GatewayResolver {
       version: r.version,
       enabled: r.enabled,
       config: r.config,
+      configSchema: r.configSchema,
       note: r.note,
       capabilities: r.capabilities,
       description: r.description,
@@ -614,6 +694,7 @@ export class GatewayResolver {
       version: r.version,
       enabled: r.enabled,
       config: r.config,
+      configSchema: r.configSchema,
       note: r.note,
       capabilities: r.capabilities,
       description: r.description,
@@ -625,6 +706,84 @@ export class GatewayResolver {
   @Query(() => [PortStatusModel])
   async ports(): Promise<PortStatusModel[]> {
     return this.listeners.listStatus();
+  }
+
+  /**
+   * 端口管理：手工声明的端口 + 运行时真实状态。
+   * 绑定失败的端口也会出现在列表里（listening=false + error），
+   * 页面据此显示「不可用」，但不影响其他端口和进程启动。
+   */
+  @Query(() => [GatewayPortModel])
+  async gatewayPorts(): Promise<GatewayPortModel[]> {
+    const [rows, statuses] = await Promise.all([
+      this.prisma.gatewayPort.findMany({ orderBy: { port: 'asc' } }),
+      Promise.resolve(this.listeners.listStatus()),
+    ]);
+    const out: GatewayPortModel[] = [];
+    const seen = new Set<number>();
+    for (const row of rows) {
+      const st = statuses.find((s) => s.port === row.port);
+      seen.add(row.port);
+      out.push({
+        id: row.id,
+        port: row.port,
+        tls: st?.tls ?? row.tls,
+        enabled: row.enabled,
+        note: row.note,
+        listening: row.enabled ? (st?.listening ?? false) : false,
+        sites: st?.sites ?? 0,
+        console: st?.console ?? false,
+        error: row.enabled ? (st?.error ?? null) : null,
+        source: 'declared',
+      });
+    }
+    for (const st of statuses) {
+      if (seen.has(st.port)) continue;
+      out.push({
+        id: `runtime:${st.port}`,
+        port: st.port,
+        tls: st.tls,
+        enabled: true,
+        note: st.console ? '控制台 / 主端口' : `${st.sites} 个站点在用`,
+        listening: st.listening,
+        sites: st.sites,
+        console: st.console,
+        error: st.error ?? null,
+        source: st.console ? 'console' : 'site',
+      });
+    }
+    return out.sort((a, b) => a.port - b.port);
+  }
+
+  @Mutation(() => [GatewayPortModel])
+  async saveGatewayPort(@Args('input', { type: () => GatewayPortInput }) input: GatewayPortInput): Promise<GatewayPortModel[]> {
+    const port = Number(input.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new BadRequestException({ status: 400, msg: '端口必须是 1–65535 的整数', data: null });
+    }
+    const data = {
+      port,
+      tls: input.tls ?? false,
+      enabled: input.enabled ?? true,
+      note: input.note?.trim() || null,
+    };
+    try {
+      if (input.id) await this.prisma.gatewayPort.update({ where: { id: input.id }, data });
+      else await this.prisma.gatewayPort.create({ data });
+    } catch (e) {
+      const msg = String((e as { code?: string }).code ?? '') === 'P2002' ? `端口 ${port} 已在端口管理里配置过` : '保存端口失败';
+      throw new BadRequestException({ status: 400, msg, data: null });
+    }
+    // 立刻收敛：绑定失败只会体现在该端口的 status.error 上，不影响其他端口
+    await this.listeners.sync();
+    return this.gatewayPorts();
+  }
+
+  @Mutation(() => [GatewayPortModel])
+  async deleteGatewayPort(@Args('id', { type: () => ID }) id: string): Promise<GatewayPortModel[]> {
+    await this.prisma.gatewayPort.deleteMany({ where: { id } });
+    await this.listeners.sync();
+    return this.gatewayPorts();
   }
 
   /** 保存进程级参数（写 .env）并重启；返回重启前的提示 */

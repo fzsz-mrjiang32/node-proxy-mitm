@@ -62,6 +62,37 @@ export class CertificateModel {
   @Field(() => Date) createdAt!: Date;
 }
 
+/** 证书详情（从 PEM 解析，解析失败时各字段为空串） */
+@ObjectType('CertificateDetail')
+export class CertificateDetailModel {
+  @Field(() => ID) id!: string;
+  @Field() domain!: string;
+  @Field() altNames!: string;
+  @Field() provider!: string;
+  @Field() challenge!: string;
+  @Field() status!: string;
+  @Field() keyType!: string;
+  @Field() autoRenew!: boolean;
+  @Field() hasKey!: boolean;
+  @Field(() => Date, { nullable: true }) expiresAt?: Date | null;
+  @Field(() => Int, { nullable: true }) daysLeft?: number | null;
+  @Field(() => String, { nullable: true }) lastError?: string | null;
+  /** 证书主体 CN */
+  @Field() subject!: string;
+  /** 签发者（Let's Encrypt / 自签 / …） */
+  @Field() issuer!: string;
+  @Field() serialNumber!: string;
+  @Field() signatureAlgorithm!: string;
+  @Field() validFrom!: string;
+  @Field() validTo!: string;
+  /** SAN 完整列表 */
+  @Field() subjectAltNames!: string;
+  /** 公钥算法（EC / RSA）与位数 */
+  @Field() publicKey!: string;
+  /** PEM 中包含的证书链数量 */
+  @Field(() => Int) chainCount!: number;
+}
+
 @ObjectType('DnsAccount')
 export class DnsAccountModel {
   @Field(() => ID) id!: string;
@@ -96,10 +127,38 @@ export class PluginModel {
   @Field() version!: string;
   @Field() enabled!: boolean;
   @Field() config!: string;
+  /** 配置表单定义（JSON 数组），前端据此渲染 UI，不再让用户手写 JSON */
+  @Field() configSchema!: string;
   @Field(() => String, { nullable: true }) note?: string | null;
   /** 插件声明的能力，前端据此决定展示哪个配置面板 */
   @Field(() => [String]) capabilities!: string[];
   @Field(() => String, { nullable: true }) description?: string | null;
+}
+
+@ObjectType('GatewayPort')
+export class GatewayPortModel {
+  /** 手工端口为数据库 id；运行时端口为 runtime:<port>，不可编辑/删除 */
+  @Field(() => ID) id!: string;
+  @Field(() => Int) port!: number;
+  @Field() tls!: boolean;
+  @Field() enabled!: boolean;
+  @Field(() => String, { nullable: true }) note?: string | null;
+  @Field() listening!: boolean;
+  @Field(() => Int) sites!: number;
+  @Field() console!: boolean;
+  @Field(() => String, { nullable: true }) error?: string | null;
+  /** declared=端口管理声明｜site=站点占用｜console=控制台 */
+  @Field() source!: string;
+}
+
+@InputType()
+export class GatewayPortInput {
+  /** 有 id 为编辑，无 id 为新增 */
+  @Field(() => ID, { nullable: true }) id?: string | null;
+  @Field(() => Int) port!: number;
+  @Field(() => Boolean, { nullable: true }) tls?: boolean;
+  @Field(() => Boolean, { nullable: true }) enabled?: boolean;
+  @Field(() => String, { nullable: true }) note?: string | null;
 }
 
 @ObjectType('PortStatus')

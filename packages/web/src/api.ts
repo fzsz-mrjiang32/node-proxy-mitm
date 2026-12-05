@@ -142,6 +142,78 @@ export async function gql<T>(query: string, variables?: Record<string, unknown>)
   return json.data;
 }
 
+/** 批量查询的一项：query 必须是 query（不支持 mutation 合批） */
+export interface BatchQueryItem {
+  query: string;
+  variables?: Record<string, unknown>;
+}
+
+/** 按顶层逗号切分（GraphQL 变量定义里的 `[ID!]!` 不含逗号，简单实现足够） */
+function splitTopLevel(text: string, sep: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let buf = '';
+  for (const ch of text) {
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1;
+    if (ch === ')' || ch === ']' || ch === '}') depth -= 1;
+    if (ch === sep && depth === 0) {
+      out.push(buf);
+      buf = '';
+    } else {
+      buf += ch;
+    }
+  }
+  if (buf.trim()) out.push(buf);
+  return out;
+}
+
+/**
+ * 合并多个只读查询为一次 HTTP 请求。
+ *
+ * 为什么需要：控制台一屏往往要同时拉 stats / config / 列表，
+ * 逐个 POST 会在弱网下串行排队（HTTP/1.1 同域 6 连接），首屏明显变慢。
+ * 这里把每个查询的顶层字段加别名 `b0/b1/...`，变量统一加前缀后拼成一个
+ * `query Batch(...)`，服务端一次解析执行，前端再按顺序拆回。
+ *
+ * 约束：只支持 query；每个 document 只能有一个顶层选择集（常规写法）；
+ * 不改变各字段原有的参数与变量类型。
+ */
+export async function gqlBatch<T extends unknown[] = unknown[]>(items: BatchQueryItem[]): Promise<T> {
+  if (items.length === 0) return [] as unknown as T;
+  if (items.length === 1) {
+    return [await gql(items[0].query, items[0].variables)] as unknown as T;
+  }
+  const defs: string[] = [];
+  const fields: string[] = [];
+  const vars: Record<string, unknown> = {};
+
+  items.forEach((item, i) => {
+    const q = item.query.trim();
+    const brace = q.indexOf('{');
+    if (brace < 0) throw new ApiError('批量查询格式不合法');
+    const header = q.slice(0, brace);
+    const body = q.slice(brace + 1, q.lastIndexOf('}'));
+    let bodyText = body;
+    const defMatch = header.match(/\(([\s\S]*)\)\s*$/);
+    if (defMatch) {
+      for (const raw of splitTopLevel(defMatch[1], ',')) {
+        const m = raw.trim().match(/^\$(\w+)\s*:\s*([\s\S]+)$/);
+        if (!m) continue;
+        const [, name, type] = m;
+        const alias = `b${i}_${name}`;
+        defs.push(`$${alias}: ${type.trim()}`);
+        bodyText = bodyText.replace(new RegExp(`\\$${name}\\b`, 'g'), `$${alias}`);
+        vars[alias] = item.variables?.[name] ?? null;
+      }
+    }
+    fields.push(`b${i}: {${bodyText}}`);
+  });
+
+  const doc = `query Batch(${defs.join(', ')}) {\n${fields.join('\n')}\n}`;
+  const data = await gql<Record<string, unknown>>(doc, vars);
+  return items.map((_, i) => data[`b${i}`]) as unknown as T;
+}
+
 export interface LoginResponse {
   ok: boolean;
   expiresIn: number;

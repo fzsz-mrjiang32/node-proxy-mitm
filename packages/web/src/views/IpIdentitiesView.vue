@@ -3,7 +3,8 @@ import { computed, onMounted, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Refresh } from '@element-plus/icons-vue';
 import PageHeader from '../components/PageHeader.vue';
-import { banIp, fetchIpIdentities, unbanIp } from '../api';
+import SectionTabs from '../components/SectionTabs.vue';
+import { banIp, gqlBatch, unbanIp } from '../api';
 import { t } from '../i18n';
 import { useMediaQuery } from '../composables/useMedia';
 import { formatRelative, formatTime } from '../utils/time';
@@ -23,6 +24,8 @@ const range = ref<IpIdentityRange>('24h');
 const keyword = ref('');
 const onlyBound = ref(false);
 const rows = ref<IpIdentityRow[]>([]);
+/** 本机地址：封禁等于把自己锁死，按钮直接禁用（服务端仍会二次拦截） */
+const localIps = ref<string[]>([]);
 const loading = ref(false);
 const busyIp = ref<string | null>(null);
 
@@ -32,12 +35,27 @@ const maxCount = computed(() => rows.value.reduce((m, r) => Math.max(m, r.count)
 async function load(): Promise<void> {
   loading.value = true;
   try {
-    rows.value = await fetchIpIdentities({
-      range: range.value,
-      keyword: keyword.value,
-      onlyBound: onlyBound.value,
-      take: 200,
-    });
+    // 合并为一次请求：身份列表 + 本机地址（用于禁用封禁按钮）
+    const [list, locals] = await gqlBatch<
+      [IpIdentityRow[], string[]]
+    >([
+      {
+        query: `query IpIdentities($range: String, $keyword: String, $onlyBound: Boolean, $take: Int) {
+          ipIdentities(range: $range, keyword: $keyword, onlyBound: $onlyBound, take: $take) {
+            ip count lastSeen geo userName accountKey banned banExpiresAt
+          }
+        }`,
+        variables: {
+          range: range.value,
+          keyword: keyword.value.trim() || null,
+          onlyBound: onlyBound.value,
+          take: 200,
+        },
+      },
+      { query: `query { localMachineIps }` },
+    ]);
+    rows.value = list;
+    localIps.value = locals;
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
   } finally {
@@ -49,6 +67,10 @@ function setRange(next: IpIdentityRange): void {
   if (range.value === next) return;
   range.value = next;
   void load();
+}
+
+function isLocal(ip: string): boolean {
+  return localIps.value.includes(ip);
 }
 
 function isBound(row: IpIdentityRow): boolean {
@@ -69,6 +91,10 @@ function ratio(row: IpIdentityRow): number {
 
 /** 封禁：输入原因后落库（复用 banIp mutation），随后刷新列表 */
 async function ban(row: IpIdentityRow): Promise<void> {
+  if (isLocal(row.ip)) {
+    ElMessage.warning(t('ipIdentity.localBanBlocked'));
+    return;
+  }
   let reason = '';
   try {
     const res = await ElMessageBox.prompt(t('ipIdentity.banConfirm', { ip: row.ip }), t('ipIdentity.banReason'), {
@@ -115,6 +141,11 @@ async function unban(row: IpIdentityRow): Promise<void> {
   }
 }
 
+const USERS_TABS = [
+  { to: '/users/sessions', key: 'nav.usersSessions' },
+  { to: '/users/identities', key: 'nav.usersIdentities' },
+];
+
 onMounted(load);
 </script>
 
@@ -129,6 +160,8 @@ onMounted(load);
         </button>
       </template>
     </PageHeader>
+
+    <SectionTabs :items="USERS_TABS" />
 
     <!-- 筛选栏：时间范围 chips + 搜索 + 仅看已绑定 -->
     <div class="filters">
@@ -189,8 +222,17 @@ onMounted(load);
           >
             {{ t('ipIdentity.unban') }}
           </el-button>
-          <el-button v-else size="small" type="danger" plain :loading="busyIp === row.ip" @click="ban(row)">
-            {{ t('ipIdentity.ban') }}
+          <el-button
+            v-else
+            size="small"
+            type="danger"
+            plain
+            :loading="busyIp === row.ip"
+            :disabled="isLocal(row.ip)"
+            :title="isLocal(row.ip) ? t('ipIdentity.localBanBlocked') : ''"
+            @click="ban(row)"
+          >
+            {{ isLocal(row.ip) ? t('ipIdentity.local') : t('ipIdentity.ban') }}
           </el-button>
         </div>
       </div>
@@ -259,8 +301,16 @@ onMounted(load);
             >
               {{ t('ipIdentity.unban') }}
             </el-button>
-            <el-button v-else link type="danger" :loading="busyIp === row.ip" @click="ban(row)">
-              {{ t('ipIdentity.ban') }}
+            <el-button
+              v-else
+              link
+              type="danger"
+              :loading="busyIp === row.ip"
+              :disabled="isLocal(row.ip)"
+              :title="isLocal(row.ip) ? t('ipIdentity.localBanBlocked') : ''"
+              @click="ban(row)"
+            >
+              {{ isLocal(row.ip) ? t('ipIdentity.local') : t('ipIdentity.ban') }}
             </el-button>
           </template>
         </el-table-column>

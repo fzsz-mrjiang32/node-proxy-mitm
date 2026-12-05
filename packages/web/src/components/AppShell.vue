@@ -1,20 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterView, useRoute, useRouter } from 'vue-router';
-import {
-  Aim,
-  Cloudy,
-  Connection,
-  DataLine,
-  Filter,
-  Grid,
-  Moon,
-  MoreFilled,
-  Odometer,
-  Setting,
-  Sunny,
-  User,
-} from '@element-plus/icons-vue';
+import { Moon, MoreFilled, Sunny } from '@element-plus/icons-vue';
+import LucideIcon from './LucideIcon.vue';
 import { locale, setLocale, t, type Locale } from '../i18n';
 import { useAuthStore } from '../stores/auth';
 import { resolveDockHidden, useThemeStore } from '../stores/theme';
@@ -27,32 +15,72 @@ const theme = useThemeStore();
 interface NavItem {
   path: string;
   key: string;
-  icon: unknown;
+  /** lucide 图标名（见 LucideIcon.vue 的字典） */
+  icon: string;
+  /** 精确匹配（子页导航时避免父项一直高亮） */
+  exact?: boolean;
 }
 
-const navItems: NavItem[] = [
-  { path: '/', key: 'nav.overview', icon: Odometer },
-  { path: '/traffic', key: 'nav.traffic', icon: DataLine },
-  { path: '/rules', key: 'nav.rules', icon: Filter },
-  { path: '/gateway', key: 'nav.gateway', icon: Connection },
-  { path: '/sessions', key: 'nav.sessions', icon: User },
-  { path: '/ip-identities', key: 'nav.ipIdentities', icon: Aim },
-  { path: '/dns', key: 'nav.dns', icon: Cloudy },
-  { path: '/plugins', key: 'nav.plugins', icon: Grid },
-  { path: '/settings', key: 'nav.settings', icon: Setting },
-];
+interface NavGroup {
+  key: string;
+  items: NavItem[];
+}
 
 /**
- * 移动端底栏只放 5 个高频入口，其余收进「更多」。
- * 9 项平铺在 390px 宽度下每项只有 ~40px，中文标签会被截断；
- * 收到 5 + 更多（共 6 格 + 主题 = 7 格）后每格 ~50px，可读性稳定。
+ * 导航按业务域分组：
+ * 网关（站点 / 端口 / DNS）、用户（会话 / IP 身份）、设置（常规 / 插件 / 日志 / 关于）。
+ * 桌面侧栏展示分组标题；移动端底栏只留 5 个高频入口，其余进「更多」。
  */
-const dockPrimary = computed(() => navItems.slice(0, 5));
-const dockMore = computed(() => navItems.slice(5));
+const navGroups: NavGroup[] = [
+  {
+    key: 'nav.groupCore',
+    items: [
+      { path: '/', key: 'nav.overview', icon: 'layout-dashboard', exact: true },
+      { path: '/traffic', key: 'nav.traffic', icon: 'activity' },
+      { path: '/rules', key: 'nav.rules', icon: 'filter' },
+    ],
+  },
+  {
+    key: 'nav.groupGateway',
+    items: [
+      { path: '/gateway', key: 'nav.gatewaySites', icon: 'globe', exact: true },
+      { path: '/gateway/ports', key: 'nav.gatewayPorts', icon: 'network' },
+      { path: '/gateway/dns', key: 'nav.gatewayDns', icon: 'cloud' },
+    ],
+  },
+  {
+    key: 'nav.groupUsers',
+    items: [
+      { path: '/users/sessions', key: 'nav.usersSessions', icon: 'users' },
+      { path: '/users/identities', key: 'nav.usersIdentities', icon: 'map-pin' },
+    ],
+  },
+  {
+    key: 'nav.groupSettings',
+    items: [
+      { path: '/settings', key: 'nav.settings', icon: 'settings', exact: true },
+      { path: '/settings/plugins', key: 'nav.plugins', icon: 'puzzle' },
+      { path: '/settings/logs', key: 'nav.logs', icon: 'scroll-text' },
+      { path: '/settings/about', key: 'nav.about', icon: 'info' },
+    ],
+  },
+];
+
+const navItems = navGroups.flatMap((g) => g.items);
+
+/** 移动端底栏 5 个入口 + 更多 */
+const dockPrimary: NavItem[] = [
+  navItems[0],
+  navItems[1],
+  navItems[2],
+  navItems[3],
+  navItems[6],
+];
+const dockMore: NavItem[] = navItems.filter((i) => !dockPrimary.includes(i));
 const moreOpen = ref(false);
 
 function isMoreActive(): boolean {
-  return dockMore.value.some((item) => isActive(item.path));
+  return dockMore.some((item) => isActive(item.path));
 }
 
 function goMore(path: string): void {
@@ -63,7 +91,10 @@ function goMore(path: string): void {
 const locales: Locale[] = ['zh', 'en'];
 
 function isActive(path: string): boolean {
-  return path === '/' ? route.path === '/' : route.path.startsWith(path);
+  if (path === '/') return route.path === '/';
+  const item = navItems.find((i) => i.path === path);
+  if (item?.exact) return route.path === path;
+  return route.path === path || route.path.startsWith(`${path}/`);
 }
 
 async function onLogout(): Promise<void> {
@@ -99,6 +130,11 @@ watch(
   () => route.fullPath,
   () => {
     theme.resetDock();
+    // 路由切换时浮层必然已关闭，清掉可能残留的滚动锁
+    window.setTimeout(() => {
+      syncModal();
+      if (!modalOpen.value) clearStaleScrollLock();
+    }, 0);
   },
 );
 
@@ -148,6 +184,25 @@ function isModalVisible(node: Element): boolean {
 function syncModal(): void {
   const nodes = document.querySelectorAll('.el-overlay-dialog, .el-overlay-message-box, .el-drawer');
   modalOpen.value = Array.from(nodes).some(isModalVisible);
+  if (!modalOpen.value) clearStaleScrollLock();
+}
+
+/**
+ * 解除「幽灵滚动锁」。
+ *
+ * Element Plus 在弹窗/抽屉打开时给 body 加 `el-popup-parent--hidden`（overflow:hidden），
+ * 多个浮层嵌套或路由跳转时偶尔会漏删，表现为「页面再也拉不下去」。
+ * 这里在确认没有任何可见浮层后强制清理；只有浮层真的存在时才保留锁定。
+ */
+function clearStaleScrollLock(): void {
+  const body = document.body;
+  if (!body.classList.contains('el-popup-parent--hidden')) {
+    if (body.style.overflow === 'hidden') body.style.removeProperty('overflow');
+    return;
+  }
+  body.classList.remove('el-popup-parent--hidden');
+  body.style.removeProperty('overflow');
+  body.style.removeProperty('padding-right');
 }
 onMounted(() => {
   syncModal();
@@ -180,16 +235,19 @@ onUnmounted(() => observer?.disconnect());
       </div>
 
       <nav class="nav">
-        <RouterLink
-          v-for="item in navItems"
-          :key="item.path"
-          :to="item.path"
-          class="nav-item"
-          :class="{ active: isActive(item.path) }"
-        >
-          <el-icon :size="16"><component :is="item.icon" /></el-icon>
-          <span>{{ t(item.key) }}</span>
-        </RouterLink>
+        <div v-for="group in navGroups" :key="group.key" class="nav-group">
+          <div class="nav-group-label">{{ t(group.key) }}</div>
+          <RouterLink
+            v-for="item in group.items"
+            :key="item.path"
+            :to="item.path"
+            class="nav-item"
+            :class="{ active: isActive(item.path) }"
+          >
+            <LucideIcon :name="item.icon as string" :size="17" />
+            <span>{{ t(item.key) }}</span>
+          </RouterLink>
+        </div>
       </nav>
 
       <div class="sidebar-foot">
@@ -298,6 +356,20 @@ onUnmounted(() => observer?.disconnect());
 }
 
 /* ---------- 侧栏 ---------- */
+.nav-group {
+  margin-bottom: 14px;
+}
+.nav-group-label {
+  padding: 0 12px 6px;
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.nav-group .nav-item {
+  margin-bottom: 2px;
+}
 .sidebar {
   position: fixed;
   top: 0;
