@@ -3,7 +3,8 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import PageHeader from '../components/PageHeader.vue';
 import SectionTabs from '../components/SectionTabs.vue';
-import { gql } from '../api';
+import { downloadText, exportConfig, gql, updateOtaFullUrl } from '../api';
+import ConfigImportDialog from '../components/ConfigImportDialog.vue';
 import { locale, setLocale, t, type Locale } from '../i18n';
 import { ACCENTS, useThemeStore } from '../stores/theme';
 import { readSilentRefresh, writeSilentRefresh } from '../utils/prefs';
@@ -12,7 +13,7 @@ import { formatTime } from '../utils/time';
 
 const theme = useThemeStore();
 
-type Category = 'general' | 'appearance' | 'console' | 'network' | 'security' | 'audit';
+type Category = 'general' | 'appearance' | 'console' | 'network' | 'security' | 'config' | 'audit';
 const cat = ref<Category>('general');
 
 /**
@@ -118,6 +119,7 @@ const categories = computed<Array<{ id: Category; label: string }>>(() => [
   { id: 'console', label: t('settingsExtra.catConsole') },
   { id: 'network', label: t('settingsExtra.catNetwork') },
   { id: 'security', label: t('settingsExtra.catSecurity') },
+  { id: 'config', label: t('config.title') },
   { id: 'audit', label: t('settingsExtra.catAudit') },
 ]);
 
@@ -132,9 +134,10 @@ const form = reactive({
   minErrorSamples: 20,
   /** IP 封禁默认方式：drop=丢弃连接 / status403=返回 403 */
   bannedDefaultMethod: 'drop',
-  /** OTA 更新源地址（空=关闭在线更新） */
+  /** OTA 完整 URL（单输入框；后端拆成 base + sharecode 存储） */
+  otaFullUrl: '',
+  /** 历史两字段仅在 load 时回填到计算值，不再作为两个输入框展示 */
   otaBaseUrl: '',
-  /** OTA 更新源分享码（空=不带 sharecode 参数） */
   otaShareCode: '',
   /** 安全：管理 cookie 仅 HTTPS 传输（需部署在 TLS 之后） */
   cookieSecure: false,
@@ -191,12 +194,13 @@ async function load(): Promise<void> {
         bannedDefaultMethod: string;
         otaBaseUrl: string;
         otaShareCode: string;
+        otaFullUrl: string;
         cookieSecure: boolean;
         corsOrigins: string;
         trustedProxies: string;
       };
     }>(
-      `query { config { consolePath consolePort consoleEnabled defaultProxy minErrorSamples bannedDefaultMethod otaBaseUrl otaShareCode cookieSecure corsOrigins trustedProxies } }`,
+      `query { config { consolePath consolePort consoleEnabled defaultProxy minErrorSamples bannedDefaultMethod otaBaseUrl otaShareCode otaFullUrl cookieSecure corsOrigins trustedProxies } }`,
     );
     form.consolePath = data.config.consolePath;
     form.consolePort = data.config.consolePort;
@@ -204,6 +208,8 @@ async function load(): Promise<void> {
     form.defaultProxy = data.config.defaultProxy;
     form.minErrorSamples = data.config.minErrorSamples ?? 20;
     form.bannedDefaultMethod = data.config.bannedDefaultMethod === 'status403' ? 'status403' : 'drop';
+    // 单输入框回填：历史两字段由后端计算字段拼好，前端无需自己拼接
+    form.otaFullUrl = data.config.otaFullUrl ?? '';
     form.otaBaseUrl = data.config.otaBaseUrl ?? '';
     form.otaShareCode = data.config.otaShareCode ?? '';
     form.cookieSecure = Boolean(data.config.cookieSecure);
@@ -283,17 +289,44 @@ async function saveBannedMethod(): Promise<void> {
   }
 }
 
-/** OTA 更新入口在「关于」页，更新源地址在这里配（以前写死在服务端源码里） */
-async function saveOtaSource(): Promise<void> {
+/** OTA 单输入框：完整 URL 交给后端拆分与校验，历史两字段配置零迁移 */
+async function saveOtaFullUrl(): Promise<void> {
   try {
-    await gql(
-      `mutation($input: UpdateConfigInput!) { updateConfig(input: $input) { otaBaseUrl otaShareCode } }`,
-      { input: { otaBaseUrl: form.otaBaseUrl ?? '', otaShareCode: form.otaShareCode ?? '' } },
-    );
-    ElMessage.success(t('common.saved'));
+    const saved = await updateOtaFullUrl(form.otaFullUrl ?? '');
+    form.otaFullUrl = saved.otaFullUrl ?? '';
+    ElMessage.success(t('config.otaSaved'));
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('config.otaInvalid'));
+    await load();
+  }
+}
+
+/* ---------------------------- 配置加密导出 / 恢复 ---------------------------- */
+const exportPassphrase = ref('');
+const exporting = ref(false);
+const importOpen = ref(false);
+
+async function doExportConfig(): Promise<void> {
+  if (exportPassphrase.value.length < 8) {
+    ElMessage.warning(t('config.passphraseShort'));
+    return;
+  }
+  exporting.value = true;
+  try {
+    const envelope = await exportConfig(exportPassphrase.value);
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    downloadText(`cloudctl-config-${stamp}.json`, envelope);
+    ElMessage.success(t('config.exportDone'));
+    exportPassphrase.value = '';
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  } finally {
+    exporting.value = false;
   }
+}
+
+async function onConfigImported(): Promise<void> {
+  await load();
 }
 
 /** 安全加固三项：cookieSecure / corsOrigins / trustedProxies，均为运行时热生效 */
@@ -375,7 +408,7 @@ onUnmounted(() => window.clearInterval(healthTimer));
               </div>
               <div class="seg">
                 <button v-for="l in locales" :key="l" :class="{ on: locale === l }" @click="setLocale(l)">
-                  {{ l === 'zh' ? '中文' : 'English' }}
+                  {{ l === 'zh' ? t('common.langZh') : t('common.langEn') }}
                 </button>
               </div>
             </div>
@@ -531,27 +564,19 @@ onUnmounted(() => window.clearInterval(healthTimer));
                 </el-select>
               </div>
             </div>
-            <div class="row-item">
+            <div class="row-item row-item--stack">
               <div class="row-main">
-                <div class="row-label">{{ t('settingsExtra.otaBaseUrl') }}</div>
-                <div class="row-hint">{{ t('settingsExtra.otaBaseUrlHint') }}</div>
+                <div class="row-label">{{ t('config.otaFullUrl') }}</div>
+                <div class="row-hint">{{ t('config.otaFullUrlHint') }}</div>
               </div>
-              <div class="ctl ctl--sm">
+              <div class="ota-row">
                 <el-input
-                  v-model="form.otaBaseUrl"
-                  placeholder="https://update.example.com"
+                  v-model="form.otaFullUrl"
+                  class="mono"
+                  :placeholder="t('config.otaFullUrlPlaceholder')"
                   clearable
-                  @change="saveOtaSource"
                 />
-              </div>
-            </div>
-            <div class="row-item">
-              <div class="row-main">
-                <div class="row-label">{{ t('settingsExtra.otaShareCode') }}</div>
-                <div class="row-hint">{{ t('settingsExtra.otaShareCodeHint') }}</div>
-              </div>
-              <div class="ctl ctl--sm">
-                <el-input v-model="form.otaShareCode" :placeholder="t('settingsExtra.otaShareCodePlaceholder')" clearable @change="saveOtaSource" />
+                <button class="btn btn--sm btn--primary" @click="saveOtaFullUrl">{{ t('config.otaSave') }}</button>
               </div>
             </div>
             <div class="row-item">
@@ -664,6 +689,44 @@ onUnmounted(() => window.clearInterval(healthTimer));
           </div>
         </section>
 
+        <!-- ============ 配置加密导出 / 恢复 ============ -->
+        <section v-show="cat === 'config'" class="pane">
+          <h2 class="pane-title">{{ t('config.title') }}</h2>
+          <p class="foot-hint mt0">{{ t('config.desc') }}</p>
+
+          <div class="group">
+            <div class="row-item row-item--stack">
+              <div class="row-main">
+                <div class="row-label">{{ t('config.exportSection') }}</div>
+                <div class="row-hint">{{ t('config.exportDesc') }}</div>
+              </div>
+              <el-input
+                v-model="exportPassphrase"
+                type="password"
+                show-password
+                autocomplete="off"
+                :placeholder="t('config.passphrase')"
+              />
+              <div class="row-hint">{{ t('config.passphraseHint') }}</div>
+              <div class="pane-actions">
+                <button class="btn btn--primary" :disabled="exporting" @click="doExportConfig">
+                  {{ exporting ? t('common.loading') : t('config.exportBtn') }}
+                </button>
+              </div>
+            </div>
+
+            <div class="row-item row-item--stack">
+              <div class="row-main">
+                <div class="row-label">{{ t('config.importSection') }}</div>
+                <div class="row-hint">{{ t('config.importDesc') }}</div>
+              </div>
+              <div class="pane-actions">
+                <button class="btn" @click="importOpen = true">{{ t('config.importBtn') }}</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <!-- ============ 审计日志 ============ -->
         <section v-show="cat === 'audit'" class="pane">
           <h2 class="pane-title">{{ t('settingsExtra.catAudit') }}</h2>
@@ -690,6 +753,8 @@ onUnmounted(() => window.clearInterval(healthTimer));
         </section>
       </div>
     </div>
+
+    <ConfigImportDialog v-model="importOpen" @imported="onConfigImported" />
   </div>
 </template>
 
@@ -808,6 +873,17 @@ onUnmounted(() => window.clearInterval(healthTimer));
 }
 .ctl--sm {
   width: 110px;
+}
+.ota-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+.ota-row :deep(.el-input) {
+  flex: 1;
+  min-width: 0;
 }
 .foot-hint {
   margin: 10px 2px 0;
@@ -937,6 +1013,10 @@ onUnmounted(() => window.clearInterval(healthTimer));
   .ctl--md,
   .ctl--sm {
     width: 100%;
+  }
+  .ota-row {
+    flex-direction: column;
+    align-items: stretch;
   }
   .val {
     text-align: left;

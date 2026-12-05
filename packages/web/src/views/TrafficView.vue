@@ -4,10 +4,11 @@ import { useRoute } from 'vue-router';
 import { Refresh } from '@element-plus/icons-vue';
 import PageHeader from '../components/PageHeader.vue';
 import TrafficDrawer from '../components/TrafficDrawer.vue';
-import { gql } from '../api';
+import { fetchTrafficPage, fetchTrafficUserOptions, gql } from '../api';
 import { t } from '../i18n';
 import { useIsMobile } from '../composables/useMedia';
-import { formatBytes, formatMs, formatTime } from '../utils/time';
+import { formatMs, formatTime } from '../utils/time';
+import { sizeText } from '../utils/traffic-display';
 import { parseRuleTrace } from '../utils/rule-trace';
 import type { TrafficFilter, TrafficRow } from '../types';
 
@@ -29,14 +30,35 @@ const filters = reactive({
   path: '',
   userName: '',
   userNames: [] as string[],
+  /** F9.1：会话页多选跳转时带入的 deviceKey 列表 */
+  deviceKeys: [] as string[],
   method: '',
   kind: '',
   status: '',
+  /** F9.4：模糊搜索文本 + 勾选字段（status 在前端折算成 status/statusPattern） */
+  fuzzyText: '',
   /** 封禁访问：'' = 隐藏（默认） / only = 只看 / all = 全部 */
   banned: '',
 });
+
+/** F9.4：默认勾选路径 / 响应码 / 用户 / 设备，其余按需勾选 */
+const FUZZY_FIELD_OPTIONS: ReadonlyArray<{ value: string; labelKey: string }> = [
+  { value: 'path', labelKey: 'traffic.fuzzyField.path' },
+  { value: 'status', labelKey: 'traffic.fuzzyField.status' },
+  { value: 'userName', labelKey: 'traffic.fuzzyField.userName' },
+  { value: 'deviceKey', labelKey: 'traffic.fuzzyField.deviceKey' },
+  { value: 'reqBody', labelKey: 'traffic.fuzzyField.reqBody' },
+  { value: 'respBody', labelKey: 'traffic.fuzzyField.respBody' },
+  { value: 'sourceIp', labelKey: 'traffic.fuzzyField.sourceIp' },
+  { value: 'ipLocation', labelKey: 'traffic.fuzzyField.ipLocation' },
+];
+const fuzzyFields = ref<string[]>(['path', 'status', 'userName', 'deviceKey']);
+/** P1：列表是否展示爬虫分数列；开启时才向后端请求 @ResolveField */
+const showCrawlerScore = ref(false);
 const filtersOpen = ref(false);
 const route = useRoute();
+/** F9.1：会话页批量跳转带入的筛选条件，展示成可清除的横幅 */
+const hasBatchFilter = computed(() => filters.userNames.length > 0 || filters.deviceKeys.length > 0);
 
 /** 用户筛选：远程搜索 DISTINCT userName */
 const userOptions = ref<string[]>([]);
@@ -44,11 +66,7 @@ const loadingUsers = ref(false);
 async function searchUsers(query: string): Promise<void> {
   loadingUsers.value = true;
   try {
-    const data = await gql<{ trafficUserOptions: string[] }>(
-      `query UserOptions($search: String) { trafficUserOptions(search: $search) }`,
-      { search: query || undefined },
-    );
-    userOptions.value = data.trafficUserOptions;
+    userOptions.value = await fetchTrafficUserOptions(query);
   } catch {
     userOptions.value = [];
   } finally {
@@ -105,31 +123,50 @@ const kinds: Array<{ value: string; key: string }> = [
   { value: 'log', key: 'traffic.kind.log' },
 ];
 
-const LIST_QUERY = `query Traffic($filter: TrafficFilterInput) {
-  traffic(filter: $filter) {
-    total
-    hasMore
-    items {
-      id ts method path query status
-      durationMs matchedRuleId matchedRuleName matchedRules upstreamUrl contentType bodyIsBinary
-      timingRuleMs timingUpstreamMs timingBodyMs reqSize respSize errorType errorMessage
-      clientIp clientIpGeo upstreamIp upstreamPort httpVersion tlsVersion
-      timingDnsMs timingTcpMs timingTlsMs timingTtfbMs timingDownloadMs
-      reqContentType userName accountKey deviceKey tokenHash kind siteName siteId note
-    }
+/**
+ * F9.4：状态码输入支持 5xx / 2xx / 500-599。
+ * 与后端 parseStatusPattern 同口径；非法输入一律忽略，不打断列表查询。
+ */
+function applyStatusInput(filter: TrafficFilter, raw: string): void {
+  const text = raw.trim();
+  if (!text) return;
+  if (/^\d{3}$/.test(text)) {
+    filter.status = Number(text);
+    return;
   }
-}`;
+  if (/^\dxx$/i.test(text) || /^\d{3}-\d{3}$/.test(text)) {
+    filter.statusPattern = text.toUpperCase().replace('XX', 'xx');
+  }
+}
 
-const PROBE_QUERY = `query TrafficProbe($filter: TrafficFilterInput) { traffic(filter: $filter) { total } }`;
+const statusInputInvalid = computed(() => {
+  const text = filters.status.trim();
+  if (!text) return false;
+  return !/^\d{3}$/.test(text) && !/^\dxx$/i.test(text) && !/^\d{3}-\d{3}$/.test(text);
+});
+
+/** 勾选 status 时：模糊文本本身若是状态码，复用状态条件（后端模糊字段白名单不含 status）。 */
+function applyFuzzy(filter: TrafficFilter): void {
+  const text = filters.fuzzyText.trim();
+  if (!text) return;
+  const backendFields = fuzzyFields.value.filter((field) => field !== 'status');
+  if (backendFields.length > 0) {
+    filter.fuzzyFields = backendFields;
+    filter.fuzzyText = text;
+  }
+  if (fuzzyFields.value.includes('status')) applyStatusInput(filter, text);
+}
 
 function buildFilter(limit: number, offset: number): TrafficFilter {
   const filter: TrafficFilter = { limit, offset };
   if (filters.path.trim()) filter.path = filters.path.trim();
   if (filters.userNames.length > 0) filter.userNames = [...filters.userNames];
   else if (filters.userName.trim()) filter.userName = filters.userName.trim();
+  if (filters.deviceKeys.length > 0) filter.deviceKeys = [...filters.deviceKeys];
   if (filters.method) filter.method = filters.method;
   if (filters.kind) filter.kind = filters.kind;
-  if (filters.status.trim() && !Number.isNaN(Number(filters.status))) filter.status = Number(filters.status);
+  applyStatusInput(filter, filters.status);
+  applyFuzzy(filter);
   // 封禁访问：默认隐藏，可在筛选里只看 / 全部
   filter.banned = filters.banned === 'only' || filters.banned === 'all' ? filters.banned : 'hide';
   const hours = RANGES.find((r) => r.key === rangeKey.value)?.hours ?? 0;
@@ -143,13 +180,11 @@ async function load(reset = true): Promise<void> {
   else loadingMore.value = true;
   try {
     const offset = reset ? 0 : rows.value.length;
-    const data = await gql<{ traffic: { items: TrafficRow[]; total: number; hasMore: boolean } }>(LIST_QUERY, {
-      filter: buildFilter(PAGE_SIZE, offset),
-    });
-    rows.value = reset ? data.traffic.items : [...rows.value, ...data.traffic.items];
-    knownTotal.value = data.traffic.total;
-    serverTotal.value = data.traffic.total;
-    hasMore.value = data.traffic.hasMore;
+    const data = await fetchTrafficPage(buildFilter(PAGE_SIZE, offset), showCrawlerScore.value);
+    rows.value = reset ? data.items : [...rows.value, ...data.items];
+    knownTotal.value = data.total;
+    serverTotal.value = data.total;
+    hasMore.value = data.hasMore;
     errorMsg.value = '';
     lastUpdated.value = new Date();
   } catch (e) {
@@ -165,8 +200,8 @@ async function probe(): Promise<void> {
   if (loading.value || loadingMore.value) return;
   if (document.visibilityState === 'hidden') return;
   try {
-    const data = await gql<{ traffic: { total: number } }>(PROBE_QUERY, { filter: buildFilter(1, 0) });
-    serverTotal.value = data.traffic.total;
+    const data = await fetchTrafficPage(buildFilter(1, 0), false);
+    serverTotal.value = data.total;
   } catch {
     /* 探测失败静默：不打扰用户，下个周期再试 */
   }
@@ -176,10 +211,18 @@ function resetFilters(): void {
   filters.path = '';
   filters.userName = '';
   filters.userNames = [];
+  filters.deviceKeys = [];
   filters.method = '';
   filters.kind = '';
   filters.status = '';
+  filters.fuzzyText = '';
+  fuzzyFields.value = ['path', 'status', 'userName', 'deviceKey'];
   filters.banned = '';
+  void load(true);
+}
+
+/** 爬虫分数列是展示偏好，切换立即重查（列表默认不请求 @ResolveField）。 */
+function toggleCrawlerScore(): void {
   void load(true);
 }
 
@@ -225,6 +268,7 @@ async function onTouchEnd(): Promise<void> {
 
 /* ------------------------------- 展示辅助 ------------------------------- */
 function statusClass(s: number): string {
+  if (s === 999) return 'pill--warn';
   if (s >= 500) return 'pill--bad';
   if (s >= 400) return 'pill--warn';
   return 'pill--ok';
@@ -310,6 +354,23 @@ onMounted(async () => {
     filters.path = qp.trim();
     filtersOpen.value = true;
   }
+  // F3.1：从用户页「查看流量」跳转时用 ?userName= 预置筛选
+  const qu = route.query.userName;
+  if (typeof qu === 'string' && qu.trim()) {
+    filters.userName = qu.trim();
+    filtersOpen.value = true;
+  }
+  // F9.1：会话页多选跳转，支持多用户与多设备（逗号分隔），筛选条件在横幅中可见可清除
+  const qus = route.query.userNames;
+  if (typeof qus === 'string' && qus.trim()) {
+    filters.userNames = qus.split(',').map((s) => s.trim()).filter(Boolean);
+    filtersOpen.value = true;
+  }
+  const qd = route.query.deviceKeys;
+  if (typeof qd === 'string' && qd.trim()) {
+    filters.deviceKeys = qd.split(',').map((s) => s.trim()).filter(Boolean);
+    filtersOpen.value = true;
+  }
   void loadBanState();
   await load(true);
   observeSentinel();
@@ -360,6 +421,15 @@ onUnmounted(() => {
       <span v-if="rangeKey === '30d'" class="mono muted range-note">{{ t('traffic.range30dNote') }}</span>
     </div>
 
+    <!-- 会话页批量跳转带入的筛选条件：可见、可一键清除 -->
+    <div v-if="hasBatchFilter" class="batch-filter-banner">
+      <span class="label">{{ t('traffic.batchFilter') }}</span>
+      <span v-for="name in filters.userNames" :key="`u-${name}`" class="pill pill--accent">{{ name }}</span>
+      <span v-for="key in filters.deviceKeys" :key="`d-${key}`" class="pill mono">{{ key }}</span>
+      <span class="grow"></span>
+      <button class="btn btn--sm" @click="resetFilters(); load(true)">{{ t('ruleFilter.clear') }}</button>
+    </div>
+
     <!-- 筛选 -->
     <div class="filters only-desktop">
       <el-input v-model="filters.path" :placeholder="t('traffic.filterPath')" clearable class="f-path" @keyup.enter="load(true)" />
@@ -391,6 +461,19 @@ onUnmounted(() => {
         <el-option :label="t('traffic.bannedFilterAll')" value="all" />
       </el-select>
       <el-input v-model="filters.status" :placeholder="t('traffic.filterStatus')" clearable class="f-status" @keyup.enter="load(true)" />
+      <el-input v-model="filters.fuzzyText" :placeholder="t('traffic.fuzzySearch')" clearable class="f-fuzzy" @keyup.enter="load(true)" />
+      <div class="f-fields-wrap">
+        <span class="label">{{ t('traffic.fuzzyFields') }}</span>
+        <el-checkbox-group v-model="fuzzyFields" class="f-fields">
+          <el-checkbox v-for="opt in FUZZY_FIELD_OPTIONS" :key="opt.value" :value="opt.value">
+            {{ t(opt.labelKey) }}
+          </el-checkbox>
+        </el-checkbox-group>
+        <span v-if="statusInputInvalid" class="mono muted f-hint">{{ t('traffic.fuzzyHint') }}</span>
+      </div>
+      <el-checkbox v-model="showCrawlerScore" class="f-crawler" @change="toggleCrawlerScore">
+        {{ t('traffic.showCrawlerScore') }}
+      </el-checkbox>
       <button class="btn" @click="load(true)">{{ t('common.search') }}</button>
       <button class="btn" @click="resetFilters">{{ t('common.reset') }}</button>
     </div>
@@ -421,6 +504,19 @@ onUnmounted(() => {
             <el-option :label="t('traffic.bannedFilterAll')" value="all" />
           </el-select>
         </div>
+        <el-input v-model="filters.fuzzyText" :placeholder="t('traffic.fuzzySearch')" clearable @keyup.enter="load(true)" />
+        <div class="f-fields-wrap">
+          <span class="label">{{ t('traffic.fuzzyFields') }}</span>
+          <el-checkbox-group v-model="fuzzyFields" class="f-fields">
+            <el-checkbox v-for="opt in FUZZY_FIELD_OPTIONS" :key="opt.value" :value="opt.value">
+              {{ t(opt.labelKey) }}
+            </el-checkbox>
+          </el-checkbox-group>
+          <span v-if="statusInputInvalid" class="mono muted f-hint">{{ t('traffic.fuzzyHint') }}</span>
+        </div>
+        <el-checkbox v-model="showCrawlerScore" class="f-crawler" @change="toggleCrawlerScore">
+          {{ t('traffic.showCrawlerScore') }}
+        </el-checkbox>
         <div class="filters-row">
           <button class="btn" @click="load(true)">{{ t('common.search') }}</button>
           <button class="btn" @click="resetFilters">{{ t('common.reset') }}</button>
@@ -482,13 +578,21 @@ onUnmounted(() => {
             <span class="pill" :class="statusClass(row.status)">{{ row.status }}</span>
           </template>
         </el-table-column>
+        <el-table-column v-if="showCrawlerScore" :label="t('crawler.scoreLabel')" min-width="92">
+          <template #default="{ row }">
+            <span v-if="typeof row.crawlerScore !== 'number'" class="muted">{{ t('common.none') }}</span>
+            <span v-else class="crawler-cell" :class="`crawler-cell--${row.crawlerLabel || 'low'}`">
+              {{ row.crawlerScore }} · {{ t(`crawler.label.${row.crawlerLabel || 'low'}`) }}
+            </span>
+          </template>
+        </el-table-column>
         <el-table-column :label="t('traffic.duration')" min-width="82">
           <template #default="{ row }">
             <span class="mono" :class="durationClass(row.durationMs)">{{ formatMs(row.durationMs) }}</span>
           </template>
         </el-table-column>
         <el-table-column :label="t('traffic.size')" min-width="70">
-          <template #default="{ row }"><span class="mono muted">{{ formatBytes(row.respSize) }}</span></template>
+          <template #default="{ row }"><span class="mono muted">{{ sizeText(row.respSize) }}</span></template>
         </el-table-column>
         <el-table-column :label="t('traffic.filterKind')" min-width="68">
           <template #default="{ row }"><span class="pill">{{ kindLabel(row.kind) }}</span></template>
@@ -524,6 +628,9 @@ onUnmounted(() => {
           <span class="pill pill--mono">{{ row.method }}</span>
           <span class="mono t-path ellipsis">{{ row.path }}</span>
           <span class="pill" :class="statusClass(row.status)">{{ row.status }}</span>
+          <span v-if="showCrawlerScore && typeof row.crawlerScore === 'number'" class="crawler-cell" :class="`crawler-cell--${row.crawlerLabel || 'low'}`">
+            {{ row.crawlerScore }} · {{ t(`crawler.label.${row.crawlerLabel || 'low'}`) }}
+          </span>
         </div>
         <div class="t-line2">
           <span class="mono ellipsis t-who">
@@ -533,7 +640,7 @@ onUnmounted(() => {
           <span v-if="row.clientIp && bannedSet.has(row.clientIp)" class="banned-tag">{{ t('traffic.bannedTag') }}</span>
           <span class="t-metrics">
             <span class="mono" :class="durationClass(row.durationMs)">{{ formatMs(row.durationMs) }}</span>
-            <span class="mono muted">{{ formatBytes(row.respSize) }}</span>
+            <span class="mono muted">{{ sizeText(row.respSize) }}</span>
             <span class="mono muted t-clock">{{ clock(row.ts) }}</span>
           </span>
         </div>
@@ -623,6 +730,39 @@ onUnmounted(() => {
 .f-status {
   width: 116px;
 }
+.f-fuzzy {
+  width: 180px;
+}
+.f-fields-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 100%;
+}
+.f-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+.f-hint {
+  font-size: 10px;
+}
+.f-crawler {
+  white-space: nowrap;
+}
+.crawler-cell {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ok);
+  white-space: nowrap;
+}
+.crawler-cell--medium {
+  color: var(--warn);
+}
+.crawler-cell--high {
+  color: var(--bad);
+}
 .filters--mobile {
   flex-direction: column;
   gap: 8px;
@@ -701,10 +841,10 @@ onUnmounted(() => {
 }
 .t-card {
   background: var(--surface);
-  border: 1px solid rgba(15, 23, 42, 0.06);
+  border: 1px solid var(--line);
   border-radius: 16px;
   padding: 12px 14px;
-  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
+  box-shadow: var(--shadow-soft);
   cursor: pointer;
 }
 .t-card:active {
@@ -778,7 +918,7 @@ onUnmounted(() => {
 }
 .new-banner .banner-btn {
   background: var(--surface);
-  border-color: #cfd9ff;
+  border-color: var(--accent-24);
   color: var(--accent);
 }
 .load-more {
@@ -809,7 +949,7 @@ onUnmounted(() => {
   line-height: 1;
   padding: 2.5px 6px;
   border-radius: 999px;
-  color: var(--warn, #d97706);
+  color: var(--warn);
   border: 1px solid currentColor;
   white-space: nowrap;
 }
@@ -826,5 +966,21 @@ onUnmounted(() => {
   padding-top: 5px;
   border-top: 1px dashed var(--line-soft);
   min-width: 0;
+}
+.batch-filter-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--accent-24);
+  border-radius: 12px;
+  background: var(--accent-8);
+}
+.batch-filter-banner .label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
 }
 </style>

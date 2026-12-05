@@ -184,7 +184,38 @@ model Rule {
 model RuleGroup {
   id        String   @id @default(cuid())
   name      String
+  /// 组描述
+  description String @default("")
+  /// 颜色标识 #rrggbb，用于卡片色条（前端校验格式）
+  color       String @default("")
+  /// 组内规则自动生效的默认参数（JSON 文本，A 组 8 项）
+  defaultParams String @default("{}")
   createdAt DateTime @default(now())
+}
+
+/// 手动标记的爬虫路径（判定时查表，不落 TrafficLog 外键）
+model CrawlerPathMark {
+  id        String   @id @default(cuid())
+  /// 被标记路径（不带前导 /）
+  path      String
+  /// exact | prefix（本期禁止 regex，避免 ReDoS）
+  matchType String   @default("prefix")
+  note      String?
+  createdAt DateTime @default(now())
+
+  @@index([path])
+}
+
+/// 文件管理元数据：磁盘仍沿用 data/rule-assets，assetName 与 Rule.responseFile 逻辑关联
+model ManagedFile {
+  id           String   @id @default(cuid())
+  /// rule-assets 下服务端生成的文件名（cXXXX.ext）
+  assetName    String   @unique
+  originalName String
+  contentType  String
+  size         Int
+  uploadedAt   DateTime @default(now())
+  note         String?
 }
 
 /// 用户组（身份模块校验通过后得到 groupId，供规则作用域过滤）
@@ -203,6 +234,18 @@ model BannedIp {
   method    String   @default("drop")
   createdAt DateTime @default(now())
   expiresAt DateTime?
+}
+
+/// IP 身份附加信息：批量标记 + 白名单共用一张轻量表（避免为两项功能各建一张表）。
+/// 白名单语义：whitelisted=true 的 IP 即使命中 BannedIp 也放行（可信/放行）。
+model IpMeta {
+  /// 归一化后的 IP（去 ::ffff: 前缀），与 BannedIp.ip 口径一致
+  ip          String   @id
+  /// 批量备注/标记文本；null 或空串表示未标记
+  tag         String?
+  whitelisted Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
 }
 
 /// 管理操作审计日志（detail 为 JSON 文本）
@@ -275,6 +318,12 @@ model TrafficLog {
   clientIpGeo       String @default("")
   // 备注标记：ip_banned=IP 封禁拦截（流量页可筛选，默认隐藏）
   note              String?
+  // 爬虫判定快照（0-100 / high|medium|low）；展示时由 CrawlerService 实时计算覆盖
+  crawlerScore      Int?
+  crawlerLabel      String?
+  crawlerManualFlag Boolean @default(false)
+  // JSON 文本：path/header/cors 三维命中明细
+  crawlerHits       String?
 
   @@index([path, ts])
   @@index([userName, ts])

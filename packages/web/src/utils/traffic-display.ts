@@ -1,0 +1,98 @@
+import { formatBytes } from './time';
+import type { HeaderPair } from '../types';
+
+/** IP 属地可能是纯文本，也可能是后端序列化的 JSON（country/region/city）。 */
+export function geoText(raw: string | null | undefined): string {
+  if (!raw) return '';
+  const value = String(raw).trim();
+  if (!value) return '';
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>;
+      return [obj.country, obj.region, obj.city]
+        .filter((part): part is string => typeof part === 'string' && part.length > 0)
+        .join(' ');
+    }
+    return typeof parsed === 'string' ? parsed : '';
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * 体大小口径（需求 1.9）：未知 / 未采集 → 「—」，真空体 → 0 B。
+ * 不能直接调用 formatBytes(null)，后者会把 null 当成 0。
+ */
+export function sizeText(size: number | null | undefined): string {
+  if (size === null || size === undefined || !Number.isFinite(size) || size < 0) return '—';
+  return formatBytes(size);
+}
+
+/** 状态码 0 / 缺失表示没有收到响应，展示为「—」而不是误导性的 0。 */
+export function statusText(status: number | null | undefined): string {
+  if (typeof status !== 'number' || !Number.isFinite(status) || status <= 0) return '—';
+  return String(status);
+}
+
+/** 请求/响应头：后端统一存 JSON 文本，兼容原始 "Key: Value" 行。 */
+export function parseHeaderPairs(raw: string | null | undefined): HeaderPair[] {
+  if (!raw) return [];
+  const text = String(raw).trim();
+  if (!text) return [];
+  try {
+    const value = JSON.parse(text) as unknown;
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      return Object.entries(value as Record<string, unknown>).map(([key, item]) => ({
+        key,
+        value: Array.isArray(item) ? item.join(', ') : item === null || item === undefined ? '' : String(item),
+      }));
+    }
+  } catch {
+    /* 非 JSON：按原始头逐行解析 */
+  }
+  return text.split(/\r?\n/).reduce<HeaderPair[]>((out, line) => {
+    const idx = line.indexOf(':');
+    if (idx > 0) out.push({ key: line.slice(0, idx).trim(), value: line.slice(idx + 1).trim() });
+    return out;
+  }, []);
+}
+
+export function headerValue(pairs: readonly HeaderPair[], name: string): string {
+  return pairs.find((p) => p.key.toLowerCase() === name.toLowerCase())?.value ?? '';
+}
+
+export function looksJson(text: string | null | undefined): boolean {
+  if (!text) return false;
+  const value = String(text).trim();
+  if (!value.startsWith('{') && !value.startsWith('[')) return false;
+  try {
+    JSON.parse(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function prettyText(text: string | null | undefined): string {
+  if (!text) return '';
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2);
+  } catch {
+    return String(text);
+  }
+}
+
+export function languageOf(contentType: string | null | undefined, body: string | null | undefined): string {
+  const ct = String(contentType ?? '').toLowerCase();
+  if (ct.includes('json') || looksJson(body)) return 'json';
+  if (ct.includes('html')) return 'html';
+  if (ct.includes('xml')) return 'xml';
+  if (ct.includes('javascript') || ct.includes('ecmascript')) return 'javascript';
+  return 'plaintext';
+}
+
+export function shortCt(contentType: string | null | undefined): string {
+  if (!contentType) return '';
+  return String(contentType).split(';')[0].trim();
+}

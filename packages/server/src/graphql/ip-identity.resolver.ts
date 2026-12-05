@@ -41,6 +41,8 @@ export class IpIdentityResolver {
       accountKey: r.accountKey,
       banned: r.banned,
       banExpiresAt: r.banExpiresAt,
+      tag: r.tag,
+      whitelisted: r.whitelisted,
     }));
   }
 }

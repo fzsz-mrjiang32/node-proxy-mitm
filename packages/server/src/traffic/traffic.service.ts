@@ -1,9 +1,9 @@
-import { Injectable, Logger, NotFoundException, type OnModuleInit } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, type OnModuleInit } from '@nestjs/common';
 import type { Prisma, TrafficLog } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { redactBody, redactHeaders } from '../common/redact';
+import { isSensitiveKey, redactBody, redactHeaders } from '../common/redact';
 import { decodeStoredBody, encodeStoredBody, looksBinary } from '../common/body';
-import { toJsonText } from '../common/json-field';
+import { fromJsonText, toJsonText } from '../common/json-field';
 import { lookupGeo } from '../common/ip-geo';
 import { ProtocolService } from '../protocol/protocol.service';
 import { serializeTrace, type RuleTraceEntry } from '../rules/rule-trace';
@@ -65,9 +65,17 @@ export interface TrafficFilter {
   userName?: string;
   userNames?: string[];
   deviceKey?: string;
+  /** 多设备过滤：会话批量导出响应时按会话 deviceKey 集合过滤 */
+  deviceKeys?: string[];
   kind?: string;
   /** 封禁访问：only=只看 / all=全部 / hide=隐藏（默认） */
   banned?: 'only' | 'all' | 'hide';
+  /** 状态码范围语法：5xx / 2xx / 500-599；非法格式忽略 */
+  statusPattern?: string;
+  /** 模糊搜索字段白名单 */
+  fuzzyFields?: string[];
+  /** 模糊文本 */
+  fuzzyText?: string;
   limit?: number;
   offset?: number;
 }
@@ -84,12 +92,13 @@ const TRAFFIC_MAX_ROWS = Math.max(10_000, Number(process.env.TRAFFIC_MAX_ROWS ??
 /** 审计日志总行数上限 */
 const AUDIT_MAX_ROWS = Math.max(5_000, Number(process.env.AUDIT_MAX_ROWS ?? 50_000));
 
-/** 状态码分布 */
+/** 状态码分布；999（drop 封禁记录）单列 sBlocked，不计入 s5xx */
 export interface StatusBuckets {
   s2xx: number;
   s3xx: number;
   s4xx: number;
   s5xx: number;
+  sBlocked: number;
 }
 
 /** 按小时聚合（hour 为 ISO 字符串，前端自行本地化展示） */
@@ -98,6 +107,44 @@ export interface HourlyBucket {
   total: number;
   matched: number;
   p95: number;
+}
+
+/** 清空历史响应命令（与 GraphQL ClearTrafficInput 结构一致） */
+export interface ClearTrafficCommand {
+  mode: string;
+  before?: Date | null;
+  all?: boolean | null;
+}
+
+export interface ClearResultView {
+  count: number;
+  /** delete（物理删除）| clear_body（仅清响应体，保留头/状态/耗时） */
+  mode: 'delete' | 'clear_body';
+}
+
+/** 兼容 delete_records 旧命名，统一规范化为 delete */
+export function normalizeClearMode(raw: string): 'delete' | 'clear_body' {
+  const mode = String(raw ?? '').trim().toLowerCase();
+  if (mode === 'delete' || mode === 'delete_records') return 'delete';
+  if (mode === 'clear_body') return 'clear_body';
+  throw new BadRequestException({
+    status: 400,
+    msg: 'mode 只支持 delete（物理删除）或 clear_body（仅清响应体）',
+    data: null,
+  });
+}
+
+/** 响应导出时隐私头占位符（Q4/Q6 决策） */
+export const EXPORT_REDACTED = '<redacted>';
+
+function redactHeadersForExport(text: string | null): Record<string, unknown> {
+  const parsed = fromJsonText<unknown>(text, null);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    out[key] = isSensitiveKey(key) ? EXPORT_REDACTED : value;
+  }
+  return out;
 }
 
 export interface StatsSnapshot {
@@ -133,6 +180,103 @@ export function quantile(sorted: number[], q: number): number {
 /** 保留 2 位小数（接口对外一律用 number，避免长尾浮点） */
 function round2(v: number): number {
   return Math.round(v * 100) / 100;
+}
+
+/** 状态码范围：[gte, lt) 左闭右开，与 Prisma IntFilter 对齐 */
+export interface StatusRange {
+  gte: number;
+  lt: number;
+}
+
+/**
+ * 解析状态码范围语法（纯函数，无 DB 依赖，便于单测）：
+ * - `5xx` / `2xx`：一位数字 + xx → [d*100, (d+1)*100)，0xx 无意义按非法处理；
+ * - `500-599`：三位数字区间 → [start, end+1)。
+ * 非法格式返回 null。口径：忽略该条件而不是抛 BAD_REQUEST —— 查询筛选是弱一致性 UI
+ * 输入（用户可能正在输入半成品），抛错会打断整页流量列表。
+ */
+export function parseStatusPattern(raw: string | null | undefined): StatusRange | null {
+  if (typeof raw !== 'string') return null;
+  const pattern = raw.trim();
+  if (!pattern) return null;
+
+  const wildcard = /^(\d)xx$/i.exec(pattern);
+  if (wildcard) {
+    const digit = Number(wildcard[1]);
+    if (digit < 1 || digit > 9) return null;
+    return { gte: digit * 100, lt: (digit + 1) * 100 };
+  }
+
+  const range = /^(\d{3})-(\d{3})$/.exec(pattern);
+  if (range) {
+    const start = Number(range[1]);
+    const end = Number(range[2]);
+    if (start > end) return null;
+    return { gte: start, lt: end + 1 };
+  }
+  return null;
+}
+
+/** fuzzyFields 展示名 → TrafficLog 落库列名 */
+const FUZZY_FIELD_MAP: Readonly<Record<string, string>> = {
+  path: 'path',
+  userName: 'userName',
+  deviceKey: 'deviceKey',
+  reqBody: 'reqBody',
+  respBody: 'respBody',
+  sourceIp: 'clientIp',
+  ipLocation: 'clientIpGeo',
+};
+
+/**
+ * 流量查询 where 构造（纯函数，单测直接覆盖 statusPattern / 模糊字段）。
+ * 模糊条件放在 AND 数组里，与 banned 的 OR 条件保持「与」关系，互不覆盖。
+ */
+export function buildTrafficWhere(f: TrafficFilter): Prisma.TrafficLogWhereInput {
+  const where: Prisma.TrafficLogWhereInput = {};
+  // SQLite 的 LIKE 对 ASCII 本身不区分大小写，且 SQLite 连接器不支持 mode 参数
+  if (f.path) where.path = { contains: f.path };
+  if (f.method) where.method = f.method.toUpperCase();
+
+  const range = parseStatusPattern(f.statusPattern);
+  if (range) where.status = { gte: range.gte, lt: range.lt };
+  else if (typeof f.status === 'number') where.status = f.status;
+
+  if (f.from || f.to) where.ts = { gte: f.from, lte: f.to };
+  if (f.userName) where.userName = { contains: f.userName };
+  if (Array.isArray(f.userNames) && f.userNames.length > 0) {
+    const names = f.userNames.filter((n) => typeof n === 'string' && n.length > 0);
+    if (names.length > 0) where.userName = { in: names };
+  }
+  if (f.deviceKey) where.deviceKey = f.deviceKey;
+  if (Array.isArray(f.deviceKeys) && f.deviceKeys.length > 0) {
+    const keys = [...new Set(f.deviceKeys.filter((k) => typeof k === 'string' && k.trim()))];
+    if (keys.length > 0) where.deviceKey = { in: keys };
+  }
+  if (f.kind) where.kind = f.kind;
+
+  // 封禁访问筛选：only=只看拦截记录 / hide=隐藏（默认）/ all=全部。
+  // Prisma 的 not 不匹配 NULL 行，隐藏时必须显式 OR 上 note IS NULL。
+  if (f.banned === 'only') where.note = 'ip_banned';
+  else if (f.banned === 'hide') where.OR = [{ note: null }, { NOT: { note: 'ip_banned' } }];
+
+  // 模糊搜索：勾选字段之间取 OR。reqBody/respBody 是大字段，LIKE 走不了索引——
+  // 不做额外索引，靠 take/limit 与 30 天保留策略兜底，仅在用户显式勾选时纳入条件。
+  const text = typeof f.fuzzyText === 'string' ? f.fuzzyText.trim() : '';
+  const fields = Array.isArray(f.fuzzyFields) ? f.fuzzyFields : [];
+  if (text && fields.length > 0) {
+    const ors: Prisma.TrafficLogWhereInput[] = [];
+    for (const rawField of fields) {
+      const column = typeof rawField === 'string' ? FUZZY_FIELD_MAP[rawField.trim()] : undefined;
+      if (!column) continue;
+      ors.push({ [column]: { contains: text } } as Prisma.TrafficLogWhereInput);
+    }
+    if (ors.length > 0) {
+      const existing = Array.isArray(where.AND) ? where.AND : where.AND ? [where.AND] : [];
+      where.AND = [...existing, { OR: ors }];
+    }
+  }
+  return where;
 }
 
 // 由 TrafficModule 提供并导出：AuthModule 与 AppModule 共享同一实例，
@@ -319,24 +463,7 @@ export class TrafficService implements OnModuleInit {
   }
 
   private buildWhere(f: TrafficFilter): Prisma.TrafficLogWhereInput {
-    const where: Prisma.TrafficLogWhereInput = {};
-    // SQLite 的 LIKE 对 ASCII 本身不区分大小写，且 SQLite 连接器不支持 mode 参数
-    if (f.path) where.path = { contains: f.path };
-    if (f.method) where.method = f.method.toUpperCase();
-    if (typeof f.status === 'number') where.status = f.status;
-    if (f.from || f.to) where.ts = { gte: f.from, lte: f.to };
-    if (f.userName) where.userName = { contains: f.userName };
-    if (Array.isArray(f.userNames) && f.userNames.length > 0) {
-      const names = f.userNames.filter((n) => typeof n === 'string' && n.length > 0);
-      if (names.length > 0) where.userName = { in: names };
-    }
-    if (f.deviceKey) where.deviceKey = f.deviceKey;
-    if (f.kind) where.kind = f.kind;
-    // 封禁访问筛选：only=只看拦截记录 / hide=隐藏（默认）/ all=全部。
-    // 注意 Prisma 的 not 不匹配 NULL 行，隐藏时必须显式 OR 上 note IS NULL。
-    if (f.banned === 'only') where.note = 'ip_banned';
-    else if (f.banned === 'hide') where.OR = [{ note: null }, { NOT: { note: 'ip_banned' } }];
-    return where;
+    return buildTrafficWhere(f);
   }
 
   async query(f: TrafficFilter): Promise<{ items: TrafficLog[]; total: number; hasMore: boolean }> {
@@ -420,7 +547,8 @@ export class TrafficService implements OnModuleInit {
     const matched = logs.filter((l) => !!l.matchedRuleId).length;
     // 错误率只统计「有状态码」的样本：403 拦截等早期分支也带状态码，
     // 但个别历史记录可能 status=0，不能因为一条脏数据就否定全部样本。
-    const withStatus = logs.filter((l) => l.status > 0);
+    // 999=drop 封禁记录，不是服务端响应：按 F9.3 从错误率的分子与分母中一并排除。
+    const withStatus = logs.filter((l) => l.status > 0 && l.status !== 999);
     const errors = withStatus.filter((l) => l.status >= 400).length;
     const avg = total ? logs.reduce((s, l) => s + l.durationMs, 0) / total : 0;
 
@@ -430,10 +558,11 @@ export class TrafficService implements OnModuleInit {
     const p95 = round2(quantile(durations, 0.95));
     const p99 = round2(quantile(durations, 0.99));
 
-    // ---- 状态码分布 ----
-    const statusBuckets: StatusBuckets = { s2xx: 0, s3xx: 0, s4xx: 0, s5xx: 0 };
+    // ---- 状态码分布：999 单列 blocked，从 s5xx 拆出（F9.3）----
+    const statusBuckets: StatusBuckets = { s2xx: 0, s3xx: 0, s4xx: 0, s5xx: 0, sBlocked: 0 };
     for (const l of logs) {
-      if (l.status >= 200 && l.status < 300) statusBuckets.s2xx += 1;
+      if (l.status === 999) statusBuckets.sBlocked += 1;
+      else if (l.status >= 200 && l.status < 300) statusBuckets.s2xx += 1;
       else if (l.status >= 300 && l.status < 400) statusBuckets.s3xx += 1;
       else if (l.status >= 400 && l.status < 500) statusBuckets.s4xx += 1;
       else if (l.status >= 500) statusBuckets.s5xx += 1;
@@ -501,5 +630,79 @@ export class TrafficService implements OnModuleInit {
       hourly,
       topPaths,
     };
+  }
+
+  /* ------------------------------ v1 增量：清空 / 导出 ------------------------------ */
+
+  /** 清空范围：all=全部；否则必须是 before 时间点（避免误删） */
+  private clearWhere(command: ClearTrafficCommand): Prisma.TrafficLogWhereInput {
+    if (command.all === true) return {};
+    const raw = command.before;
+    const before = raw instanceof Date ? raw : new Date(String(raw ?? ''));
+    if (!Number.isFinite(before.getTime())) {
+      throw new BadRequestException({ status: 400, msg: '请指定 all=true 或合法的 before 时间点', data: null });
+    }
+    return { ts: { lt: before } };
+  }
+
+  /** 二次确认前的影响条数；clear_body 模式只统计真正有响应体的记录 */
+  async countToClear(command: ClearTrafficCommand): Promise<number> {
+    const mode = normalizeClearMode(command.mode);
+    const where = this.clearWhere(command);
+    if (mode === 'clear_body') where.respBody = { not: null };
+    return this.prisma.trafficLog.count({ where });
+  }
+
+  /**
+   * 清空历史响应。
+   * - delete：物理删除记录（含头/状态/耗时）；
+   * - clear_body：仅把 respBody 置空，保留头、状态、耗时，便于继续排障。
+   */
+  async clear(command: ClearTrafficCommand): Promise<ClearResultView> {
+    const mode = normalizeClearMode(command.mode);
+    const where = this.clearWhere(command);
+    if (mode === 'clear_body') {
+      const result = await this.prisma.trafficLog.updateMany({
+        where: { ...where, respBody: { not: null } },
+        data: { respBody: null },
+      });
+      return { count: result.count, mode };
+    }
+    const result = await this.prisma.trafficLog.deleteMany({ where });
+    await this.reclaimDisk(result.count);
+    return { count: result.count, mode };
+  }
+
+  /**
+   * 按筛选条件导出响应 JSON（上限 500 条，避免大详情拖垮内存）。
+   * 敏感头（authorization/cookie/token 等）用 <redacted> 占位。
+   */
+  async exportResponses(filter: TrafficFilter): Promise<string> {
+    const rows = await this.prisma.trafficLog.findMany({
+      where: this.buildWhere(filter),
+      orderBy: { ts: 'desc' },
+      take: 500,
+    });
+    const items = rows.map((row) => ({
+      id: row.id,
+      ts: row.ts.toISOString(),
+      method: row.method,
+      path: row.path,
+      status: row.status,
+      durationMs: row.durationMs,
+      contentType: row.contentType,
+      reqHeaders: redactHeadersForExport(row.reqHeaders),
+      respHeaders: redactHeadersForExport(row.respHeaders),
+      reqBody: row.reqBody,
+      respBody: row.respBody,
+      bodyIsBinary: row.bodyIsBinary,
+      matchedRuleId: row.matchedRuleId,
+      userName: row.userName,
+    }));
+    return JSON.stringify(
+      { version: 1, exportedAt: new Date().toISOString(), count: items.length, items },
+      null,
+      2,
+    );
   }
 }

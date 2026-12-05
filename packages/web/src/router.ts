@@ -20,6 +20,11 @@ export const router = createRouter({
         { path: 'traffic', name: 'traffic', component: () => import('./views/TrafficView.vue') },
         { path: 'rules', name: 'rules', component: () => import('./views/RulesView.vue') },
 
+        // 管理：文件 / 统计 / 规则组（T04）
+        { path: 'files', name: 'files', component: () => import('./views/FilesView.vue') },
+        { path: 'stats', name: 'stats', component: () => import('./views/StatsManageView.vue') },
+        { path: 'rule-groups', name: 'rule-groups', component: () => import('./views/RuleGroupsView.vue') },
+
         // 网关：站点 / 端口 / DNS 三个子页
         { path: 'gateway', name: 'gateway', component: () => import('./views/GatewayView.vue') },
         { path: 'gateway/ports', name: 'gateway-ports', component: () => import('./views/GatewayPortsView.vue') },

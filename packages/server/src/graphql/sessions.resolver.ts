@@ -1,10 +1,20 @@
-import { Args, ID, Int, Mutation, Query, Resolver } from '@nestjs/graphql';
+import { Args, Context, ID, Int, Mutation, Query, Resolver } from '@nestjs/graphql';
 import { UseGuards } from '@nestjs/common';
+import type { Request } from 'express';
 import type { Session } from '@prisma/client';
 import { SessionsService } from '../traffic/sessions.service';
 import { BannedService } from '../traffic/banned.service';
+import { BannedIpService } from '../traffic/banned-ip.service';
+import { IpMetaService, normalizeIps } from '../traffic/ip-meta.service';
+import { TrafficService } from '../traffic/traffic.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { AuditService } from '../audit/audit.service';
+import { auditMeta } from '../common/audit-context';
+import { pickClientIp } from '../common/client-ip';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { BatchResultModel, BannedDeviceModel, ExportResultModel, SessionModel, SessionPageModel } from './types';
+
+type ResolverContext = { req?: Request };
 
 function toSessionModel(s: Session): SessionModel {
   return {
@@ -30,6 +40,11 @@ export class SessionsResolver {
   constructor(
     private readonly sessionsService: SessionsService,
     private readonly bannedService: BannedService,
+    private readonly bannedIps: BannedIpService,
+    private readonly ipMeta: IpMetaService,
+    private readonly traffic: TrafficService,
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
   ) {}
 
   @Query(() => SessionPageModel)
@@ -123,5 +138,79 @@ export class SessionsResolver {
   @Mutation(() => ExportResultModel)
   async exportSessions(@Args('ids', { type: () => [ID] }) ids: string[]): Promise<ExportResultModel> {
     return { json: await this.sessionsService.exportSessions(ids) };
+  }
+
+  /**
+   * 批量导出所选会话的流量响应（F9.1）：复用 T02 的 exportResponses，
+   * 按会话关联的 deviceKey 过滤；被封禁会话的响应也要能导出，故 banned='all'。
+   * 没有 deviceKey 的会话（CLI 场景）对应不到流量记录，返回空导出而不会把全库导出。
+   */
+  @Mutation(() => ExportResultModel)
+  async exportSessionsResponses(
+    @Args('ids', { type: () => [ID] }) ids: string[],
+    @Context() ctx?: ResolverContext,
+  ): Promise<ExportResultModel> {
+    const rows = await this.sessionsService.findByIds(ids);
+    const deviceKeys = [...new Set(rows.map((r) => r.deviceKey).filter((k): k is string => !!k))];
+    const json =
+      deviceKeys.length > 0
+        ? await this.traffic.exportResponses({ deviceKeys, banned: 'all', limit: 500 })
+        : JSON.stringify(
+            { version: 1, exportedAt: new Date().toISOString(), count: 0, items: [] },
+            null,
+            2,
+          );
+    await this.audit.record({
+      action: 'session.exportResponsesBatch',
+      ...auditMeta(ctx),
+      detail: { ids, sessions: rows.length, deviceKeys: deviceKeys.length },
+    });
+    return { json };
+  }
+
+  /**
+   * 批量封禁会话关联的设备与 IP（F9.1）：
+   * 设备走 BannedService（与单条封禁语义一致），IP 从流量表一次取全后走 BannedIpService。
+   * 受保护 IP / 白名单 IP 跳过；返回处理的会话数。
+   */
+  @Mutation(() => BatchResultModel)
+  async banSessionDevices(
+    @Args('ids', { type: () => [ID] }) ids: string[],
+    @Args('reason', { type: () => String, nullable: true }) reason?: string,
+    @Context() ctx?: ResolverContext,
+  ): Promise<BatchResultModel> {
+    const rows = await this.sessionsService.findByIds(ids);
+    const devices = [...new Set(rows.map((r) => r.deviceKey).filter((k): k is string => !!k))];
+    const deviceCount = await this.bannedService.banMany(devices, reason);
+
+    const req = ctx?.req ?? null;
+    const protectedIps = await this.bannedIps.protectedIps(req ? pickClientIp(req) : null);
+    const ipRows =
+      devices.length > 0
+        ? await this.prisma.trafficLog.findMany({
+            where: { deviceKey: { in: devices }, clientIp: { not: null } },
+            distinct: ['clientIp'],
+            select: { clientIp: true },
+          })
+        : [];
+    const ips = [...new Set(ipRows.map((r) => normalizeIps([r.clientIp ?? ''])[0]).filter((ip): ip is string => !!ip))];
+
+    let ipCount = 0;
+    for (const ip of ips) {
+      if (protectedIps.includes(ip) || (await this.ipMeta.isWhitelisted(ip))) continue;
+      try {
+        await this.bannedIps.ban(ip, reason?.trim() || '会话关联设备封禁', null, protectedIps, 'drop');
+        ipCount += 1;
+      } catch {
+        // 单条 IP 失败（如本机保护）不影响其余目标
+      }
+    }
+
+    await this.audit.record({
+      action: 'session.banDevicesBatch',
+      ...auditMeta(ctx),
+      detail: { ids, sessions: rows.length, devices: deviceCount, ips: ipCount, reason: reason ?? null },
+    });
+    return { count: rows.length };
   }
 }

@@ -79,6 +79,17 @@ type CertificateDetail {
   validTo: String!
 }
 
+type ClearResult {
+  count: Int!
+  mode: String!
+}
+
+input ClearTrafficInput {
+  all: Boolean
+  before: DateTime
+  mode: String!
+}
+
 type Config {
   bannedDefaultMethod: String!
   consoleEnabled: Boolean!
@@ -91,10 +102,24 @@ type Config {
   loginExpiredStatus: Int
   minErrorSamples: Int!
   otaBaseUrl: String!
+  otaFullUrl: String!
   otaShareCode: String!
   theme: String!
   trustedProxies: String!
   upstreamBase: String!
+}
+
+type ConfigDiff {
+  changes: [ConfigDiffField!]!
+  exportedAt: String!
+  version: String!
+}
+
+type ConfigDiffField {
+  changed: Boolean!
+  current: String!
+  field: String!
+  incoming: String!
 }
 
 type ConsoleLog {
@@ -108,6 +133,14 @@ type ConsoleLogPage {
   items: [ConsoleLog!]!
   lastSeq: Int!
   total: Int!
+}
+
+type CrawlerPathMark {
+  createdAt: DateTime!
+  id: ID!
+  matchType: String!
+  note: String
+  path: String!
 }
 
 input CreateRuleInput {
@@ -209,6 +242,14 @@ input GatewayPortInput {
   tls: Boolean
 }
 
+input HostHtmlInput {
+  base64: String!
+  filename: String!
+  overwrite: Boolean
+  path: String!
+  status: Int
+}
+
 type HourlyBucket {
   hour: String!
   matched: Int!
@@ -235,7 +276,9 @@ type IpIdentity {
   geo: String!
   ip: String!
   lastSeen: DateTime!
+  tag: String
   userName: String
+  whitelisted: Boolean!
 }
 
 type JsonSample {
@@ -260,20 +303,25 @@ type KickResult {
 }
 
 type Mutation {
+  addCrawlerPathMark(matchType: String!, note: String, path: String!): CrawlerPathMark!
   appendRewriteStep(mode: String = "append", ruleId: ID!, step: String!): Boolean!
   banDevice(deviceKey: String!, reason: String): Boolean!
   banIp(expiresAt: DateTime, ip: String!, method: String, reason: String): BannedIp!
+  banIps(ips: [String!]!, method: String): BatchResult!
   banSession(id: ID!, reason: String): Boolean!
+  banSessionDevices(ids: [ID!]!, reason: String): BatchResult!
   batchBanSessions(ids: [ID!]!, reason: String): BatchResult!
   batchDeleteRules(ids: [ID!]!): BatchResult!
   batchSetPriority(ids: [ID!]!, start: Int!, step: Int!): BatchResult!
   batchToggleRules(enabled: Boolean!, ids: [ID!]!): BatchResult!
   batchUnbanSessions(ids: [ID!]!): BatchResult!
+  clearTrafficResponses(input: ClearTrafficInput!): ClearResult!
   createCertificate(altNames: String, challenge: String, dnsAccountId: String, domain: String!, keyType: String): Certificate!
+  createHtmlHostRule(input: HostHtmlInput!): Rule!
   createIdentityModule(config: String, kind: String!, name: String!, note: String): IdentityModule!
   createRule(input: CreateRuleInput!): Rule!
   createRuleFromTraffic(action: String!, id: ID!): Rule!
-  createRuleGroup(name: String!): RuleGroup!
+  createRuleGroup(input: RuleGroupInput!): RuleGroup!
   createSelfSignedCert(altNames: String, domain: String!): Certificate!
   createSite(input: SiteInput!): Site!
   createSiteFromDomain(dnsAccountId: String, domain: String!, issueCert: Boolean, listenPort: Int, protocols: String, sourcePath: String, targetHost: String!, targetPath: String, targetPort: Int!, targetScheme: String, tlsPort: Int): Site!
@@ -284,7 +332,7 @@ type Mutation {
   deleteGatewayPort(id: ID!): [GatewayPort!]!
   deleteIdentityModule(id: ID!): Boolean!
   deleteRule(id: ID!): Boolean!
-  deleteRuleGroup(id: ID!): Boolean!
+  deleteRuleGroup(id: ID!, mode: String): Boolean!
   deleteSite(id: ID!): Boolean!
   deleteUserGroup(id: ID!): Boolean!
   detectPublicIp: String!
@@ -292,12 +340,17 @@ type Mutation {
   enableWafPreset(key: String!): Int!
   exportRules(ids: [ID!]!): ExportResult!
   exportSessions(ids: [ID!]!): ExportResult!
+  exportSessionsResponses(ids: [ID!]!): ExportResult!
+  exportTrafficResponses(filter: TrafficFilterInput!): ExportResult!
   generateRewriteStep(input: JsonStepInput!): StepPreview!
+  importConfig(apply: Boolean!, passphrase: String!, payload: String!): ConfigDiff!
   issueCertificate(id: ID!, staging: Boolean): String!
   kickSessions(ids: [ID!]!): [KickResult!]!
+  markTrafficCrawler(id: ID!): Boolean!
   moveRulesToGroup(groupId: ID, ids: [ID!]!): BatchResult!
   moveSessionsToGroup(groupId: ID, ids: [ID!]!): BatchResult!
   previewRewrite(jsonSample: String!, ruleId: ID!): RewritePreview!
+  removeCrawlerPathMark(id: ID!): Boolean!
   renameRuleGroup(id: ID!, name: String!): RuleGroup!
   renameUserGroup(id: ID!, name: String!): UserGroup!
   reorderRules(items: [PriorityInput!]!): Boolean!
@@ -308,21 +361,27 @@ type Mutation {
   savePluginConfig(config: String!, id: ID!): [Plugin!]!
   saveProcessConfig(consoleEnabled: Boolean, consolePath: String, consolePort: Int): String!
   saveRuntimeConfig(defaultProxy: Boolean, theme: String, upstreamBase: String): String!
+  setGroupRulesEnabled(enabled: Boolean!, groupId: ID!): BatchResult!
   setIdentityModuleScope(id: ID!, siteIds: [String!]!): Boolean!
   setRulesUserGroupScope(ids: [ID!]!, scope: String!): BatchResult!
+  tagIps(ips: [String!]!, tag: String): BatchResult!
   testDnsToken(apiToken: String!): [String!]!
   togglePlugin(enabled: Boolean!, id: ID!): [Plugin!]!
   toggleRule(enabled: Boolean!, id: ID!): Rule!
   toggleSite(enabled: Boolean!, id: ID!): Site!
   unbanDevice(deviceKey: String!): Boolean!
   unbanIp(ip: String!): Boolean!
+  unbanIps(ips: [String!]!): BatchResult!
   unbanSession(id: ID!): Boolean!
   updateConfig(input: UpdateConfigInput!): Config!
   updateIdentityModule(config: String, enabled: Boolean, id: ID!, kind: String, name: String, note: String): IdentityModule!
+  updateOtaFullUrl(url: String!): Config!
   updateRule(input: UpdateRuleInput!): Rule!
+  updateRuleGroup(id: ID!, input: RuleGroupInput!): RuleGroup!
   updateSite(id: ID!, input: SiteInput!): Site!
   uploadCertificate(altNames: String, certPem: String!, domain: String!, keyPem: String!): Certificate!
   upsertDnsRecord(accountId: String!, input: DnsRecordInput!, zoneId: String!): DnsRecord!
+  whitelistIps(enabled: Boolean!, ips: [String!]!): BatchResult!
 }
 
 type PathCount {
@@ -365,15 +424,19 @@ type Query {
   config: Config!
   consoleLogs(level: String, limit: Int, offset: Int): ConsoleLogPage!
   consoleLogsSince(afterSeq: Int!, limit: Int): [ConsoleLog!]!
+  countTrafficToClear(input: ClearTrafficInput!): Int!
+  crawlerPathMarks: [CrawlerPathMark!]!
   dnsAccounts: [DnsAccount!]!
   dnsRecords(accountId: String!, zoneId: String!): [DnsRecord!]!
   dnsZones(accountId: String!): [DnsZone!]!
+  exportConfig(passphrase: String!): String!
   gatewayPorts: [GatewayPort!]!
   identityModules: [IdentityModule!]!
   ipIdentities(keyword: String, onlyBound: Boolean, range: String, take: Int): [IpIdentity!]!
   localMachineIps: [String!]!
   plugins: [Plugin!]!
   ports: [PortStatus!]!
+  previewConfigImport(passphrase: String!, payload: String!): ConfigDiff!
   ruleGroups: [RuleGroup!]!
   ruleJsonSample(pathContains: String, ruleId: ID!): JsonSample!
   rules: [Rule!]!
@@ -433,8 +496,18 @@ type Rule {
 }
 
 type RuleGroup {
+  color: String!
   createdAt: DateTime!
+  defaultParams: String!
+  description: String!
   id: ID!
+  name: String!
+}
+
+input RuleGroupInput {
+  color: String
+  defaultParams: String
+  description: String
   name: String!
 }
 
@@ -546,6 +619,7 @@ type StatusBuckets {
   s3xx: Int!
   s4xx: Int!
   s5xx: Int!
+  sBlocked: Int!
 }
 
 type StepPreview {
@@ -559,12 +633,15 @@ input TrafficFilterInput {
   banned: String
   deviceKey: String
   from: DateTime
+  fuzzyFields: [String!]
+  fuzzyText: String
   kind: String
   limit: Int
   method: String
   offset: Int
   path: String
   status: Int
+  statusPattern: String
   to: DateTime
   userName: String
   userNames: [String!]
@@ -576,6 +653,10 @@ type TrafficLog {
   clientIp: String
   clientIpGeo: String!
   contentType: String
+  crawlerHits: String!
+  crawlerLabel: String!
+  crawlerManualFlag: Boolean!
+  crawlerScore: Int!
   deviceKey: String
   durationMs: Int!
   errorMessage: String

@@ -47,7 +47,7 @@ const saving = ref(false);
 const initial = reactive({ name: '', method: '', path: '' });
 
 function defaultName(action: 'mock' | 'rewrite', path: string): string {
-  return `${action === 'mock' ? 'Mock' : 'Rewrite'} /${path}`;
+  return `${action === 'mock' ? t('rules.interceptAndReturn') : 'Rewrite'} /${path}`;
 }
 
 function prettyJson(text: string | null): string {
@@ -155,7 +155,7 @@ async function submit(): Promise<void> {
         <div class="label">{{ t('generate.action') }}</div>
         <div class="seg seg--block">
           <button :class="{ on: form.action === 'mock' }" @click="form.action = 'mock'">
-            {{ t('generate.actionMock') }}
+            {{ t('rules.interceptAndReturnAction') }}
           </button>
           <button :class="{ on: form.action === 'rewrite' }" @click="form.action = 'rewrite'">
             {{ t('generate.actionRewrite') }}
@@ -184,13 +184,13 @@ async function submit(): Promise<void> {
 
       <template v-if="form.action === 'mock'">
         <div class="field">
-          <div class="label">{{ t('generate.status') }}</div>
+          <div class="label">{{ t('rules.interceptAndReturnStatus') }}</div>
           <el-input v-model.number="form.mockStatus" type="number" />
         </div>
         <div class="field">
-          <div class="label">{{ t('generate.body') }}</div>
+          <div class="label">{{ t('rules.interceptAndReturnBody') }}</div>
           <CodeEditor v-model="form.mockBody" :language="mockBodyLang" :min-height="160" :max-height="320" />
-          <div class="hint">{{ t('rules.mockBodyHint') }}</div>
+          <div class="hint">{{ t('rules.interceptAndReturnHint') }}</div>
         </div>
       </template>
     </div>

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, reactive, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { ArrowDown, ArrowUp, Plus } from '@element-plus/icons-vue';
 import PageHeader from '../components/PageHeader.vue';
@@ -12,7 +13,20 @@ import { t } from '../i18n';
 import { useIsCoarsePointer, useIsMobile } from '../composables/useMedia';
 import type { BatchResult, ExportResult, Rule, RuleGroup, UserGroup } from '../types';
 
-const rules = ref<Rule[]>([]);
+const allRules = ref<Rule[]>([]);
+/** F7.3：?groupId= 自动开启过滤；allRules 保留全量，过滤只影响展示与批量选择 */
+const groupFilter = ref('');
+const rules = computed<Rule[]>(() =>
+  groupFilter.value ? allRules.value.filter((r) => r.ruleGroupId === groupFilter.value) : allRules.value,
+);
+const groupFilterName = computed(
+  () => ruleGroups.value.find((g) => g.id === groupFilter.value)?.name ?? groupFilter.value,
+);
+const defaultsApplied = ref(false);
+const priorityOverride = ref<number | null>(null);
+const route = useRoute();
+const router = useRouter();
+
 const loading = ref(false);
 const saving = ref(false);
 const dialogOpen = ref(false);
@@ -112,6 +126,39 @@ function parseScope(raw: string | null): string[] {
   }
 }
 
+/**
+ * F7.4：新建规则时按所选组的 defaultParams 预填 A 组 8 项。
+ * 只覆盖有明确值的字段；priority 单独记到 priorityOverride，保存时带上。
+ */
+function applyGroupDefaults(groupId: string): void {
+  defaultsApplied.value = false;
+  priorityOverride.value = null;
+  if (!groupId || editingId.value) return;
+  const group = ruleGroups.value.find((g) => g.id === groupId);
+  if (!group) return;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(group.defaultParams || '{}') as unknown;
+  } catch {
+    return;
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+  const d = raw as Record<string, unknown>;
+  if (typeof d.enabled === 'boolean') form.enabled = d.enabled;
+  if (typeof d.matchMethod === 'string') form.matchMethod = d.matchMethod;
+  if (typeof d.action === 'string') form.action = d.action;
+  if (typeof d.mockStatus === 'number') form.mockStatus = d.mockStatus;
+  if (typeof d.delayMs === 'number') form.delayMs = d.delayMs;
+  if (Array.isArray(d.scopeSiteIds)) {
+    form.scopeSiteIds = d.scopeSiteIds.filter((v): v is string => typeof v === 'string');
+  }
+  if (typeof d.userGroupScope === 'string') form.userGroupScope = d.userGroupScope;
+  if (typeof d.priority === 'number') priorityOverride.value = d.priority;
+  defaultsApplied.value = true;
+}
+
+watch(() => form.ruleGroupId, applyGroupDefaults);
+
 async function load(): Promise<void> {
   loading.value = true;
   try {
@@ -121,9 +168,9 @@ async function load(): Promise<void> {
       ruleGroups: RuleGroup[];
       userGroups: UserGroup[];
     }>(
-      `query { rules { ${RULE_FIELDS} } sites { id name listenPort } ruleGroups { id name } userGroups { id name } }`,
+      `query { rules { ${RULE_FIELDS} } sites { id name listenPort } ruleGroups { id name description color defaultParams createdAt } userGroups { id name } }`,
     );
-    rules.value = [...data.rules].sort((a, b) => a.priority - b.priority);
+    allRules.value = [...data.rules].sort((a, b) => a.priority - b.priority);
     sites.value = data.sites;
     ruleGroups.value = data.ruleGroups ?? [];
     userGroups.value = data.userGroups ?? [];
@@ -166,6 +213,11 @@ function openCreate(): void {
     responseFileType: '',
     smartContentType: true,
   });
+  // 从规则组页跳来时，新建规则默认归入该组并带入默认参数
+  if (groupFilter.value) form.ruleGroupId = groupFilter.value;
+  defaultsApplied.value = false;
+  priorityOverride.value = null;
+  if (form.ruleGroupId) applyGroupDefaults(form.ruleGroupId);
   fileSize.value = null;
   fileName.value = '';
   dialogTab.value = 'basic';
@@ -205,6 +257,8 @@ function openEdit(rule: Rule): void {
     responseFileType: rule.responseFileType ?? '',
     smartContentType: rule.smartContentType !== false,
   });
+  defaultsApplied.value = false;
+  priorityOverride.value = null;
   fileSize.value = null;
   fileName.value = '';
   dialogTab.value = 'basic';
@@ -282,7 +336,7 @@ async function save(): Promise<void> {
         input: { id: editingId.value, ...input },
       });
     } else {
-      const priority = (rules.value.at(-1)?.priority ?? 0) + 10;
+      const priority = priorityOverride.value ?? ((rules.value.at(-1)?.priority ?? 0) + 10);
       await gql(`mutation($input: CreateRuleInput!) { createRule(input: $input) { id } }`, {
         input: { ...input, priority },
       });
@@ -380,10 +434,12 @@ async function toggle(rule: Rule): Promise<void> {
 
 /* ---------------------------- 排序（唯一一套控件） ---------------------------- */
 async function persistOrder(next: Rule[]): Promise<void> {
-  next.forEach((r, i) => {
-    r.priority = (i + 1) * 10;
-  });
-  rules.value = [...next];
+  const priorityById = new Map<string, number>();
+  next.forEach((r, i) => priorityById.set(r.id, (i + 1) * 10));
+  // 过滤视图下只更新可见规则，未过滤的规则保持原优先级
+  allRules.value = allRules.value.map((r) =>
+    priorityById.has(r.id) ? { ...r, priority: priorityById.get(r.id) ?? r.priority } : r,
+  );
   try {
     await gql(`mutation($items: [PriorityInput!]!) { reorderRules(items: $items) }`, {
       items: next.map((r) => ({ id: r.id, priority: r.priority })),
@@ -569,7 +625,7 @@ function actionClass(action: string): string {
 }
 
 function actionLabel(action: string): string {
-  if (action === 'mock') return t('rules.mock');
+  if (action === 'mock') return t('rules.interceptAndReturn');
   if (action === 'rewrite') return t('rules.rewrite');
   if (action === 'drop') return t('rules.actionDrop');
   if (action === 'redirect') return t('rules.actionRedirect');
@@ -577,7 +633,18 @@ function actionLabel(action: string): string {
   return t('rules.passthrough');
 }
 
-onMounted(load);
+/** F7.3：URL 带 groupId 时自动开启过滤；地址变化（含返回清除）即时同步 */
+function syncGroupFilter(): void {
+  const q = route.query.groupId;
+  groupFilter.value = typeof q === 'string' && q.trim() ? q.trim() : '';
+}
+
+watch(() => route.query.groupId, syncGroupFilter);
+
+onMounted(() => {
+  syncGroupFilter();
+  void load();
+});
 </script>
 
 <template>
@@ -599,6 +666,14 @@ onMounted(load);
         </button>
       </template>
     </PageHeader>
+
+    <div v-if="groupFilter" class="group-filter-banner">
+      <span>{{ t('ruleFilter.active', { name: groupFilterName }) }}</span>
+      <span class="grow"></span>
+      <button class="btn btn--sm" @click="groupFilter = ''; void router.push({ path: '/rules' })">
+        {{ t('ruleFilter.clear') }}
+      </button>
+    </div>
 
     <div v-if="rules.length === 0 && !loading" class="card card--tight empty">{{ t('rules.empty') }}</div>
 
@@ -721,9 +796,14 @@ onMounted(load);
       <el-tabs v-model="dialogTab" class="rule-tabs">
         <!-- ============ 基础设置 ============ -->
         <el-tab-pane :label="t('rules.tabBasic')" name="basic">
-          <div class="form">
-            <div class="field">
-              <div class="label">{{ t('rules.name') }}</div>
+          <p class="cat-hint">{{ t('ruleCategories.hint') }}</p>
+
+          <!-- F8.1 分类 1：匹配条件 -->
+          <details class="cat-group" open>
+            <summary>{{ t('ruleCategories.match') }}</summary>
+            <div class="form">
+              <div class="field">
+                <div class="label">{{ t('rules.name') }}</div>
               <el-input v-model="form.name" />
             </div>
 
@@ -741,29 +821,27 @@ onMounted(load);
               </div>
             </div>
 
-            <div class="field">
-              <div class="label">{{ t('rules.scope') }}</div>
+            </div>
+          </details>
+
+          <!-- F8.1 分类 2：作用范围（含规则组与默认参数提示） -->
+          <details class="cat-group" open>
+            <summary>{{ t('ruleCategories.scope') }}</summary>
+            <div class="form">
+              <div class="field">
+                <div class="label">{{ t('rules.scope') }}</div>
               <el-select v-model="form.scopeSiteIds" multiple clearable :placeholder="t('rules.scopeGlobal')">
                 <el-option v-for="s in sites" :key="s.id" :label="`${s.name} (:${s.listenPort})`" :value="s.id" />
               </el-select>
               <div class="hint">{{ t('rules.scopeHint') }}</div>
             </div>
 
-            <div class="grid-2">
-              <div class="field">
-                <div class="label">{{ t('rules.rewriteMode') }}</div>
-                <el-select v-model="form.rewriteMode">
-                  <el-option label="LEGACY" value="LEGACY" />
-                  <el-option label="HEADERS" value="HEADERS" />
-                  <el-option label="STEPS" value="STEPS" />
-                </el-select>
-              </div>
-              <div class="field">
-                <div class="label">{{ t('rules.ruleGroup') }}</div>
-                <el-select v-model="form.ruleGroupId" clearable :placeholder="t('rules.noGroup')">
-                  <el-option v-for="g in ruleGroups" :key="g.id" :label="g.name" :value="g.id" />
-                </el-select>
-              </div>
+            <div class="field">
+              <div class="label">{{ t('rules.ruleGroup') }}</div>
+              <el-select v-model="form.ruleGroupId" clearable :placeholder="t('rules.noGroup')">
+                <el-option v-for="g in ruleGroups" :key="g.id" :label="g.name" :value="g.id" />
+              </el-select>
+              <div v-if="defaultsApplied" class="hint hint--ok">{{ t('ruleFilter.defaultsApplied') }}</div>
             </div>
 
             <div class="field">
@@ -774,11 +852,18 @@ onMounted(load);
               </el-select>
             </div>
 
-            <div class="grid-2">
-              <div class="field">
-                <div class="label">{{ t('rules.action') }}</div>
+            </div>
+          </details>
+
+          <!-- F8.1 分类 3：动作 -->
+          <details class="cat-group" open>
+            <summary>{{ t('ruleCategories.action') }}</summary>
+            <div class="form">
+              <div class="grid-2">
+                <div class="field">
+                  <div class="label">{{ t('rules.action') }}</div>
                 <el-select v-model="form.action">
-                  <el-option :label="t('rules.mock')" value="mock" />
+                  <el-option :label="t('rules.interceptAndReturn')" value="mock" />
                   <el-option :label="t('rules.rewrite')" value="rewrite" />
                   <el-option :label="t('rules.passthrough')" value="passthrough" />
                   <el-option :label="t('rules.actionDrop')" value="drop" />
@@ -838,18 +923,34 @@ onMounted(load);
 
             <template v-if="isMock">
               <div class="field">
-                <div class="label">{{ t('rules.mockStatus') }}</div>
+                <div class="label">{{ t('rules.interceptAndReturnStatus') }}</div>
                 <el-input v-model.number="form.mockStatus" type="number" />
               </div>
               <div class="field">
-                <div class="label">{{ t('rules.mockBody') }}</div>
+                <div class="label">{{ t('rules.interceptAndReturnBody') }}</div>
                 <CodeEditor v-model="form.mockBody" :language="mockBodyLang" :min-height="150" :max-height="300" />
-                <div class="hint">{{ t('rules.mockBodyHint') }}</div>
+                <div class="hint">{{ t('rules.interceptAndReturnHint') }}</div>
               </div>
             </template>
 
-            <!-- 响应文件：仅 mock / rewrite -->
-            <div v-if="showFile" class="field">
+            </div>
+          </details>
+
+          <!-- F8.1 分类 4：响应改写（含响应文件） -->
+          <details class="cat-group" open>
+            <summary>{{ t('ruleCategories.rewrite') }}</summary>
+            <div class="form">
+              <div class="field">
+                <div class="label">{{ t('rules.rewriteMode') }}</div>
+                <el-select v-model="form.rewriteMode">
+                  <el-option label="LEGACY" value="LEGACY" />
+                  <el-option label="HEADERS" value="HEADERS" />
+                  <el-option label="STEPS" value="STEPS" />
+                </el-select>
+              </div>
+
+              <!-- 响应文件：仅 mock / rewrite -->
+              <div v-if="showFile" class="field">
               <div class="label">{{ t('rules.responseFile') }}</div>
               <div class="upload-row">
                 <button class="btn btn--sm" type="button" :disabled="uploading" @click="pickFile">
@@ -875,20 +976,35 @@ onMounted(load);
                 <div class="label">{{ t('rules.responseFileType') }}</div>
                 <el-input v-model="form.responseFileType" :placeholder="t('rules.responseFileTypePlaceholder')" />
               </div>
-              <input ref="fileInput" type="file" class="hidden-file" @change="onFileChange" />
+              <!-- F1.11：显式接受 html/htm，后端 AssetService 已支持并智能推断 text/html -->
+              <input
+                ref="fileInput"
+                type="file"
+                class="hidden-file"
+                accept=".html,.htm,.json,.xml,.css,.js,.mjs,.txt,.csv,.svg,.png,.jpg,.jpeg,.gif,.webp,.ico,.pdf,.woff2,.woff,.ttf,.wasm"
+                @change="onFileChange"
+              />
             </div>
 
-            <div class="grid-2">
-              <div class="field">
-                <div class="label">{{ t('rules.note') }}</div>
+            </div>
+          </details>
+
+          <!-- F8.1 分类 5：高级（备注 / 启停） -->
+          <details class="cat-group">
+            <summary>{{ t('ruleCategories.advanced') }}</summary>
+            <div class="form">
+              <div class="grid-2">
+                <div class="field">
+                  <div class="label">{{ t('rules.note') }}</div>
                 <el-input v-model="form.note" />
               </div>
               <div class="field">
                 <div class="label">{{ t('rules.enabled') }}</div>
                 <el-switch v-model="form.enabled" />
               </div>
+              </div>
             </div>
-          </div>
+          </details>
         </el-tab-pane>
 
         <!-- ============ 触发条件 ============ -->
@@ -988,7 +1104,7 @@ onMounted(load);
   padding: 10px 28px calc(10px + env(safe-area-inset-bottom));
   background: var(--surface);
   border-top: 1px solid var(--line);
-  box-shadow: 0 -10px 30px -20px rgba(15, 23, 42, 0.6);
+  box-shadow: var(--shadow-card);
 }
 .batch-dock-inner {
   max-width: 1180px;
@@ -1067,7 +1183,7 @@ onMounted(load);
   background: var(--surface);
   border: 1px solid var(--line-soft);
   border-radius: 16px;
-  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 16px 32px -30px rgba(16, 24, 40, 0.4);
+  box-shadow: var(--shadow-card);
   cursor: pointer;
   transition: border-color 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
 }
@@ -1082,10 +1198,10 @@ onMounted(load);
 }
 .rule-card.drag-over {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(47, 92, 246, 0.12);
+  box-shadow: 0 0 0 3px var(--accent-16);
 }
 .drag-handle {
-  color: #c3cad5;
+  color: var(--muted);
   font-size: 15px;
   line-height: 1;
   cursor: grab;
@@ -1159,6 +1275,60 @@ onMounted(load);
   flex: none;
 }
 
+.cat-hint {
+  margin: 0 0 12px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.cat-group {
+  margin-bottom: 10px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--field);
+}
+.cat-group > summary {
+  padding: 11px 0;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+  cursor: pointer;
+  list-style: none;
+}
+.cat-group > summary::-webkit-details-marker {
+  display: none;
+}
+.cat-group > summary::before {
+  content: '▸';
+  margin-right: 7px;
+  color: var(--accent);
+}
+.cat-group[open] > summary::before {
+  content: '▾';
+}
+.cat-group > .form {
+  padding-bottom: 12px;
+}
+.group-filter-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--accent-24);
+  border-radius: 12px;
+  background: var(--accent-8);
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.grow {
+  flex: 1;
+}
+.hint--ok {
+  color: var(--ok);
+}
 .form {
   display: flex;
   flex-direction: column;

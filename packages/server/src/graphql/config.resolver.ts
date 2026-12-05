@@ -1,10 +1,53 @@
-import { Args, Int, Mutation, Query, Resolver } from '@nestjs/graphql';
+import { Args, Context, Int, Mutation, Query, Resolver } from '@nestjs/graphql';
 import { BadRequestException, UseGuards } from '@nestjs/common';
-import { AppConfigService } from '../config/app-config.service';
+import type { Request } from 'express';
+import { AppConfigService, type AppConfigView } from '../config/app-config.service';
 import { TrafficService } from '../traffic/traffic.service';
+import { ConfigCryptoService } from '../config/config-crypto.service';
+import {
+  buildConfigPayload,
+  diffConfig,
+  payloadDigest,
+  restartRequiredFields,
+  sanitizeIncoming,
+  type ConfigPayload,
+} from '../config/config-export';
+import { parseOtaFullUrl, toOtaFullUrl } from '../config/ota-url';
+import { AuditService } from '../audit/audit.service';
+import { auditMeta } from '../common/audit-context';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
-import { ConfigModel, StatsModel, UpdateConfigInput, VersionInfoModel } from './types';
+import {
+  ConfigDiffModel,
+  ConfigModel,
+  StatsModel,
+  UpdateConfigInput,
+  VersionInfoModel,
+} from './types';
 import { VersionService } from '../version/version.service';
+
+type ResolverContext = { req?: Request };
+
+/** AppConfigView → GraphQL ConfigModel（含计算字段 otaFullUrl） */
+function toConfigModel(c: AppConfigView): ConfigModel {
+  return {
+    upstreamBase: c.upstreamBase,
+    loginExpiredStatus: c.loginExpiredStatus,
+    loginExpiredMessage: c.loginExpiredMessage,
+    consolePath: c.consolePath,
+    consoleEnabled: c.consoleEnabled,
+    consolePort: c.consolePort,
+    defaultProxy: c.defaultProxy,
+    theme: c.theme,
+    minErrorSamples: c.minErrorSamples,
+    bannedDefaultMethod: c.bannedDefaultMethod,
+    otaBaseUrl: c.otaBaseUrl,
+    otaShareCode: c.otaShareCode,
+    otaFullUrl: toOtaFullUrl(c.otaBaseUrl, c.otaShareCode),
+    cookieSecure: c.cookieSecure,
+    corsOrigins: c.corsOrigins,
+    trustedProxies: c.trustedProxies,
+  };
+}
 
 @Resolver()
 @UseGuards(JwtAuthGuard)
@@ -13,33 +56,18 @@ export class ConfigResolver {
     private readonly appConfig: AppConfigService,
     private readonly trafficService: TrafficService,
     private readonly versionService: VersionService,
+    private readonly crypto: ConfigCryptoService,
+    private readonly audit: AuditService,
   ) {}
 
   @Query(() => ConfigModel)
   async config(): Promise<ConfigModel> {
-    const c = await this.appConfig.get();
-    return {
-      upstreamBase: c.upstreamBase,
-      loginExpiredStatus: c.loginExpiredStatus,
-      loginExpiredMessage: c.loginExpiredMessage,
-      consolePath: c.consolePath,
-      consoleEnabled: c.consoleEnabled,
-      consolePort: c.consolePort,
-      defaultProxy: c.defaultProxy,
-      theme: c.theme,
-      minErrorSamples: c.minErrorSamples,
-      bannedDefaultMethod: c.bannedDefaultMethod,
-      otaBaseUrl: c.otaBaseUrl,
-      otaShareCode: c.otaShareCode,
-      cookieSecure: c.cookieSecure,
-      corsOrigins: c.corsOrigins,
-      trustedProxies: c.trustedProxies,
-    };
+    return toConfigModel(await this.appConfig.get());
   }
 
   @Mutation(() => ConfigModel)
   async updateConfig(@Args('input', { type: () => UpdateConfigInput }) input: UpdateConfigInput): Promise<ConfigModel> {
-    let c;
+    let c: AppConfigView;
     try {
       c = await this.appConfig.update({
         upstreamBase: input.upstreamBase,
@@ -59,23 +87,86 @@ export class ConfigResolver {
     }
     // 更新源可能变了，版本缓存跟着作废
     this.versionService.clearCache();
-    return {
-      upstreamBase: c.upstreamBase,
-      loginExpiredStatus: c.loginExpiredStatus,
-      loginExpiredMessage: c.loginExpiredMessage,
-      consolePath: c.consolePath,
-      consoleEnabled: c.consoleEnabled,
-      consolePort: c.consolePort,
-      defaultProxy: c.defaultProxy,
-      theme: c.theme,
-      minErrorSamples: c.minErrorSamples,
-      bannedDefaultMethod: c.bannedDefaultMethod,
-      otaBaseUrl: c.otaBaseUrl,
-      otaShareCode: c.otaShareCode,
-      cookieSecure: c.cookieSecure,
-      corsOrigins: c.corsOrigins,
-      trustedProxies: c.trustedProxies,
-    };
+    return toConfigModel(c);
+  }
+
+  /**
+   * OTA 单输入框：后端把完整 URL 拆成 otaBaseUrl + otaShareCode 两字段存库，
+   * 历史两字段配置零迁移（完整 URL 由计算字段回填）。
+   */
+  @Mutation(() => ConfigModel)
+  async updateOtaFullUrl(@Args('url') url: string, @Context() ctx?: ResolverContext): Promise<ConfigModel> {
+    const parts = parseOtaFullUrl(url);
+    const c = await this.appConfig.update({ otaBaseUrl: parts.baseUrl, otaShareCode: parts.shareCode });
+    this.versionService.clearCache();
+    // 分享码是敏感项：审计只记 baseUrl，不记 shareCode
+    await this.audit.record({
+      action: 'config.updateOtaFullUrl',
+      ...auditMeta(ctx),
+      detail: { baseUrl: parts.baseUrl, hasShareCode: !!parts.shareCode },
+    });
+    return toConfigModel(c);
+  }
+
+  /** 加密导出：返回 base64 JSON 信封文本；口令不落库、不进审计 */
+  @Query(() => String)
+  async exportConfig(
+    @Args('passphrase') passphrase: string,
+    @Context() ctx?: ResolverContext,
+  ): Promise<string> {
+    const payload = buildConfigPayload(await this.appConfig.get());
+    const envelope = this.crypto.encrypt(payload, passphrase);
+    await this.audit.record({
+      action: 'config.export',
+      ...auditMeta(ctx),
+      detail: { version: payload.version, digest: payloadDigest(payload) },
+    });
+    return envelope;
+  }
+
+  /** 恢复前差异预览：解密 + 逐字段比对，不落库 */
+  @Query(() => ConfigDiffModel)
+  async previewConfigImport(
+    @Args('passphrase') passphrase: string,
+    @Args('payload') payload: string,
+  ): Promise<ConfigDiffModel> {
+    const incoming = this.crypto.decrypt(payload, passphrase) as unknown as ConfigPayload;
+    return diffConfig(await this.appConfig.get(), incoming);
+  }
+
+  /**
+   * 恢复配置：apply=false 只预览（复用 preview 口径）；apply=true 白名单写库。
+   * 未知字段忽略，进程级字段恢复后由前端提示"需重启"。
+   */
+  @Mutation(() => ConfigDiffModel)
+  async importConfig(
+    @Args('passphrase') passphrase: string,
+    @Args('payload') payload: string,
+    @Args('apply') apply: boolean,
+    @Context() ctx?: ResolverContext,
+  ): Promise<ConfigDiffModel> {
+    const incoming = this.crypto.decrypt(payload, passphrase) as unknown as ConfigPayload;
+    const diff = diffConfig(await this.appConfig.get(), incoming);
+    if (!apply) return diff;
+
+    const changedFields = diff.changes.filter((c) => c.changed).map((c) => c.field);
+    await this.audit.record({
+      action: 'config.import',
+      ...auditMeta(ctx),
+      detail: {
+        version: diff.version,
+        digest: payloadDigest(incoming),
+        changedFields,
+        restartRequired: restartRequiredFields(diff),
+      },
+    });
+    try {
+      await this.appConfig.update(sanitizeIncoming(incoming));
+    } catch (e) {
+      throw new BadRequestException(`恢复配置失败：${String(e instanceof Error ? e.message : e)}`);
+    }
+    this.versionService.clearCache();
+    return diff;
   }
 
   @Query(() => StatsModel)
@@ -100,6 +191,7 @@ export class ConfigResolver {
         s3xx: s.statusBuckets.s3xx,
         s4xx: s.statusBuckets.s4xx,
         s5xx: s.statusBuckets.s5xx,
+        sBlocked: s.statusBuckets.sBlocked,
       },
       series: s.series,
       hourly: s.hourly,

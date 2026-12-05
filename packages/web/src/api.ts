@@ -1,18 +1,37 @@
 import { hmacSha256Hex, randomNonce, sha256Hex } from './utils/hmac';
 import { CONSOLE_BASE, withBase } from './base';
 import type {
+  BatchResult,
+  ClearResult,
+  ClearTrafficInput,
+  ConfigDiff,
+  ConfigModel,
   DnsRecord,
   DnsRecordInput,
   DnsZone,
+  ExportResult,
   GenerateStepInput,
   IpIdentityRange,
   IpIdentityRow,
+  CrawlerPathMark,
+  HostHtmlInput,
   JsonSample,
+  KickResult,
+  ManagedFile,
+  ManagedFileDeleteResult,
+  ManagedFileUploadResult,
   ReplayInput,
   ReplayResult,
   RewritePreview,
+  Rule,
   RuleAssetUploadResult,
+  RuleGroup,
+  RuleGroupInput,
   StepPreview,
+  TrafficFilter,
+  TrafficNear,
+  TrafficPage,
+  TrafficRow,
 } from './types';
 
 /**
@@ -487,4 +506,395 @@ export async function deleteDnsRecord(accountId: string, zoneId: string, recordI
     { accountId, zoneId, recordId },
   );
   return data.deleteDnsRecord;
+}
+
+/* ---------------------------- 流量详情 v1（T03） ---------------------------- */
+
+const CRAWLER_MARK_FIELDS = 'id path matchType note createdAt';
+
+/** 列出手动标记的爬虫路径 */
+export async function fetchCrawlerPathMarks(): Promise<CrawlerPathMark[]> {
+  const data = await gql<{ crawlerPathMarks: CrawlerPathMark[] }>(
+    `query CrawlerPathMarks { crawlerPathMarks { ${CRAWLER_MARK_FIELDS} } }`,
+  );
+  return data.crawlerPathMarks;
+}
+
+/** 新增爬虫路径标记（同 path + matchType 重复时服务端返回 CONFLICT） */
+export async function addCrawlerPathMark(
+  path: string,
+  matchType: string,
+  note?: string | null,
+): Promise<CrawlerPathMark> {
+  const data = await gql<{ addCrawlerPathMark: CrawlerPathMark }>(
+    `mutation AddCrawlerPathMark($path: String!, $matchType: String!, $note: String) {
+      addCrawlerPathMark(path: $path, matchType: $matchType, note: $note) { ${CRAWLER_MARK_FIELDS} }
+    }`,
+    { path, matchType, note: note ?? null },
+  );
+  return data.addCrawlerPathMark;
+}
+
+/** 删除爬虫路径标记 */
+export async function removeCrawlerPathMark(id: string): Promise<boolean> {
+  const data = await gql<{ removeCrawlerPathMark: boolean }>(
+    `mutation RemoveCrawlerPathMark($id: ID!) { removeCrawlerPathMark(id: $id) }`,
+    { id },
+  );
+  return data.removeCrawlerPathMark;
+}
+
+/**
+ * 给单条流量打手动标记。
+ * 后端真实签名只有 `id` 一个参数（置 crawlerManualFlag=true），不接受 `marked`；
+ * 该标记仅作审计快照，不参与实时评分（评分只认路径标记库）。
+ */
+export async function markTrafficCrawler(id: string): Promise<boolean> {
+  const data = await gql<{ markTrafficCrawler: boolean }>(
+    `mutation MarkTrafficCrawler($id: ID!) { markTrafficCrawler(id: $id) }`,
+    { id },
+  );
+  return data.markTrafficCrawler;
+}
+
+/** 一键托管 HTML：上传文件 + 建组 + 建路径规则（重复路径需 overwrite=true） */
+export async function createHtmlHostRule(input: HostHtmlInput): Promise<Rule> {
+  const data = await gql<{ createHtmlHostRule: Rule }>(
+    `mutation CreateHtmlHostRule($input: HostHtmlInput!) {
+      createHtmlHostRule(input: $input) {
+        id name enabled priority matchPath action mockStatus responseFile
+        responseFileType smartContentType ruleGroupId
+      }
+    }`,
+    { input },
+  );
+  return data.createHtmlHostRule;
+}
+
+/** 按筛选条件导出响应 JSON（后端对敏感头做 <redacted> 占位并写审计） */
+export async function exportTrafficResponses(filter: TrafficFilter): Promise<string> {
+  const data = await gql<{ exportTrafficResponses: { json: string } }>(
+    `mutation ExportTrafficResponses($filter: TrafficFilterInput!) {
+      exportTrafficResponses(filter: $filter) { json }
+    }`,
+    { filter },
+  );
+  return data.exportTrafficResponses.json;
+}
+
+/**
+ * 流量字段投影：列表默认不取爬虫字段（避免每行一次标记库查询），
+ * 打开「显示爬虫分数」或加载详情时才补上。
+ */
+const TRAFFIC_CORE_FIELDS = `id ts method path query status
+  durationMs matchedRuleId matchedRuleName matchedRules upstreamUrl contentType bodyIsBinary
+  timingRuleMs timingUpstreamMs timingBodyMs reqSize respSize errorType errorMessage
+  clientIp clientIpGeo upstreamIp upstreamPort httpVersion tlsVersion
+  timingDnsMs timingTcpMs timingTlsMs timingTtfbMs timingDownloadMs
+  reqContentType userName accountKey deviceKey tokenHash kind siteName siteId note`;
+const TRAFFIC_CRAWLER_FIELDS = 'crawlerScore crawlerLabel crawlerHits crawlerManualFlag';
+const TRAFFIC_DETAIL_FIELDS = `${TRAFFIC_CORE_FIELDS} reqHeaders reqBody respHeaders respBody ${TRAFFIC_CRAWLER_FIELDS}`;
+
+/** 流量列表（F9.4 的 filter 直接透传，含 statusPattern / fuzzyFields / fuzzyText） */
+export async function fetchTrafficPage(filter: TrafficFilter, withCrawler = false): Promise<TrafficPage> {
+  const fields = withCrawler ? `${TRAFFIC_CORE_FIELDS} crawlerScore crawlerLabel` : TRAFFIC_CORE_FIELDS;
+  const data = await gql<{ traffic: TrafficPage }>(
+    `query Traffic($filter: TrafficFilterInput) { traffic(filter: $filter) { total hasMore items { ${fields} } } }`,
+    { filter },
+  );
+  return data.traffic;
+}
+
+/** 单条详情：按需拉取头/体与实时爬虫评分 */
+export async function fetchTrafficDetail(id: string): Promise<TrafficRow> {
+  const data = await gql<{ trafficDetail: TrafficRow }>(
+    `query TrafficDetail($id: ID!) { trafficDetail(id: $id) { ${TRAFFIC_DETAIL_FIELDS} } }`,
+    { id },
+  );
+  return data.trafficDetail;
+}
+
+/** 同路径历史（请求对比 / 单点回溯共用） */
+export async function fetchTrafficNear(id: string, radius = 12): Promise<TrafficNear> {
+  const data = await gql<{ trafficNear: TrafficNear }>(
+    `query TrafficNear($id: ID!, $radius: Int) {
+      trafficNear(id: $id, radius: $radius) {
+        anchorIndex
+        items { ${TRAFFIC_CORE_FIELDS} }
+      }
+    }`,
+    { id, radius },
+  );
+  return data.trafficNear;
+}
+
+/** 用户筛选的远程 suggestions（DISTINCT userName） */
+export async function fetchTrafficUserOptions(search?: string): Promise<string[]> {
+  const data = await gql<{ trafficUserOptions: string[] }>(
+    `query TrafficUserOptions($search: String) { trafficUserOptions(search: $search) }`,
+    { search: search && search.trim() ? search.trim() : null },
+  );
+  return data.trafficUserOptions;
+}
+
+/**
+ * Q5：永久拦截该路由。新建一条启用、无过期时间的 drop 路径规则。
+ * 只在用户二次确认后调用，规则名与备注明确标注来源流量。
+ */
+export async function createTrafficInterceptRule(row: TrafficRow): Promise<Rule> {
+  const data = await gql<{ createRule: Rule }>(
+    `mutation CreateTrafficInterceptRule($input: CreateRuleInput!) { createRule(input: $input) { id name } }`,
+    {
+      input: {
+        name: `永久拦截 /${row.path}`.slice(0, 120),
+        enabled: true,
+        priority: 5,
+        matchMethod: '*',
+        matchPath: row.path.replace(/^\/+/, ''),
+        action: 'drop',
+        note: `由流量详情一键创建（${row.method} /${row.path}）`.slice(0, 500),
+      },
+    },
+  );
+  return data.createRule;
+}
+
+/* ---------------------------- 管理类页面（T04） ---------------------------- */
+
+const CONFIG_FIELDS = `upstreamBase loginExpiredStatus loginExpiredMessage consolePath consoleEnabled
+  consolePort defaultProxy theme minErrorSamples bannedDefaultMethod otaBaseUrl otaShareCode
+  otaFullUrl cookieSecure corsOrigins trustedProxies`;
+const CONFIG_DIFF_FIELDS = 'version exportedAt changes { field current incoming changed }';
+const RULE_GROUP_FIELDS = 'id name description color defaultParams createdAt';
+
+/** 读取完整配置（含 otaFullUrl 计算字段） */
+export async function fetchConfig(): Promise<ConfigModel> {
+  const data = await gql<{ config: ConfigModel }>(`query { config { ${CONFIG_FIELDS} } }`);
+  return data.config;
+}
+
+/** OTA 单输入框：完整 URL 交给后端拆成 base + sharecode */
+export async function updateOtaFullUrl(url: string): Promise<ConfigModel> {
+  const data = await gql<{ updateOtaFullUrl: ConfigModel }>(
+    `mutation($url: String!) { updateOtaFullUrl(url: $url) { ${CONFIG_FIELDS} } }`,
+    { url },
+  );
+  return data.updateOtaFullUrl;
+}
+
+/** 口令加密导出：返回 envelope 文本，由调用方下载 */
+export async function exportConfig(passphrase: string): Promise<string> {
+  const data = await gql<{ exportConfig: string }>(
+    `query($passphrase: String!) { exportConfig(passphrase: $passphrase) }`,
+    { passphrase },
+  );
+  return data.exportConfig;
+}
+
+/** 恢复前差异预览：只解密比对，不落库 */
+export async function previewConfigImport(passphrase: string, payload: string): Promise<ConfigDiff> {
+  const data = await gql<{ previewConfigImport: ConfigDiff }>(
+    `query($passphrase: String!, $payload: String!) {
+      previewConfigImport(passphrase: $passphrase, payload: $payload) { ${CONFIG_DIFF_FIELDS} }
+    }`,
+    { passphrase, payload },
+  );
+  return data.previewConfigImport;
+}
+
+/** 恢复配置：apply=false 只预览，apply=true 写库并审计 */
+export async function importConfig(passphrase: string, payload: string, apply: boolean): Promise<ConfigDiff> {
+  const data = await gql<{ importConfig: ConfigDiff }>(
+    `mutation($passphrase: String!, $payload: String!, $apply: Boolean!) {
+      importConfig(passphrase: $passphrase, payload: $payload, apply: $apply) { ${CONFIG_DIFF_FIELDS} }
+    }`,
+    { passphrase, payload, apply },
+  );
+  return data.importConfig;
+}
+
+/** 统计将影响的响应记录数（清空前二次确认用） */
+export async function countTrafficToClear(input: ClearTrafficInput): Promise<number> {
+  const data = await gql<{ countTrafficToClear: number }>(
+    `query($input: ClearTrafficInput!) { countTrafficToClear(input: $input) }`,
+    { input },
+  );
+  return data.countTrafficToClear;
+}
+
+/** 两模式清空：delete=物理删记录 / clear_body=仅清响应体 */
+export async function clearTrafficResponses(input: ClearTrafficInput): Promise<ClearResult> {
+  const data = await gql<{ clearTrafficResponses: ClearResult }>(
+    `mutation($input: ClearTrafficInput!) { clearTrafficResponses(input: $input) { count mode } }`,
+    { input },
+  );
+  return data.clearTrafficResponses;
+}
+
+/* ---------------------------- 文件管理 REST ---------------------------- */
+
+function parseRestJson<T>(res: Response, fallback: T): Promise<T> {
+  return res.json().then((raw) => raw as T).catch(() => fallback);
+}
+
+/** 已上传文件列表（含引用它的规则名） */
+export async function listManagedFiles(): Promise<ManagedFile[]> {
+  const res = await authFetch('/managed-files');
+  if (!res.ok) throw new ApiError(`HTTP ${res.status}`, res.status);
+  return (await parseRestJson<ManagedFile[]>(res, [])) ?? [];
+}
+
+/** 上传文件（服务端生成资产名；复用 AssetService 白名单与 2MB 限制） */
+export async function uploadManagedFile(filename: string, base64: string): Promise<ManagedFileUploadResult> {
+  const res = await authFetch('/managed-files/upload', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ filename, base64 }),
+  });
+  const data = await parseRestJson<Partial<ManagedFileUploadResult> & { msg?: string }>(res, {});
+  if (!res.ok || data.ok !== true) throw new ApiError(data.msg ?? `HTTP ${res.status}`, res.status);
+  return {
+    ok: true,
+    name: typeof data.name === 'string' ? data.name : '',
+    size: typeof data.size === 'number' ? data.size : 0,
+    contentType: typeof data.contentType === 'string' ? data.contentType : '',
+  };
+}
+
+/** 删除文件；被规则引用时服务端返回 FORBIDDEN + 引用规则名 */
+export async function deleteManagedFile(name: string): Promise<ManagedFileDeleteResult> {
+  const res = await authFetch(`/managed-files/${encodeURIComponent(name)}`, { method: 'DELETE' });
+  const data = await parseRestJson<Partial<ManagedFileDeleteResult> & { msg?: string }>(res, {});
+  if (!res.ok) throw new ApiError(data.msg ?? `HTTP ${res.status}`, res.status);
+  return { ok: data.ok === true, referenced: data.referenced === true };
+}
+
+/** 下载/预览文件字节；inline=1 时浏览器内联展示 */
+export async function downloadManagedFile(name: string, inline = false): Promise<Blob> {
+  const query = inline ? '?inline=1' : '';
+  const res = await authFetch(`/managed-files/${encodeURIComponent(name)}/download${query}`);
+  if (!res.ok) throw new ApiError(`HTTP ${res.status}`, res.status);
+  return res.blob();
+}
+
+/* ---------------------------- 会话批量（F9.1） ---------------------------- */
+
+export async function batchBanSessions(ids: string[], reason?: string): Promise<BatchResult> {
+  const data = await gql<{ result: BatchResult }>(
+    `mutation($ids: [ID!]!, $reason: String) { result: batchBanSessions(ids: $ids, reason: $reason) { count } }`,
+    { ids, reason: reason ?? null },
+  );
+  return data.result;
+}
+
+export async function batchUnbanSessions(ids: string[]): Promise<BatchResult> {
+  const data = await gql<{ result: BatchResult }>(
+    `mutation($ids: [ID!]!) { result: batchUnbanSessions(ids: $ids) { count } }`,
+    { ids },
+  );
+  return data.result;
+}
+
+/** 批量导出所选会话的流量响应（敏感头已由后端占位） */
+export async function exportSessionsResponses(ids: string[]): Promise<string> {
+  const data = await gql<{ exportSessionsResponses: ExportResult }>(
+    `mutation($ids: [ID!]!) { exportSessionsResponses(ids: $ids) { json } }`,
+    { ids },
+  );
+  return data.exportSessionsResponses.json;
+}
+
+/** 批量封禁关联设备与 IP（受保护 IP / 白名单 IP 由后端跳过） */
+export async function banSessionDevices(ids: string[], reason?: string): Promise<BatchResult> {
+  const data = await gql<{ result: BatchResult }>(
+    `mutation($ids: [ID!]!, $reason: String) { result: banSessionDevices(ids: $ids, reason: $reason) { count } }`,
+    { ids, reason: reason ?? null },
+  );
+  return data.result;
+}
+
+/** 批量踢下线：[KickResult!]!（不是 BatchResult，注意单独处理） */
+export async function kickSessions(ids: string[]): Promise<KickResult[]> {
+  const data = await gql<{ kickSessions: KickResult[] }>(
+    `mutation($ids: [ID!]!) { kickSessions(ids: $ids) { id ok reason } }`,
+    { ids },
+  );
+  return data.kickSessions;
+}
+
+/* ---------------------------- IP 批量（F9.2） ---------------------------- */
+
+export async function banIps(ips: string[], method?: string): Promise<BatchResult> {
+  const data = await gql<{ banIps: BatchResult }>(
+    `mutation($ips: [String!]!, $method: String) { banIps(ips: $ips, method: $method) { count } }`,
+    { ips, method: method ?? null },
+  );
+  return data.banIps;
+}
+
+export async function unbanIps(ips: string[]): Promise<BatchResult> {
+  const data = await gql<{ unbanIps: BatchResult }>(
+    `mutation($ips: [String!]!) { unbanIps(ips: $ips) { count } }`,
+    { ips },
+  );
+  return data.unbanIps;
+}
+
+export async function tagIps(ips: string[], tag: string): Promise<BatchResult> {
+  const data = await gql<{ tagIps: BatchResult }>(
+    `mutation($ips: [String!]!, $tag: String) { tagIps(ips: $ips, tag: $tag) { count } }`,
+    { ips, tag },
+  );
+  return data.tagIps;
+}
+
+export async function whitelistIps(ips: string[], enabled: boolean): Promise<BatchResult> {
+  const data = await gql<{ whitelistIps: BatchResult }>(
+    `mutation($ips: [String!]!, $enabled: Boolean!) { whitelistIps(ips: $ips, enabled: $enabled) { count } }`,
+    { ips, enabled },
+  );
+  return data.whitelistIps;
+}
+
+/* ---------------------------- 规则组管理（F7） ---------------------------- */
+
+export async function fetchRuleGroups(): Promise<RuleGroup[]> {
+  const data = await gql<{ ruleGroups: RuleGroup[] }>(
+    `query { ruleGroups { ${RULE_GROUP_FIELDS} } }`,
+  );
+  return data.ruleGroups;
+}
+
+/** 新建规则组：签名是 input: RuleGroupInput!（不是 name） */
+export async function createRuleGroup(input: RuleGroupInput): Promise<RuleGroup> {
+  const data = await gql<{ createRuleGroup: RuleGroup }>(
+    `mutation($input: RuleGroupInput!) { createRuleGroup(input: $input) { ${RULE_GROUP_FIELDS} } }`,
+    { input },
+  );
+  return data.createRuleGroup;
+}
+
+export async function updateRuleGroup(id: string, input: RuleGroupInput): Promise<RuleGroup> {
+  const data = await gql<{ updateRuleGroup: RuleGroup }>(
+    `mutation($id: ID!, $input: RuleGroupInput!) { updateRuleGroup(id: $id, input: $input) { ${RULE_GROUP_FIELDS} } }`,
+    { id, input },
+  );
+  return data.updateRuleGroup;
+}
+
+/** mode=detach 保留规则仅解除分组；cascade 连同组内规则一并删除 */
+export async function deleteRuleGroup(id: string, mode: 'detach' | 'cascade'): Promise<boolean> {
+  const data = await gql<{ deleteRuleGroup: boolean }>(
+    `mutation($id: ID!, $mode: String) { deleteRuleGroup(id: $id, mode: $mode) }`,
+    { id, mode },
+  );
+  return data.deleteRuleGroup;
+}
+
+export async function setGroupRulesEnabled(groupId: string, enabled: boolean): Promise<BatchResult> {
+  const data = await gql<{ setGroupRulesEnabled: BatchResult }>(
+    `mutation($groupId: ID!, $enabled: Boolean!) { setGroupRulesEnabled(groupId: $groupId, enabled: $enabled) { count } }`,
+    { groupId, enabled },
+  );
+  return data.setGroupRulesEnabled;
 }

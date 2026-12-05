@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { IpMetaService, type IpMetaView } from './ip-meta.service';
 
 /** 一行的最终形态（GraphQL IpIdentity 直接映射它） */
 export interface IpIdentityRow {
@@ -12,6 +13,10 @@ export interface IpIdentityRow {
   accountKey: string | null;
   banned: boolean;
   banExpiresAt: Date | null;
+  /** 批量标记/备注（IpMeta.tag），未标记为 null */
+  tag: string | null;
+  /** 是否可信白名单 IP（IpMeta.whitelisted） */
+  whitelisted: boolean;
 }
 
 /** 聚合查询（trafficLog.groupBy）产出的原始行 */
@@ -77,6 +82,7 @@ export function mergeIdentityRows(
   bans: readonly IpBanRow[],
   geo: ReadonlyMap<string, string>,
   now: number = Date.now(),
+  meta: ReadonlyMap<string, IpMetaView> = new Map<string, IpMetaView>(),
 ): IpIdentityRow[] {
   // 1) 每个 ip 只保留最新的一条身份记录
   const bindingByIp = new Map<string, IpBindingRow>();
@@ -120,6 +126,8 @@ export function mergeIdentityRows(
       accountKey: binding?.accountKey ?? null,
       banned: ban !== null,
       banExpiresAt: ban?.expiresAt ?? null,
+      tag: meta.get(key)?.tag ?? null,
+      whitelisted: meta.get(key)?.whitelisted === true,
     });
   }
 
@@ -143,7 +151,10 @@ export function mergeIdentityRows(
 export class IpIdentityService {
   private readonly logger = new Logger(IpIdentityService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly ipMeta: IpMetaService,
+  ) {}
 
   async list(dto: IpIdentityQuery = {}): Promise<IpIdentityRow[]> {
     const range: IpIdentityRange = dto.range && RANGE_MS[dto.range] ? dto.range : '24h';
@@ -180,8 +191,10 @@ export class IpIdentityService {
     const bans = await this.queryBans(ips);
     // ④ 归属地
     const geo = await this.queryGeo(ips);
+    // ⑤ 附加元数据（标记 + 白名单），与封禁一样一次查询取全，不逐 IP 查库
+    const meta = await this.ipMeta.mapFor(ips);
 
-    let rows = mergeIdentityRows(aggregates, bindings, bans, geo);
+    let rows = mergeIdentityRows(aggregates, bindings, bans, geo, undefined, meta);
 
     const keyword = typeof dto.keyword === 'string' ? dto.keyword.trim().toLowerCase() : '';
     if (keyword) {
@@ -189,7 +202,8 @@ export class IpIdentityService {
         (r) =>
           r.ip.toLowerCase().includes(keyword) ||
           (r.userName ?? '').toLowerCase().includes(keyword) ||
-          (r.accountKey ?? '').toLowerCase().includes(keyword),
+          (r.accountKey ?? '').toLowerCase().includes(keyword) ||
+          (r.tag ?? '').toLowerCase().includes(keyword),
       );
     }
     if (dto.onlyBound) rows = rows.filter((r) => !!r.userName || !!r.accountKey);

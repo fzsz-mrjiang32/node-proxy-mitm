@@ -1,24 +1,57 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, reactive, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { banIp, unbanIp } from '../api';
 import { ArrowDown } from '@element-plus/icons-vue';
-// Monaco 体积较大，按需加载：只有真正打开详情抽屉时才拉取编辑器 chunk
-const CodeViewer = defineAsyncComponent(() => import('./CodeViewer.vue'));
-import ReplayPanel from './ReplayPanel.vue';
-import GenerateRuleDialog from './GenerateRuleDialog.vue';
-import RuleTrace from './RuleTrace.vue';
-import { copyText, gql } from '../api';
+import {
+  banIp,
+  createTrafficInterceptRule,
+  fetchTrafficDetail,
+  fetchTrafficNear,
+  unbanIp,
+} from '../api';
 import { withBase } from '../base';
 import { t } from '../i18n';
 import { useIsMobile } from '../composables/useMedia';
-import { formatBytes, formatMs, formatTime } from '../utils/time';
+import { formatTime } from '../utils/time';
 import { scaleValue } from '../utils/scale';
-import type { TrafficRow } from '../types';
+import {
+  geoText,
+  languageOf,
+  parseHeaderPairs,
+  prettyText,
+  shortCt,
+  sizeText,
+  statusText,
+} from '../utils/traffic-display';
+import type { HeaderPair, TrafficRow } from '../types';
+
+import ReplayPanel from './ReplayPanel.vue';
+import GenerateRuleDialog from './GenerateRuleDialog.vue';
+import RuleTrace from './RuleTrace.vue';
+import CodeEditor from './CodeEditor.vue';
+import OverviewPanel from './traffic/OverviewPanel.vue';
+import CrawlerScoreBar from './traffic/CrawlerScoreBar.vue';
+import HeaderBlock from './traffic/HeaderBlock.vue';
+import MediaPreview from './traffic/MediaPreview.vue';
+import HostHtmlDialog from './traffic/HostHtmlDialog.vue';
+
+// Monaco 只读查看器只在对比弹窗里用到，详情主路径不加载
+const CodeViewer = defineAsyncComponent(() => import('./CodeViewer.vue'));
 
 const props = defineProps<{ modelValue: boolean; row: TrafficRow | null; banned?: boolean }>();
+const emit = defineEmits<{
+  'update:modelValue': [boolean];
+  select: [TrafficRow];
+  'banned-change': [string, boolean];
+}>();
 
-/** 抽屉内封禁状态：初始值来自父级 bannedSet（权威状态），点过封/解封后本地切换 */
+const isMobile = useIsMobile();
+const visible = computed({
+  get: () => props.modelValue,
+  set: (value: boolean) => emit('update:modelValue', value),
+});
+
+/* ------------------------------ 抽屉基础状态 ------------------------------ */
 const drawerBanned = ref(false);
 watch(
   () => [props.row?.id, props.banned] as const,
@@ -28,99 +61,110 @@ watch(
   { immediate: true },
 );
 
-const emit = defineEmits<{ 'update:modelValue': [boolean]; select: [TrafficRow]; 'banned-change': [string, boolean] }>();
-
-async function toggleBan(ip: string): Promise<void> {
-  if (!ip) return;
-  if (!drawerBanned.value) {
-    // 封禁前选择处置方式：默认全局配置由后端决定，这里显式给两个选项
-    banIpDialog.value = ip;
-    return;
-  }
-  try {
-    await ElMessageBox.confirm(t('traffic.unbanConfirm', { ip }), t('traffic.banIpTitle'), { type: 'warning' });
-    await unbanIp(ip);
-    drawerBanned.value = false;
-    emit('banned-change', ip, false);
-    ElMessage.success(t('traffic.unbanDone'));
-  } catch (e) {
-    if (e !== 'cancel' && e !== 'close' && e instanceof Error) ElMessage.error(e.message);
-  }
-}
-
-/** 封禁方式选择弹窗 */
-const banIpDialog = ref('');
-const banMethod = ref<'drop' | 'status403'>('drop');
-const banDialogOpen = computed({
-  get: () => banIpDialog.value !== '',
-  set: (v: boolean) => {
-    if (!v) banIpDialog.value = '';
-  },
-});
-
-async function confirmBan(): Promise<void> {
-  const ip = banIpDialog.value;
-  if (!ip) return;
-  try {
-    await banIp(ip, t('traffic.banReason'), banMethod.value);
-    drawerBanned.value = true;
-    emit('banned-change', ip, true);
-    banIpDialog.value = '';
-    ElMessage.success(t('traffic.banDone', { ip }));
-  } catch (e) {
-    if (e instanceof Error) ElMessage.error(e.message);
-  }
-}
-
-const isMobile = useIsMobile();
-
-const visible = computed({
-  get: () => props.modelValue,
-  set: (v: boolean) => emit('update:modelValue', v),
-});
-
 const replayOpen = ref(false);
 const ruleOpen = ref(false);
+const hostHtmlOpen = ref(false);
+const activeTab = ref<'overview' | 'client' | 'origin'>('overview');
 
-/** 时间线缩放：线性 = 真实毫秒比例；对数 = log1p，保证 1ms 的段也看得见 */
-const scale = ref<'linear' | 'log'>('linear');
+type HopKey = 'client' | 'origin';
+type BlockKey = 'reqHeaders' | 'reqBody' | 'respHeaders' | 'respBody';
 
-const reqOpen = ref(true);
-const respOpen = ref(true);
-const reqHdrOpen = ref(false);
-const respHdrOpen = ref(false);
+const hasUpstream = computed(() => Boolean(props.row?.upstreamUrl));
+const hopTabs = computed<HopKey[]>(() => (hasUpstream.value ? ['client', 'origin'] : ['client']));
 
-/* ---------------- 单点回溯：同路径历史 ---------------- */
+const BLOCK_DEFS: ReadonlyArray<{ key: BlockKey; titleKey: string }> = [
+  { key: 'reqHeaders', titleKey: 'detail.headers' },
+  { key: 'reqBody', titleKey: 'detail.body' },
+  { key: 'respHeaders', titleKey: 'detail.respHeaders' },
+  { key: 'respBody', titleKey: 'detail.respBody' },
+];
+
+function emptyFlags(): Record<BlockKey, boolean> {
+  return { reqHeaders: false, reqBody: false, respHeaders: false, respBody: false };
+}
+
+function emptyText(): Record<BlockKey, string> {
+  return { reqHeaders: '', reqBody: '', respHeaders: '', respBody: '' };
+}
+
+/** 折叠状态与草稿按「链路 × 块」保存，切 Tab 不会丢；切记录才清空。 */
+const blockOpen = reactive<Record<HopKey, Record<BlockKey, boolean>>>({
+  client: emptyFlags(),
+  origin: emptyFlags(),
+});
+const drafts = reactive<Record<HopKey, Record<BlockKey, string>>>({
+  client: emptyText(),
+  origin: emptyText(),
+});
+const unlockedKeys = reactive<Record<HopKey, string[]>>({ client: [], origin: [] });
+
+function resetLocalState(): void {
+  for (const hop of ['client', 'origin'] as const) {
+    blockOpen[hop] = emptyFlags();
+    drafts[hop] = emptyText();
+    unlockedKeys[hop] = [];
+  }
+  activeTab.value = 'overview';
+  compareOpen.value = false;
+  compareOther.value = null;
+}
+
+function headerDraft(raw: string | null | undefined): string {
+  return prettyText(raw);
+}
+
+function fillDrafts(): void {
+  const row = props.row;
+  if (!row) return;
+  for (const hop of ['client', 'origin'] as const) {
+    drafts[hop].reqHeaders = headerDraft(row.reqHeaders);
+    drafts[hop].respHeaders = headerDraft(row.respHeaders);
+    drafts[hop].reqBody = prettyText(row.reqBody);
+    drafts[hop].respBody = prettyText(row.respBody);
+  }
+}
+
+function setDraft(hop: HopKey, key: BlockKey, value: string): void {
+  drafts[hop][key] = value;
+}
+
+function toggleBlock(hop: HopKey, key: BlockKey): void {
+  blockOpen[hop][key] = !blockOpen[hop][key];
+}
+
+function onUnlocked(hop: HopKey, keys: string[]): void {
+  unlockedKeys[hop] = keys;
+}
+
+/* ------------------------------ 详情 / 爬虫重判 ------------------------------ */
+async function loadDetail(id: string): Promise<void> {
+  try {
+    const detail = await fetchTrafficDetail(id);
+    if (props.row?.id !== id) return;
+    Object.assign(props.row, detail);
+    fillDrafts();
+  } catch {
+    /* 详情失败时保留列表已有字段 */
+  }
+}
+
+function refreshDetail(): void {
+  if (props.row?.id) void loadDetail(props.row.id);
+}
+
+/* ------------------------------ 单点回溯 / 请求对比 ------------------------------ */
 const historyRows = ref<TrafficRow[]>([]);
 const historyAnchor = ref(0);
 const historyLoading = ref(false);
-/** 默认折叠：历史请求是额外一次查询，展开时才发 */
 const historyOpen = ref(false);
 const historyLoaded = ref(false);
-
-const HISTORY_QUERY = `query Near($id: ID!, $radius: Int) {
-  trafficNear(id: $id, radius: $radius) {
-    anchorIndex
-    items {
-      id ts method path query status
-      durationMs matchedRuleId matchedRuleName upstreamUrl contentType bodyIsBinary
-      timingRuleMs timingUpstreamMs timingBodyMs reqSize respSize errorType errorMessage
-      clientIp clientIpGeo upstreamIp upstreamPort httpVersion tlsVersion
-      timingDnsMs timingTcpMs timingTlsMs timingTtfbMs timingDownloadMs
-      reqContentType userName accountKey deviceKey tokenHash kind siteName siteId
-    }
-  }
-}`;
 
 async function loadHistory(id: string): Promise<void> {
   historyLoading.value = true;
   try {
-    const r = await gql<{ trafficNear: { items: TrafficRow[]; anchorIndex: number | null } }>(HISTORY_QUERY, {
-      id,
-      radius: 12,
-    });
-    historyRows.value = r.trafficNear.items;
-    historyAnchor.value = r.trafficNear.anchorIndex ?? 0;
+    const result = await fetchTrafficNear(id, 12);
+    historyRows.value = result.items;
+    historyAnchor.value = result.anchorIndex ?? 0;
     historyLoaded.value = true;
   } catch {
     historyRows.value = [];
@@ -141,115 +185,156 @@ function pickHistory(row: TrafficRow): void {
   body?.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
-const DETAIL_QUERY = `query Detail($id: ID!) {
-  trafficDetail(id: $id) {
-    id ts method path query reqHeaders reqBody status respHeaders respBody
-    durationMs matchedRuleId matchedRuleName matchedRules upstreamUrl contentType bodyIsBinary
-    timingRuleMs timingUpstreamMs timingBodyMs reqSize respSize errorType errorMessage
-    clientIp clientIpGeo upstreamIp upstreamPort httpVersion tlsVersion
-    timingDnsMs timingTcpMs timingTlsMs timingTtfbMs timingDownloadMs
-    reqContentType userName accountKey deviceKey tokenHash kind siteName siteId
-  }
-}`;
+const compareOpen = ref(false);
+const compareOther = ref<TrafficRow | null>(null);
 
-/** 详情按需拉取：列表接口不再传请求/响应体，点开抽屉后补一次 */
-async function loadDetail(id: string): Promise<void> {
-  try {
-    const d = await gql<{ trafficDetail: TrafficRow }>(DETAIL_QUERY, { id });
-    if (props.row?.id !== id) return;
-    Object.assign(props.row, d.trafficDetail);
-  } catch {
-    /* 详情失败时保留列表已有字段 */
-  }
-}
-
+// 必须在上面所有 ref 声明之后注册 immediate watch，否则回调里的 resetLocalState 会撞上 TDZ。
 watch(
   () => props.row?.id,
   (id) => {
+    resetLocalState();
     historyRows.value = [];
     historyAnchor.value = 0;
     historyLoaded.value = false;
     historyOpen.value = false;
-    if (id) {
-      void loadDetail(id);
-    }
+    if (id) void loadDetail(id);
   },
   { immediate: true },
 );
 
-interface HeaderPair {
-  key: string;
-  value: string;
+async function openCompare(): Promise<void> {
+  if (!props.row?.id) return;
+  if (!historyLoaded.value) await loadHistory(props.row.id);
+  compareOpen.value = true;
+  const candidate = historyRows.value.find((r) => r.id !== props.row?.id);
+  if (candidate) await selectCompare(candidate.id);
 }
 
-function parseHeaders(raw: string | null | undefined): HeaderPair[] {
-  if (!raw) return [];
+async function selectCompare(id: string): Promise<void> {
+  if (id === props.row?.id) return;
   try {
-    const obj = JSON.parse(raw) as Record<string, unknown>;
-    return Object.entries(obj).map(([key, value]) => ({
-      key,
-      value: Array.isArray(value) ? value.join(', ') : String(value),
-    }));
+    compareOther.value = await fetchTrafficDetail(id);
   } catch {
-    return [];
+    compareOther.value = null;
   }
 }
 
-const reqHeaders = computed(() => parseHeaders(props.row?.reqHeaders));
-const respHeaders = computed(() => parseHeaders(props.row?.respHeaders));
+const compareSides = computed<Array<{ label: string; row: TrafficRow | null }>>(() => [
+  { label: t('traffic.compareSame'), row: props.row },
+  { label: t('traffic.comparePick'), row: compareOther.value },
+]);
 
-function looksJson(text: string | null | undefined): boolean {
-  if (!text) return false;
-  const s = text.trim();
-  if (!s.startsWith('{') && !s.startsWith('[')) return false;
+/* ------------------------------ 操作区 ------------------------------ */
+async function permanentBlock(): Promise<void> {
+  const row = props.row;
+  if (!row) return;
   try {
-    JSON.parse(s);
-    return true;
-  } catch {
-    return false;
+    await ElMessageBox.confirm(
+      t('traffic.blockRouteConfirm', { path: row.path }),
+      t('traffic.blockRoute'),
+      { type: 'warning' },
+    );
+    await createTrafficInterceptRule(row);
+    ElMessage.success(t('traffic.blockDone'));
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close' && e instanceof Error) ElMessage.error(e.message);
   }
 }
 
-function pretty(text: string | null | undefined): string {
-  if (!text) return '';
+function openReplayDraft(): void {
+  replayOpen.value = true;
+}
+
+const replayDraft = computed(() => ({
+  headers: drafts.client.reqHeaders,
+  body: drafts.client.reqBody,
+}));
+
+function downloadRaw(): void {
+  if (!props.row) return;
+  window.open(withBase(`/raw/${props.row.id}`), '_blank');
+}
+
+/* ------------------------------ IP 封禁（保留原交互） ------------------------------ */
+const banIpDialog = ref('');
+const banMethod = ref<'drop' | 'status403'>('drop');
+const banDialogOpen = computed({
+  get: () => banIpDialog.value !== '',
+  set: (value: boolean) => {
+    if (!value) banIpDialog.value = '';
+  },
+});
+
+async function toggleBan(ip: string): Promise<void> {
+  if (!ip) return;
+  if (!drawerBanned.value) {
+    banIpDialog.value = ip;
+    return;
+  }
   try {
-    return JSON.stringify(JSON.parse(text), null, 2);
-  } catch {
-    return text;
+    await ElMessageBox.confirm(t('traffic.unbanConfirm', { ip }), t('traffic.banIpTitle'), { type: 'warning' });
+    await unbanIp(ip);
+    drawerBanned.value = false;
+    emit('banned-change', ip, false);
+    ElMessage.success(t('traffic.unbanDone'));
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close' && e instanceof Error) ElMessage.error(e.message);
   }
 }
 
-function languageOf(contentType: string | null, body: string | null): string {
-  const ct = (contentType ?? '').toLowerCase();
-  if (ct.includes('json') || looksJson(body)) return 'json';
-  if (ct.includes('html')) return 'html';
-  if (ct.includes('xml')) return 'xml';
-  if (ct.includes('javascript') || ct.includes('ecmascript')) return 'javascript';
-  return 'plaintext';
+async function confirmBan(): Promise<void> {
+  const ip = banIpDialog.value;
+  if (!ip) return;
+  try {
+    await banIp(ip, t('traffic.banReason'), banMethod.value);
+    drawerBanned.value = true;
+    emit('banned-change', ip, true);
+    banIpDialog.value = '';
+    ElMessage.success(t('traffic.banDone', { ip }));
+  } catch (e) {
+    if (e instanceof Error) ElMessage.error(e.message);
+  }
 }
 
-const reqBodyText = computed(() => pretty(props.row?.reqBody));
-const respBodyText = computed(() => pretty(props.row?.respBody));
-const reqLanguage = computed(() => languageOf(props.row?.reqContentType ?? null, props.row?.reqBody ?? null));
-const respLanguage = computed(() => languageOf(props.row?.contentType ?? null, props.row?.respBody ?? null));
+/* ------------------------------ 头 / 体展示 ------------------------------ */
+const reqHeaders = computed(() => parseHeaderPairs(props.row?.reqHeaders));
+const respHeaders = computed(() => parseHeaderPairs(props.row?.respHeaders));
 
-function shortCt(ct: string | null): string {
-  if (!ct) return '';
-  return ct.split(';')[0].trim();
+function pairsFor(hop: HopKey, key: BlockKey): HeaderPair[] {
+  return key === 'reqHeaders' ? reqHeaders.value : respHeaders.value;
 }
 
-function headerValue(pairs: HeaderPair[], name: string): string {
-  return pairs.find((p) => p.key.toLowerCase() === name)?.value ?? '';
+function blockSize(key: BlockKey): string {
+  return sizeText(key === 'reqHeaders' || key === 'reqBody' ? props.row?.reqSize : props.row?.respSize);
 }
 
-const respEncoding = computed(() => headerValue(respHeaders.value, 'content-encoding') || '—');
+function blockContentType(key: BlockKey): string {
+  return shortCt(key === 'reqHeaders' || key === 'reqBody' ? props.row?.reqContentType : props.row?.contentType);
+}
 
-const isAuthKind = computed(() => props.row?.kind === 'auth');
+function blockLanguage(key: BlockKey): string {
+  if (key === 'reqHeaders' || key === 'respHeaders') return 'json';
+  return key === 'reqBody'
+    ? languageOf(props.row?.reqContentType, props.row?.reqBody)
+    : languageOf(props.row?.contentType, props.row?.respBody);
+}
+
+const identity = computed(() => {
+  const row = props.row;
+  if (!row) return t('detail.noIdentity');
+  const parts: string[] = [];
+  if (row.userName) parts.push(row.userName);
+  if (row.accountKey && row.accountKey !== row.deviceKey) parts.push(`uid ${row.accountKey}`);
+  if (row.deviceKey) parts.push(`${t('detail.device')} ${row.deviceKey}`);
+  if (row.tokenHash) parts.push(`token ${row.tokenHash.slice(0, 8)}`);
+  return parts.length ? parts.join(' · ') : t('detail.noIdentity');
+});
 
 const statusClass = computed(() => {
-  const s = props.row?.status ?? 0;
-  if (s >= 500) return 'pill--bad';
-  if (s >= 400) return 'pill--warn';
+  const status = props.row?.status ?? 0;
+  if (status === 999) return 'pill--warn';
+  if (status >= 500) return 'pill--bad';
+  if (status >= 400) return 'pill--warn';
   return 'pill--ok';
 });
 
@@ -263,21 +348,8 @@ const upstreamHost = computed(() => {
   }
 });
 
-const identity = computed(() => {
-  const r = props.row;
-  if (!r) return t('detail.noIdentity');
-  const parts: string[] = [];
-  if (r.userName) parts.push(r.userName);
-  // accountKey 与 deviceKey 相同时说明是历史占位行（当年拿设备号顶替账号），
-  // 这种只在下面以「设备」展示，不能再贴上 uid 标签
-  if (r.accountKey && r.accountKey !== r.deviceKey) parts.push(`uid ${r.accountKey}`);
-  if (r.deviceKey) parts.push(`${t('detail.device')} ${r.deviceKey}`);
-  if (r.tokenHash) parts.push(`token ${r.tokenHash.slice(0, 8)}`);
-  return parts.length ? parts.join(' · ') : t('detail.noIdentity');
-});
-
-/* ---------------------------------- 时间线 --------------------------------- */
-interface Seg {
+/* ------------------------------ 时间线（复用原 UI） ------------------------------ */
+interface Segment {
   key: string;
   label: string;
   startMs: number;
@@ -286,101 +358,39 @@ interface Seg {
   color: string;
 }
 
-const segments = computed<Seg[]>(() => {
-  const r = props.row;
-  if (!r) return [];
-  const dns = r.timingDnsMs ?? 0;
-  const tcp = r.timingTcpMs ?? 0;
-  const tls = r.timingTlsMs ?? 0;
-  const ttfb = r.timingTtfbMs ?? 0;
-  const dl = r.timingDownloadMs ?? 0;
+const scale = ref<'linear' | 'log'>('linear');
 
-  const out: Seg[] = [];
+const segments = computed<Segment[]>(() => {
+  const row = props.row;
+  if (!row) return [];
+  const out: Segment[] = [];
   let cursor = 0;
   const push = (key: string, label: string, ms: number, color: string): void => {
     const startMs = cursor;
     cursor += Math.max(0, ms);
     out.push({ key, label, startMs, endMs: cursor, ms: Math.max(0, ms), color });
   };
-
-  if (dns > 0) push('dns', t('detail.dns'), dns, '#8b5cf6');
-  if (tcp > 0) push('tcp', t('detail.tcp'), tcp, '#0ea5e9');
-  if (tls > 0) push('tls', t('detail.tls'), tls, '#ec4899');
-  if (ttfb > 0 || out.length === 0) push('ttfb', t('detail.ttfb'), ttfb, '#f59e0b');
-  // 走过上游或有下载耗时都渲染下载段（小响应四舍五入后为 0，也保留）
-  if (dl > 0 || r.upstreamUrl) push('dl', t('detail.downloadPhase'), dl, '#22c55e');
+  if ((row.timingDnsMs ?? 0) > 0) push('dns', t('detail.dns'), row.timingDnsMs ?? 0, 'var(--accent)');
+  if ((row.timingTcpMs ?? 0) > 0) push('tcp', t('detail.tcp'), row.timingTcpMs ?? 0, 'var(--ok)');
+  if ((row.timingTlsMs ?? 0) > 0) push('tls', t('detail.tls'), row.timingTlsMs ?? 0, 'var(--warn)');
+  const ttfb = row.timingTtfbMs ?? 0;
+  if (ttfb > 0 || out.length === 0) push('ttfb', t('detail.ttfb'), ttfb, 'var(--bad)');
+  const download = row.timingDownloadMs ?? 0;
+  if (download > 0 || row.upstreamUrl) push('download', t('detail.downloadPhase'), download, 'var(--ink-2)');
   return out;
 });
 
-/** clientIpGeo 可能是纯文本，也可能是 JSON 文本（后端统一存字符串） */
-function geoText(raw: string | null | undefined): string {
-  if (!raw) return '';
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (parsed && typeof parsed === 'object') {
-      const obj = parsed as Record<string, unknown>;
-      return [obj.country, obj.region, obj.city].filter((v) => typeof v === 'string' && v).join(' ');
-    }
-    return typeof parsed === 'string' ? parsed : '';
-  } catch {
-    return raw;
-  }
+const totalMs = computed(() => Math.max(1, props.row?.durationMs ?? 1, segments.value.at(-1)?.endMs ?? 0));
+
+function barStyle(segment: Segment): Record<string, string> {
+  const left = scaleValue(segment.startMs, 0, totalMs.value, scale.value) * 100;
+  const right = scaleValue(segment.endMs, 0, totalMs.value, scale.value) * 100;
+  return { left: `${left}%`, width: `${Math.max(right - left, 1.2)}%`, background: segment.color };
 }
 
-const totalMs = computed(() => {
-  const r = props.row;
-  if (!r) return 1;
-  const last = segments.value.at(-1);
-  return Math.max(1, r.durationMs, last?.endMs ?? 0);
-});
-
-function barStyle(seg: Seg): Record<string, string> {
-  const total = totalMs.value;
-  const mode = scale.value;
-  const left = scaleValue(seg.startMs, 0, total, mode) * 100;
-  const right = scaleValue(seg.endMs, 0, total, mode) * 100;
-  return { left: `${left}%`, width: `${Math.max(right - left, 1.2)}%`, background: seg.color };
+function segmentTitle(segment: Segment): string {
+  return `${segment.label} · ${segment.startMs}ms → ${segment.endMs}ms`;
 }
-
-function segTitle(seg: Seg): string {
-  return `${seg.label} · ${seg.startMs}ms → ${seg.endMs}ms`;
-}
-
-/* ---------------------------------- 操作 ---------------------------------- */
-const curl = computed(() => {
-  const r = props.row;
-  if (!r) return '';
-  const url = `${location.origin}/${r.path}${r.query ? `?${r.query}` : ''}`;
-  const lines = [`curl -X ${r.method} '${url}'`];
-  for (const h of reqHeaders.value) {
-    if (['host', 'content-length', 'connection', 'accept-encoding'].includes(h.key.toLowerCase())) continue;
-    lines.push(`  -H '${h.key}: ${h.value}'`);
-  }
-  if (r.reqBody) lines.push(`  --data '${String(r.reqBody).replace(/'/g, "'\\''")}'`);
-  return lines.join(' \\\n');
-});
-
-async function copyCurl(): Promise<void> {
-  await copyText(curl.value);
-  ElMessage.success(t('common.copied'));
-}
-
-function downloadRaw(): void {
-  if (!props.row) return;
-  window.open(withBase(`/raw/${props.row.id}`), '_blank');
-}
-
-// 切换记录时重置折叠状态，避免上一条的展开状态残留
-watch(
-  () => props.row?.id,
-  () => {
-    reqOpen.value = true;
-    respOpen.value = true;
-    reqHdrOpen.value = false;
-    respHdrOpen.value = false;
-    scale.value = 'linear';
-  },
-);
 </script>
 
 <template>
@@ -394,9 +404,9 @@ watch(
     <template #header>
       <div v-if="row" class="dhead">
         <span class="pill pill--mono">{{ row.method }}</span>
-        <span v-if="isAuthKind" class="mono dpath">{{ t('traffic.authRequest') }}</span>
+        <span v-if="row.kind === 'auth'" class="mono dpath">{{ t('traffic.authRequest') }}</span>
         <span v-else class="mono dpath ellipsis">/{{ row.path }}</span>
-        <span class="pill" :class="statusClass">{{ row.status }}</span>
+        <span class="pill" :class="statusClass">{{ statusText(row.status) }}</span>
         <span class="mono muted">{{ formatTime(row.ts) }}</span>
       </div>
       <div v-else class="dhead">
@@ -405,199 +415,258 @@ watch(
     </template>
 
     <div v-if="row" class="drawer-body">
-      <!-- 1. 连接面板 -->
-      <section class="conn">
-        <div class="conn-cell">
-          <span class="label">{{ t('detail.client') }}</span>
-          <span class="mono">{{ row.clientIp || '—' }}</span>
-          <span v-if="geoText(row.clientIpGeo)" class="geo mono muted">{{ geoText(row.clientIpGeo) }}</span>
-          <el-button
-            v-if="row.clientIp"
-            link
-            size="small"
-            :type="drawerBanned ? 'warning' : 'danger'"
-            class="ip-ban-btn"
-            @click="toggleBan(row.clientIp)"
-          >
-            {{ drawerBanned ? t('traffic.unbanIp') : t('traffic.banIp') }}
-          </el-button>
-        </div>
-        <div class="conn-cell">
-          <span class="label">{{ t('detail.upstream') }}</span>
-          <span class="mono">
-            {{ row.upstreamIp || '—' }}{{ row.upstreamPort ? `:${row.upstreamPort}` : '' }}
-            <span v-if="upstreamHost" class="muted"> · {{ upstreamHost }}</span>
-            <span v-if="!row.upstreamUrl" class="muted"> · {{ t('detail.noUpstream') }}</span>
-          </span>
-        </div>
-        <div class="conn-cell">
-          <span class="label">{{ t('detail.protocol') }}</span>
-          <span class="mono">
-            HTTP/{{ row.httpVersion || '—' }}<template v-if="row.tlsVersion"> · {{ row.tlsVersion }}</template>
-          </span>
-        </div>
-        <div class="conn-cell">
-          <span class="label">{{ t('detail.identity') }}</span>
-          <span class="mono">{{ identity }}</span>
-        </div>
-        <div class="conn-cell conn-cell--wide">
-          <span class="label">{{ t('detail.requestLine') }}</span>
-          <span class="mono">
-            <template v-if="isAuthKind">{{ t('traffic.authRequest') }}</template>
-            <template v-else>{{ row.method }} /{{ row.path }}{{ row.query ? `?${row.query}` : '' }}</template>
-            <span class="muted"> · {{ formatMs(row.durationMs) }} · {{ formatBytes(row.respSize) }}</span>
-          </span>
-        </div>
-        <div class="conn-cell conn-cell--wide">
-          <span class="label">{{ t('detail.rule') }}</span>
-          <!-- 逐条列出匹配到的规则 + 执行状态：只看「已匹配」会被通配 WAF 规则误导 -->
-          <RuleTrace :raw="row.matchedRules" :fallback-name="row.matchedRuleName" :fallback-id="row.matchedRuleId" />
-        </div>
-      </section>
+      <CrawlerScoreBar :row="row" @changed="refreshDetail" />
 
-      <!-- 错误 -->
-      <div v-if="row.errorType" class="error-bar">
-        <div class="row">
-          <span class="pill pill--bad">{{ t('detail.errorTitle') }}</span>
-          <span class="mono">{{ row.errorType }}</span>
-        </div>
-        <div class="mono err-msg">{{ row.errorMessage }}</div>
+      <!-- 三面板 Tab：移动端吸顶，无源站时只渲染两栏 -->
+      <div class="panel-tabs">
+        <button
+          class="panel-tab"
+          :class="{ on: activeTab === 'overview' }"
+          type="button"
+          @click="activeTab = 'overview'"
+        >
+          {{ t('detail.tabOverview') }}
+        </button>
+        <button class="panel-tab" :class="{ on: activeTab === 'client' }" type="button" @click="activeTab = 'client'">
+          {{ t('detail.tabClient') }}
+        </button>
+        <button
+          v-if="hasUpstream"
+          class="panel-tab"
+          :class="{ on: activeTab === 'origin' }"
+          type="button"
+          @click="activeTab = 'origin'"
+        >
+          {{ t('detail.tabOrigin') }}
+        </button>
       </div>
 
-      <!-- 2. 瀑布时间线 -->
-      <section class="card--tight block">
-        <div class="block-head">
-          <span class="label">{{ t('detail.timeline') }}</span>
-          <span class="mono muted">{{ formatMs(row.durationMs) }}</span>
-          <span class="grow"></span>
-          <div class="seg">
-            <button :class="{ on: scale === 'linear' }" @click="scale = 'linear'">{{ t('detail.linear') }}</button>
-            <button :class="{ on: scale === 'log' }" @click="scale = 'log'">{{ t('detail.log') }}</button>
-          </div>
-        </div>
-
-        <div class="wf">
-          <div v-for="seg in segments" :key="seg.key" class="wf-row" :title="segTitle(seg)">
-            <span class="wf-label">{{ seg.label }}</span>
-            <div class="wf-track">
-              <div class="wf-bar" :style="barStyle(seg)"></div>
-            </div>
-            <span class="wf-ms mono">{{ seg.ms }}</span>
-          </div>
-          <div class="wf-row wf-total">
-            <span class="wf-label">{{ t('detail.total') }}</span>
-            <div class="wf-track wf-track--total"></div>
-            <span class="wf-ms mono">{{ row.durationMs }}</span>
-          </div>
-        </div>
-      </section>
-
-      <!-- 3. 操作 -->
-      <div class="actions">
-        <button class="btn btn--sm" @click="replayOpen = true">{{ t('detail.replay') }}</button>
-        <button class="btn btn--sm" @click="ruleOpen = true">{{ t('detail.generateRule') }}</button>
-        <button class="btn btn--sm" @click="copyCurl">{{ t('detail.copyCurl') }}</button>
-        <button class="btn btn--sm" @click="downloadRaw">{{ t('detail.download') }}</button>
+      <!-- ------------------------------ 总览 ------------------------------ -->
+      <div v-if="activeTab === 'overview'" class="tab-pane">
+        <OverviewPanel
+          :row="row"
+          :has-upstream="hasUpstream"
+          :headers="reqHeaders"
+          :unlocked-keys="unlockedKeys.client"
+          :body-override="drafts.client.reqBody || null"
+          @replay="replayOpen = true"
+          @replay-draft="openReplayDraft"
+          @generate="ruleOpen = true"
+          @block="permanentBlock"
+          @compare="openCompare"
+          @host-html="hostHtmlOpen = true"
+          @jump="activeTab = $event"
+        />
       </div>
 
-      <!-- 3.5 单点回溯：这个接口的历史请求 -->
-      <section class="hist">
-        <button class="hist-head hist-toggle" type="button" @click="toggleHistory">
-          <span class="label">{{ t('traffic.history') }}</span>
-          <span class="grow"></span>
-          <span class="mono muted">{{ historyOpen ? t('traffic.historyHint') : t('traffic.historyExpand') }}</span>
-          <el-icon class="chev" :class="{ open: historyOpen }" :size="13"><ArrowDown /></el-icon>
-        </button>
-        <div v-if="!historyOpen" class="mono muted hist-empty">{{ t('traffic.historyExpand') }}</div>
-        <div v-else-if="historyLoading" class="mono muted hist-empty">{{ t('common.loading') }}</div>
-        <div v-else-if="historyRows.length <= 1" class="mono muted hist-empty">{{ t('traffic.historyEmpty') }}</div>
-        <div v-else class="hist-list">
-          <button
-            v-for="(h, i) in historyRows"
-            :key="h.id"
-            class="hist-row"
-            :class="{ anchor: i === historyAnchor }"
-            type="button"
-            @click="pickHistory(h)"
-          >
-            <span class="hist-dot" aria-hidden="true"></span>
-            <span class="mono hist-time">{{ formatTime(h.ts) }}</span>
-            <span class="pill pill--mono hist-status" :class="h.status >= 400 ? 'pill--bad' : 'pill--ok'">{{ h.status }}</span>
-            <span class="mono muted hist-ms">{{ formatMs(h.durationMs) }}</span>
-            <span class="mono muted hist-size">{{ formatBytes(h.respSize) }}</span>
-          </button>
+      <!-- ------------------------ 客户端→代理 / 代理→源站 ------------------------ -->
+      <div
+        v-for="hop in hopTabs"
+        v-show="activeTab === hop"
+        :key="hop"
+        class="tab-pane"
+      >
+        <section class="conn">
+          <div class="conn-cell">
+            <span class="label">{{ t('detail.client') }}</span>
+            <span class="mono">{{ row.clientIp || t('common.none') }}</span>
+            <span v-if="geoText(row.clientIpGeo)" class="geo mono muted">{{ geoText(row.clientIpGeo) }}</span>
+            <el-button
+              v-if="row.clientIp"
+              link
+              size="small"
+              :type="drawerBanned ? 'warning' : 'danger'"
+              class="ip-ban-btn"
+              @click="toggleBan(row.clientIp)"
+            >
+              {{ drawerBanned ? t('traffic.unbanIp') : t('traffic.banIp') }}
+            </el-button>
+          </div>
+          <div class="conn-cell">
+            <span class="label">{{ t('detail.upstream') }}</span>
+            <span class="mono">
+              {{ row.upstreamIp || t('common.none') }}{{ row.upstreamPort ? `:${row.upstreamPort}` : '' }}
+              <span v-if="upstreamHost" class="muted"> · {{ upstreamHost }}</span>
+              <span v-if="!row.upstreamUrl" class="muted"> · {{ t('detail.noUpstream') }}</span>
+            </span>
+          </div>
+          <div class="conn-cell">
+            <span class="label">{{ t('detail.protocol') }}</span>
+            <span class="mono">HTTP/{{ row.httpVersion || t('common.none') }}<template v-if="row.tlsVersion"> · {{ row.tlsVersion }}</template></span>
+          </div>
+          <div class="conn-cell">
+            <span class="label">{{ t('detail.identity') }}</span>
+            <span class="mono">{{ identity }}</span>
+          </div>
+          <div class="conn-cell conn-cell--wide">
+            <span class="label">{{ t('detail.requestLine') }}</span>
+            <span class="mono">
+              <template v-if="row.kind === 'auth'">{{ t('traffic.authRequest') }}</template>
+              <template v-else>{{ row.method }} /{{ row.path }}{{ row.query ? `?${row.query}` : '' }}</template>
+              <span class="muted"> · {{ sizeText(row.respSize) }}</span>
+            </span>
+          </div>
+          <div v-if="hop === 'client'" class="conn-cell conn-cell--wide">
+            <span class="label">{{ t('detail.rule') }}</span>
+            <RuleTrace
+              :raw="row.matchedRules"
+              :fallback-name="row.matchedRuleName"
+              :fallback-id="row.matchedRuleId"
+            />
+          </div>
+        </section>
+
+        <div v-if="row.errorType" class="error-bar">
+          <div class="row">
+            <span class="pill pill--bad">{{ t('detail.errorTitle') }}</span>
+            <span class="mono">{{ row.errorType }}</span>
+          </div>
+          <div class="mono err-msg">{{ row.errorMessage }}</div>
         </div>
-      </section>
 
-      <!-- 4. 请求 -->
-      <section class="block-block">
-        <button class="blk-head" @click="reqOpen = !reqOpen">
-          <span class="blk-title">{{ t('detail.request') }}</span>
-          <span class="pill pill--mono">{{ formatBytes(row.reqSize) }}</span>
-          <span v-if="row.reqContentType" class="pill pill--mono">{{ shortCt(row.reqContentType) }}</span>
-          <span class="grow"></span>
-          <el-icon class="chev" :class="{ open: reqOpen }" :size="14"><ArrowDown /></el-icon>
-        </button>
-
-        <div v-show="reqOpen" class="blk-body">
-          <button class="hdr-toggle" @click="reqHdrOpen = !reqHdrOpen">
-            <span class="label">{{ t('detail.headers') }} ({{ reqHeaders.length }})</span>
-            <el-icon class="chev" :class="{ open: reqHdrOpen }" :size="12"><ArrowDown /></el-icon>
-          </button>
-          <div v-if="reqHdrOpen" class="hdr-table">
-            <div v-for="h in reqHeaders" :key="h.key" class="hdr-row">
-              <span class="hdr-k mono">{{ h.key }}</span>
-              <span class="hdr-v mono">{{ h.value }}</span>
+        <section class="card--tight block">
+          <div class="block-head">
+            <span class="label">{{ t('detail.timeline') }}</span>
+            <span class="mono muted">{{ segments.length ? t('detail.total') : t('common.none') }}</span>
+            <span class="grow"></span>
+            <div class="seg">
+              <button :class="{ on: scale === 'linear' }" @click="scale = 'linear'">{{ t('detail.linear') }}</button>
+              <button :class="{ on: scale === 'log' }" @click="scale = 'log'">{{ t('detail.log') }}</button>
             </div>
-            <div v-if="reqHeaders.length === 0" class="empty">{{ t('common.empty') }}</div>
           </div>
-
-          <div class="body-head">
-            <span class="label">{{ t('detail.body') }}</span>
-          </div>
-          <div v-if="!row.reqBody" class="empty">{{ t('detail.empty') }}</div>
-          <div v-else-if="row.bodyIsBinary && !row.reqBody" class="empty">{{ t('detail.binary') }}</div>
-          <CodeViewer v-else :value="reqBodyText" :language="reqLanguage" :max-height="360" />
-        </div>
-      </section>
-
-      <!-- 5. 响应 -->
-      <section class="block-block">
-        <button class="blk-head" @click="respOpen = !respOpen">
-          <span class="blk-title">{{ t('detail.response') }}</span>
-          <span class="pill pill--mono">{{ formatBytes(row.respSize) }}</span>
-          <span v-if="row.contentType" class="pill pill--mono">{{ shortCt(row.contentType) }}</span>
-          <span class="pill pill--mono">{{ respEncoding }}</span>
-          <span class="grow"></span>
-          <el-icon class="chev" :class="{ open: respOpen }" :size="14"><ArrowDown /></el-icon>
-        </button>
-
-        <div v-show="respOpen" class="blk-body">
-          <button class="hdr-toggle" @click="respHdrOpen = !respHdrOpen">
-            <span class="label">{{ t('detail.respHeaders') }} ({{ respHeaders.length }})</span>
-            <el-icon class="chev" :class="{ open: respHdrOpen }" :size="12"><ArrowDown /></el-icon>
-          </button>
-          <div v-if="respHdrOpen" class="hdr-table">
-            <div v-for="h in respHeaders" :key="h.key" class="hdr-row">
-              <span class="hdr-k mono">{{ h.key }}</span>
-              <span class="hdr-v mono">{{ h.value }}</span>
+          <div class="wf">
+            <div v-for="segment in segments" :key="segment.key" class="wf-row" :title="segmentTitle(segment)">
+              <span class="wf-label">{{ segment.label }}</span>
+              <div class="wf-track"><div class="wf-bar" :style="barStyle(segment)"></div></div>
+              <span class="wf-ms mono">{{ segment.ms }}</span>
             </div>
-            <div v-if="respHeaders.length === 0" class="empty">{{ t('common.empty') }}</div>
+            <div class="wf-row wf-total">
+              <span class="wf-label">{{ t('detail.total') }}</span>
+              <div class="wf-track wf-track--total"></div>
+              <span class="wf-ms mono">{{ row.durationMs }}</span>
+            </div>
           </div>
+        </section>
 
-          <div class="body-head">
-            <span class="label">{{ t('detail.respBody') }}</span>
-            <span class="mono muted">{{ shortCt(row.contentType) }}</span>
+        <div v-if="hop === 'origin'" class="mono muted upstream-note">{{ t('detail.upstreamNote') }}</div>
+
+        <!-- 四部分默认折叠：头用 HeaderBlock（掩码/raw-JSON），体用可编辑 CodeEditor -->
+        <section v-for="block in BLOCK_DEFS" :key="block.key" class="block-block">
+          <button class="blk-head" type="button" @click="toggleBlock(hop, block.key)">
+            <span class="blk-title">{{ t(block.titleKey) }}</span>
+            <span class="pill pill--mono">{{ blockSize(block.key) }}</span>
+            <span v-if="blockContentType(block.key)" class="pill pill--mono">{{ blockContentType(block.key) }}</span>
+            <span class="grow"></span>
+            <el-icon class="chev" :class="{ open: blockOpen[hop][block.key] }" :size="14"><ArrowDown /></el-icon>
+          </button>
+
+          <div v-if="blockOpen[hop][block.key]" class="blk-body">
+            <HeaderBlock
+              v-if="block.key === 'reqHeaders' || block.key === 'respHeaders'"
+              :pairs="pairsFor(hop, block.key)"
+              :title="t(block.titleKey)"
+              :model-value="drafts[hop][block.key]"
+              :reset-key="`${row.id}-${hop}-${block.key}`"
+              :editable="true"
+              @update:model-value="setDraft(hop, block.key, $event)"
+              @update:unlocked="onUnlocked(hop, $event)"
+            />
+            <template v-else>
+              <div class="body-head">
+                <span class="label">{{ t(block.titleKey) }}</span>
+                <span class="mono muted">{{ blockContentType(block.key) || t('common.none') }}</span>
+              </div>
+              <MediaPreview
+                v-if="block.key === 'respBody' && hop === 'client'"
+                :traffic-id="row.id"
+                :content-type="row.contentType"
+                :size="row.respSize"
+              />
+              <CodeEditor
+                :model-value="drafts[hop][block.key]"
+                :language="blockLanguage(block.key)"
+                :min-height="90"
+                :max-height="360"
+                @update:model-value="setDraft(hop, block.key, $event)"
+              />
+              <div class="mono muted edit-hint">{{ t('detail.editHint') }}</div>
+              <div class="body-actions">
+                <button class="btn btn--sm" type="button" @click="openReplayDraft">{{ t('detail.useDraftReplay') }}</button>
+                <button class="btn btn--sm" type="button" @click="downloadRaw">{{ t('detail.download') }}</button>
+              </div>
+            </template>
           </div>
-          <div v-if="row.bodyIsBinary" class="empty">{{ t('detail.binary') }}</div>
-          <div v-else-if="!row.respBody" class="empty">{{ t('detail.empty') }}</div>
-          <CodeViewer v-else :value="respBodyText" :language="respLanguage" :max-height="440" />
-        </div>
-      </section>
+        </section>
+
+        <!-- 单点回溯：仅客户端面板，复用原 UI -->
+        <section v-if="hop === 'client'" class="hist">
+          <button class="hist-head hist-toggle" type="button" @click="toggleHistory">
+            <span class="label">{{ t('traffic.history') }}</span>
+            <span class="grow"></span>
+            <span class="mono muted">{{ historyOpen ? t('traffic.historyHint') : t('traffic.historyExpand') }}</span>
+            <el-icon class="chev" :class="{ open: historyOpen }" :size="13"><ArrowDown /></el-icon>
+          </button>
+          <div v-if="!historyOpen" class="mono muted hist-empty">{{ t('traffic.historyExpand') }}</div>
+          <div v-else-if="historyLoading" class="mono muted hist-empty">{{ t('common.loading') }}</div>
+          <div v-else-if="historyRows.length <= 1" class="mono muted hist-empty">{{ t('traffic.historyEmpty') }}</div>
+          <div v-else class="hist-list">
+            <button
+              v-for="(item, index) in historyRows"
+              :key="item.id"
+              class="hist-row"
+              :class="{ anchor: index === historyAnchor }"
+              type="button"
+              @click="pickHistory(item)"
+            >
+              <span class="hist-dot" aria-hidden="true"></span>
+              <span class="mono hist-time">{{ formatTime(item.ts) }}</span>
+              <span class="pill pill--mono hist-status" :class="item.status >= 400 ? 'pill--bad' : 'pill--ok'">{{ statusText(item.status) }}</span>
+              <span class="mono muted hist-ms">{{ item.durationMs }}ms</span>
+              <span class="mono muted hist-size">{{ sizeText(item.respSize) }}</span>
+            </button>
+          </div>
+        </section>
+      </div>
     </div>
 
-    <ReplayPanel v-model="replayOpen" :row="row" />
+    <ReplayPanel v-model="replayOpen" :row="row" :draft="replayDraft" />
     <GenerateRuleDialog v-model="ruleOpen" :row="row" />
+    <HostHtmlDialog v-model="hostHtmlOpen" />
+
+    <!-- 请求对比：当前请求 vs 同路径历史（复用 trafficNear） -->
+    <el-dialog v-model="compareOpen" :title="t('traffic.compareTitle')" width="min(760px, 96vw)" append-to-body>
+      <div v-if="historyLoading" class="mono muted">{{ t('common.loading') }}</div>
+      <div v-else-if="historyRows.length <= 1" class="mono muted">{{ t('traffic.compareEmpty') }}</div>
+      <div v-else class="compare-layout">
+        <div class="compare-picker">
+          <button
+            v-for="item in historyRows.filter((r) => r.id !== row?.id)"
+            :key="item.id"
+            class="compare-pick"
+            :class="{ on: compareOther?.id === item.id }"
+            type="button"
+            @click="selectCompare(item.id)"
+          >
+            <span class="mono">{{ formatTime(item.ts) }}</span>
+            <span class="pill pill--mono">{{ item.status }}</span>
+          </button>
+        </div>
+        <div class="compare-grid">
+          <div v-for="side in compareSides" :key="side.label" class="compare-col">
+            <div class="compare-title">{{ side.label }}</div>
+            <template v-if="side.row">
+              <div class="compare-line mono">{{ side.row.method }} /{{ side.row.path }}</div>
+              <div class="compare-line mono">{{ t('detail.status') }}: {{ statusText(side.row.status) }}</div>
+              <div class="compare-line mono">{{ t('detail.duration') }}: {{ side.row.durationMs }}ms</div>
+              <div class="compare-line mono">{{ t('detail.size') }}: {{ sizeText(side.row.respSize) }}</div>
+              <div class="compare-label">{{ t('detail.respBody') }}</div>
+              <CodeViewer :value="prettyText(side.row.respBody)" :language="blockLanguage('respBody')" :max-height="220" />
+            </template>
+            <div v-else class="mono muted">{{ t('traffic.compareEmpty') }}</div>
+          </div>
+        </div>
+      </div>
+    </el-dialog>
 
     <!-- 封禁方式选择：丢弃连接（999）或返回 403 -->
     <el-dialog v-model="banDialogOpen" :title="t('traffic.banIpTitle')" width="min(360px, 92vw)" append-to-body>
@@ -618,7 +687,7 @@ watch(
 .drawer-body {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
 }
 .dhead {
   display: flex;
@@ -632,17 +701,50 @@ watch(
   color: var(--ink);
   max-width: 46vw;
 }
-.rule-pill {
-  max-width: 280px;
+.ellipsis {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.warm-bad {
-  color: var(--bad);
+
+/* Tab 吸顶：长内容滚动时仍能切换面板 */
+.panel-tabs {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  gap: 6px;
+  padding: 6px 0;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line-soft);
 }
-.warm-warn {
-  color: var(--warn);
+.panel-tab {
+  appearance: none;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 5px 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.panel-tab:hover {
+  color: var(--ink);
+  background: var(--hover-bg);
+}
+.panel-tab.on {
+  color: var(--accent);
+  border-color: var(--accent-24);
+  background: var(--accent-8);
+}
+.tab-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
 }
 
 /* 连接面板 */
@@ -670,25 +772,25 @@ watch(
 .conn-cell--wide {
   grid-column: 1 / -1;
 }
-
 .error-bar {
   padding: 10px 14px;
   border-radius: 12px;
-  background: #fef3f2;
-  border: 1px solid #f7d8d5;
+  background: var(--field);
+  border: 1px solid var(--bad);
 }
 .err-msg {
   margin-top: 6px;
   font-size: 11.5px;
-  color: #a13a33;
+  color: var(--bad);
   word-break: break-all;
 }
 
 /* 时间线 */
 .block {
   background: var(--surface);
-  border: 1px solid rgba(15, 23, 42, 0.06);
+  border: 1px solid var(--line);
   border-radius: 16px;
+  padding: 12px 14px;
 }
 .block-head {
   display: flex;
@@ -716,7 +818,7 @@ watch(
   position: relative;
   height: 16px;
   border-radius: 5px;
-  background: #f1f3f7;
+  background: var(--field);
   overflow: hidden;
 }
 .wf-track--total {
@@ -740,17 +842,34 @@ watch(
   color: var(--ink);
   font-weight: 600;
 }
-
-/* 操作条 */
-.actions {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
+.seg {
+  display: inline-flex;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.seg button {
+  appearance: none;
+  border: 0;
+  background: var(--surface);
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 10.5px;
+  padding: 3px 9px;
+  cursor: pointer;
+}
+.seg button.on {
+  background: var(--accent-16);
+  color: var(--accent);
+}
+.upstream-note {
+  font-size: 10.5px;
+  padding: 0 4px;
 }
 
-/* 请求 / 响应折叠块 */
+/* 四块折叠 */
 .block-block {
-  border: 1px solid rgba(15, 23, 42, 0.06);
+  border: 1px solid var(--line);
   border-radius: 16px;
   background: var(--surface);
   overflow: hidden;
@@ -786,63 +905,22 @@ watch(
   flex-direction: column;
   gap: 10px;
 }
-.hdr-toggle {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  width: 100%;
-  padding: 8px 10px;
-  border: 1px solid var(--line-soft);
-  border-radius: 10px;
-  background: var(--field);
-  cursor: pointer;
-  font-family: inherit;
-}
-.hdr-table {
-  border: 1px solid var(--line-soft);
-  border-radius: 10px;
-  overflow: hidden;
-}
-.hdr-row {
-  display: grid;
-  grid-template-columns: minmax(110px, 32%) minmax(0, 1fr);
-  gap: 10px;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--line-soft);
-}
-.hdr-row:last-child {
-  border-bottom: 0;
-}
-.hdr-k {
-  font-size: 11.5px;
-  color: var(--muted);
-  word-break: break-all;
-}
-.hdr-v {
-  font-size: 11.5px;
-  color: var(--ink-2);
-  word-break: break-all;
-}
 .body-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
 }
-
-@media (max-width: 899px) {
-  .conn {
-    grid-template-columns: 1fr;
-  }
-  .dpath {
-    max-width: 60vw;
-  }
-  .wf-row {
-    grid-template-columns: 62px minmax(0, 1fr) 48px;
-  }
+.edit-hint {
+  font-size: 10px;
+}
+.body-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
-/* 单点回溯列表 */
+/* 单点回溯 */
 .hist {
   margin: 4px 0 14px;
 }
@@ -930,6 +1008,97 @@ watch(
   text-align: right;
   white-space: nowrap;
 }
+.geo {
+  display: block;
+  font-size: 10.5px;
+  margin-top: 2px;
+}
+
+/* 请求对比 */
+.compare-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.compare-picker {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  max-height: 96px;
+  overflow-y: auto;
+}
+.compare-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  appearance: none;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink-2);
+  font-family: inherit;
+  font-size: 10.5px;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+.compare-pick.on {
+  border-color: var(--accent-24);
+  background: var(--accent-8);
+}
+.compare-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.compare-col {
+  min-width: 0;
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  background: var(--surface);
+  padding: 10px;
+}
+.compare-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent);
+  margin-bottom: 6px;
+}
+.compare-line {
+  font-size: 10.5px;
+  color: var(--ink-2);
+  word-break: break-all;
+}
+.compare-label {
+  font-size: 11px;
+  color: var(--muted);
+  margin: 8px 0 4px;
+}
+.ban-dialog-ip {
+  font-size: 12px;
+  word-break: break-all;
+  margin: 0 0 10px;
+}
+.ban-method {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+@media (max-width: 899px) {
+  .conn {
+    grid-template-columns: 1fr;
+  }
+  .dpath {
+    max-width: 60vw;
+  }
+  .wf-row {
+    grid-template-columns: 62px minmax(0, 1fr) 48px;
+  }
+  .compare-grid {
+    grid-template-columns: 1fr;
+  }
+}
 @media (max-width: 720px) {
   .hist-row {
     grid-template-columns: 10px minmax(0, 1fr) 40px 54px;
@@ -937,10 +1106,5 @@ watch(
   .hist-size {
     display: none;
   }
-}
-.geo {
-  display: block;
-  font-size: 10.5px;
-  margin-top: 2px;
 }
 </style>

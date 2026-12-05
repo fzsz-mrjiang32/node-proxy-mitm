@@ -21,6 +21,8 @@ export class BannedIpService {
   private readonly logger = new Logger(BannedIpService.name);
   private cache = new Map<string, SnapshotEntry>();
   private cachedAt = 0;
+  /** 白名单快照：与封禁表同 TTL 一起刷新，命中者直接放行 */
+  private whitelist = new Set<string>();
 
   constructor(private readonly prisma: PrismaService) {}
 
@@ -37,6 +39,14 @@ export class BannedIpService {
         { expiresAt: r.expiresAt ? r.expiresAt.getTime() : null, method: r.method === 'status403' ? 'status403' : 'drop' },
       ]),
     );
+    // 白名单与封禁表共用一次快照刷新；老库尚无 IpMeta 表时降级为空集合，
+    // 不影响既有封禁判定（也让只 mock 了 bannedIp 的单测继续通过）。
+    try {
+      const white = await this.prisma.ipMeta.findMany({ where: { whitelisted: true }, select: { ip: true } });
+      this.whitelist = new Set(white.map((r) => r.ip.trim().replace(/^::ffff:/i, '')));
+    } catch {
+      this.whitelist = new Set<string>();
+    }
     this.cachedAt = Date.now();
     return this.cache;
   }
@@ -51,6 +61,8 @@ export class BannedIpService {
     try {
       const entry = (await this.snapshot()).get(key) ?? null;
       if (!entry) return null;
+      // 可信 IP 放行：即使仍在封禁表中也不拦截（白名单优先于封禁）
+      if (this.whitelist.has(key)) return null;
       if (entry.expiresAt !== null && entry.expiresAt <= Date.now()) {
         void this.prisma.bannedIp
           .deleteMany({ where: { ip: key, expiresAt: { lt: new Date() } } })
@@ -63,6 +75,7 @@ export class BannedIpService {
       this.logger.warn(`读取 IP 封禁表失败，沿用旧快照: ${String(e)}`);
       const entry = this.cache.get(key) ?? null;
       if (!entry) return null;
+      if (this.whitelist.has(key)) return null;
       return entry.expiresAt === null || entry.expiresAt > Date.now() ? entry : null;
     }
   }

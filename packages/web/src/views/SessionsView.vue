@@ -2,9 +2,11 @@
 import { computed, onMounted, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Refresh } from '@element-plus/icons-vue';
+import { useRouter } from 'vue-router';
 import PageHeader from '../components/PageHeader.vue';
 import SectionTabs from '../components/SectionTabs.vue';
-import { copyText, gql } from '../api';
+import SessionCredentialDialog from '../components/SessionCredentialDialog.vue';
+import { banSessionDevices, copyText, downloadText, exportSessionsResponses, gql } from '../api';
 import { t } from '../i18n';
 import { useIsMobile } from '../composables/useMedia';
 import { formatRelative, formatTime } from '../utils/time';
@@ -14,6 +16,11 @@ const rows = ref<SessionRow[]>([]);
 const total = ref(0);
 const loading = ref(false);
 const busyId = ref<string | null>(null);
+const router = useRouter();
+
+/** 会话识别信息弹窗（Q3：不含明文 token） */
+const credentialOpen = ref(false);
+const credentialRow = ref<SessionRow | null>(null);
 
 const isMobile = useIsMobile();
 
@@ -213,6 +220,80 @@ async function exportSelected(): Promise<void> {
   }
 }
 
+/* ---------------------------- F9.1：批量与查看入口 ---------------------------- */
+function openCredentials(row: SessionRow): void {
+  credentialRow.value = row;
+  credentialOpen.value = true;
+}
+
+/** 单条 / 多选跳流量页：兼容既有 ?userName=，多选额外带 userNames 与 deviceKeys */
+function trafficQuery(rows: SessionRow[]): Record<string, string> {
+  const names = [...new Set(rows.map((r) => r.userName).filter((n): n is string => !!n))];
+  const devices = [...new Set(rows.map((r) => r.deviceKey).filter((k): k is string => !!k))];
+  const query: Record<string, string> = {};
+  if (names.length === 1) query.userName = names[0];
+  else if (names.length > 1) query.userNames = names.join(',');
+  if (devices.length > 0) query.deviceKeys = devices.join(',');
+  return query;
+}
+
+function viewTraffic(row?: SessionRow): void {
+  const targets = row ? [row] : selected.value;
+  if (targets.length === 0) {
+    ElMessage.warning(t('batch.selectFirst'));
+    return;
+  }
+  void router.push({ path: '/traffic', query: trafficQuery(targets) });
+}
+
+async function exportResponsesSelected(): Promise<void> {
+  if (selectedIds.value.length === 0) {
+    ElMessage.warning(t('batch.selectFirst'));
+    return;
+  }
+  try {
+    const json = await exportSessionsResponses(selectedIds.value);
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    downloadText(`sessions-responses-${stamp}.json`, json);
+    ElMessage.success(t('sessionBatch.responsesDone'));
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  }
+}
+
+async function banDevicesSelected(): Promise<void> {
+  if (selectedIds.value.length === 0) {
+    ElMessage.warning(t('batch.selectFirst'));
+    return;
+  }
+  try {
+    await ElMessageBox.confirm(
+      t('sessionBatch.banDevicesConfirm', { n: selectedIds.value.length }),
+      t('sessionBatch.banDevicesTitle'),
+      { type: 'warning' },
+    );
+  } catch {
+    return;
+  }
+  let reason = '';
+  try {
+    const res = await ElMessageBox.prompt(t('sessions.banReason'), t('sessionBatch.banDevicesTitle'), {
+      inputPlaceholder: t('sessionBatch.banReasonPlaceholder'),
+    });
+    reason = res.value ?? '';
+  } catch {
+    /* 取消填原因时仍继续封禁，只是不带原因 */
+  }
+  try {
+    const result = await banSessionDevices(selectedIds.value, reason);
+    ElMessage.success(t('sessionBatch.banDevicesDone', { n: result.count }));
+    selected.value = [];
+    await load();
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  }
+}
+
 const USERS_TABS = [
   { to: '/users/sessions', key: 'nav.usersSessions' },
   { to: '/users/identities', key: 'nav.usersIdentities' },
@@ -239,6 +320,15 @@ onMounted(load);
     <div class="card batch-card">
       <div class="batch-bar">
         <span class="label">{{ t('batch.title') }} ({{ selectedIds.length }})</span>
+        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="viewTraffic()">
+          {{ t('batch.viewTraffic') }}
+        </button>
+        <button class="btn btn--sm" :disabled="!selectedIds.length" @click="exportResponsesSelected">
+          {{ t('batch.exportResponses') }}
+        </button>
+        <button class="btn btn--sm btn--danger" :disabled="!selectedIds.length" @click="banDevicesSelected">
+          {{ t('sessionBatch.banDevices') }}
+        </button>
         <button class="btn btn--sm" :disabled="!selectedIds.length" @click="batch('batchBanSessions', { reason: 'batch' })">
           {{ t('sessions.ban') }}
         </button>
@@ -320,6 +410,8 @@ onMounted(load);
               {{ t('sessions.unban') }}
             </el-button>
             <el-button link :disabled="busyId === row.id" @click="revoke(row)">{{ t('sessions.revoke') }}</el-button>
+            <el-button link @click="openCredentials(row)">{{ t('credentials.title') }}</el-button>
+            <el-button link @click="viewTraffic(row)">{{ t('batch.viewTraffic') }}</el-button>
           </template>
         </el-table-column>
         <template #empty>
@@ -360,9 +452,13 @@ onMounted(load);
           </button>
           <button v-else class="btn btn--sm" @click="unban(row)">{{ t('sessions.unban') }}</button>
           <button class="btn btn--sm" @click="revoke(row)">{{ t('sessions.revoke') }}</button>
+          <button class="btn btn--sm" @click="openCredentials(row)">{{ t('credentials.title') }}</button>
+          <button class="btn btn--sm" @click="viewTraffic(row)">{{ t('batch.viewTraffic') }}</button>
         </div>
       </article>
     </div>
+
+    <SessionCredentialDialog v-model="credentialOpen" :session="credentialRow" />
   </div>
 </template>
 
@@ -375,7 +471,7 @@ onMounted(load);
   top: 8px;
   z-index: 6;
   background: var(--surface);
-  box-shadow: 0 8px 16px -12px rgba(0, 0, 0, 0.5);
+  box-shadow: var(--shadow-card);
 }
 .batch-bar {
   display: flex;
@@ -437,10 +533,10 @@ onMounted(load);
 }
 .s-card {
   background: var(--surface);
-  border: 1px solid rgba(15, 23, 42, 0.06);
+  border: 1px solid var(--line);
   border-radius: 16px;
   padding: 13px 14px;
-  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
+  box-shadow: var(--shadow-soft);
 }
 .s-head {
   display: flex;
@@ -470,8 +566,8 @@ onMounted(load);
   margin-top: 8px;
   padding: 6px 9px;
   border-radius: 8px;
-  background: #fef3f2;
-  color: #a13a33;
+  background: color-mix(in srgb, var(--bad) 7%, var(--surface));
+  color: var(--bad);
   font-size: 11px;
   word-break: break-all;
 }

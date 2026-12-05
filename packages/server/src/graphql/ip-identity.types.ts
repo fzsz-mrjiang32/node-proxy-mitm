@@ -19,4 +19,8 @@ export class IpIdentityModel {
   @Field(() => String, { nullable: true }) accountKey?: string | null;
   @Field() banned!: boolean;
   @Field(() => Date, { nullable: true }) banExpiresAt?: Date | null;
+  /** 批量标记/备注，未标记为 null */
+  @Field(() => String, { nullable: true }) tag?: string | null;
+  /** 是否可信白名单 IP（命中封禁也放行） */
+  @Field() whitelisted!: boolean;
 }

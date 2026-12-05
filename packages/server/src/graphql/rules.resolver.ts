@@ -1,12 +1,25 @@
-import { Args, Field, ID, InputType, Int, Mutation, Query, Resolver } from '@nestjs/graphql';
+import { Args, Context, Field, ID, InputType, Int, Mutation, Query, Resolver } from '@nestjs/graphql';
 import { BadRequestException, UseGuards } from '@nestjs/common';
 import type { Prisma, Rule } from '@prisma/client';
+import type { Request } from 'express';
 import { RulesService } from '../rules/rules.service';
 import { TrafficService } from '../traffic/traffic.service';
+import { HostHtmlService } from '../rules/host-html.service';
+import { RuleGroupService, mergeRuleDefaults } from '../rules/rule-group.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { validateCondition } from '../common/rewrite/conditions';
 import { hasControlChar } from '../common/text-guard';
-import { BatchResultModel, CreateRuleInput, ExportResultModel, RuleModel, UpdateRuleInput } from './types';
+import { auditMeta } from '../common/audit-context';
+import {
+  BatchResultModel,
+  CreateRuleInput,
+  ExportResultModel,
+  HostHtmlInput,
+  RuleModel,
+  UpdateRuleInput,
+} from './types';
+
+type ResolverContext = { req?: Request };
 
 /** 二进制响应无法直接当 mockBody，退回一个标准成功信封 */
 const DEFAULT_MOCK_BODY = JSON.stringify({ status: 200, msg: 'success', data: null });
@@ -180,6 +193,8 @@ export class RulesResolver {
   constructor(
     private readonly rulesService: RulesService,
     private readonly trafficService: TrafficService,
+    private readonly hostHtml: HostHtmlService,
+    private readonly groups: RuleGroupService,
   ) {}
 
   @Query(() => [RuleModel])
@@ -189,28 +204,36 @@ export class RulesResolver {
 
   @Mutation(() => RuleModel)
   async createRule(@Args('input', { type: () => CreateRuleInput }) input: CreateRuleInput): Promise<RuleModel> {
+    // 后端兜底：选中规则组时，前端未显式提供的 A 组 8 项字段用组 defaultParams 填充；
+    // 前端选组时也会读 defaultParams 预填表单，两者口径一致（架构 9.1）。
+    const groupId = input.ruleGroupId ?? null;
+    const defaults = groupId ? await this.groups.defaultsFor(groupId) : '{}';
+    const merged = mergeRuleDefaults(defaults, input as unknown as Record<string, unknown>);
+    // priority 未指定时按组内最大值 +10，保持组内排序
+    const priorityDefault = groupId ? await this.groups.nextPriority(groupId) : 100;
+
     const rule = await this.rulesService.create({
       name: input.name,
-      enabled: input.enabled ?? true,
-      priority: input.priority ?? 100,
-      matchMethod: normalizeMethod(input.matchMethod),
+      enabled: (merged.enabled as boolean | undefined) ?? true,
+      priority: (merged.priority as number | undefined) ?? priorityDefault,
+      matchMethod: normalizeMethod(merged.matchMethod as string | undefined),
       matchPath: input.matchPath,
-      action: input.action,
-      mockStatus: input.mockStatus ?? null,
+      action: (merged.action as string | undefined) || input.action,
+      mockStatus: (merged.mockStatus as number | undefined) ?? null,
       mockBody: input.mockBody ?? null,
       rewritePatch: parsePatch(input.rewritePatch),
       rewriteJsonPatch: input.rewriteJsonPatch ?? null,
       rewriteReqBody: input.rewriteReqBody ?? null,
-      delayMs: input.delayMs ?? null,
+      delayMs: (merged.delayMs as number | undefined) ?? null,
       note: input.note ?? null,
-      scopeSiteIds: input.scopeSiteIds ?? '[]',
+      scopeSiteIds: (merged.scopeSiteIds as string | undefined) ?? '[]',
       rewriteMode: input.rewriteMode ?? 'LEGACY',
       rewriteResHeaders: normalizeJsonObject(input.rewriteResHeaders, 'rewriteResHeaders', '{}'),
       rewriteReqHeaders: normalizeJsonObject(input.rewriteReqHeaders, 'rewriteReqHeaders', '{}'),
       rewriteSteps: normalizeJsonArray(input.rewriteSteps, 'rewriteSteps'),
       rewriteVariables: normalizeJsonObject(input.rewriteVariables, 'rewriteVariables', '{}'),
-      ruleGroupId: input.ruleGroupId ?? null,
-      userGroupScope: input.userGroupScope ?? '',
+      ruleGroupId: groupId,
+      userGroupScope: (merged.userGroupScope as string | undefined) ?? '',
       dropMode: normalizeDropMode(input.dropMode),
       redirectTo: input.redirectTo ?? null,
       redirectStatus: normalizeRedirectStatus(input.redirectStatus),
@@ -220,6 +243,19 @@ export class RulesResolver {
       responseFileType: normalizeContentType(input.responseFileType),
       smartContentType: input.smartContentType ?? true,
     } as Prisma.RuleCreateInput);
+    return toRuleModel(rule);
+  }
+
+  /**
+   * 一键托管 HTML：上传 → 建/取"HTML托管"组 → 建路径规则 → 审计。
+   * 同路径重复且 overwrite=false 时返回 CONFLICT，前端确认后带 overwrite=true 重试。
+   */
+  @Mutation(() => RuleModel)
+  async createHtmlHostRule(
+    @Args('input', { type: () => HostHtmlInput }) input: HostHtmlInput,
+    @Context() ctx?: ResolverContext,
+  ): Promise<RuleModel> {
+    const rule = await this.hostHtml.host(input, auditMeta(ctx));
     return toRuleModel(rule);
   }
 

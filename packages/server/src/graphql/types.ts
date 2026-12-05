@@ -49,6 +49,12 @@ export class RuleModel {
 export class RuleGroupModel {
   @Field(() => ID) id!: string;
   @Field() name!: string;
+  /** 组描述 */
+  @Field() description!: string;
+  /** 颜色标识 #rrggbb */
+  @Field() color!: string;
+  /** 组内规则默认参数（JSON 文本） */
+  @Field() defaultParams!: string;
   @Field(() => Date) createdAt!: Date;
 }
 
@@ -136,6 +142,11 @@ export class TrafficLogModel {
   @Field(() => String, { nullable: true }) siteName?: string | null;
   /** 备注标记：ip_banned=IP 封禁拦截 */
   @Field(() => String, { nullable: true }) note?: string | null;
+  /** 爬虫特征度：以下三项由 @ResolveField 实时计算，不取数据库快照 */
+  @Field(() => Int) crawlerScore!: number;
+  @Field() crawlerLabel!: string;
+  @Field() crawlerHits!: string;
+  @Field() crawlerManualFlag!: boolean;
 }
 
 /**
@@ -183,6 +194,8 @@ export class ConfigModel {
   @Field() otaBaseUrl!: string;
   /** OTA 更新源分享码；空串=不带 sharecode 参数 */
   @Field() otaShareCode!: string;
+  /** 完整更新 URL（由 base + sharecode 拼出），供设置页单输入框回填 */
+  @Field() otaFullUrl!: string;
   /** 管理 cookie 仅经 HTTPS 传输 */
   @Field() cookieSecure!: boolean;
   /** CORS 来源白名单（逗号分隔）；空串=反射任意 Origin */
@@ -204,13 +217,15 @@ export class PathCountModel {
   @Field(() => Int) count!: number;
 }
 
-/** 状态码分布（2xx/3xx/4xx/5xx 计数） */
+/** 状态码分布（2xx/3xx/4xx/5xx 计数；999=drop 封禁记录单列 blocked） */
 @ObjectType('StatusBuckets')
 export class StatusBucketsModel {
   @Field(() => Int) s2xx!: number;
   @Field(() => Int) s3xx!: number;
   @Field(() => Int) s4xx!: number;
   @Field(() => Int) s5xx!: number;
+  /** status===999：IP 封禁 drop 记录，不计入 s5xx / 错误率 */
+  @Field(() => Int) sBlocked!: number;
 }
 
 /** 按小时聚合：hour 为 ISO 字符串，前端本地化展示 */
@@ -277,6 +292,65 @@ export class ExportResultModel {
   @Field() json!: string;
 }
 
+/* ------------------------------ v1 增量类型 ------------------------------ */
+
+/** 爬虫特征度：不落库，查询时由 CrawlerService 实时计算 */
+@ObjectType('CrawlerScore')
+export class CrawlerScoreModel {
+  @Field(() => Int) score!: number;
+  /** high | medium | low（GraphQL 对外是 String） */
+  @Field() label!: string;
+  /** JSON 文本：{path:{hit,evidence},header:{...},cors:{...}} */
+  @Field() hits!: string;
+}
+
+/** 手动标记的爬虫路径 */
+@ObjectType('CrawlerPathMark')
+export class CrawlerPathMarkModel {
+  @Field(() => ID) id!: string;
+  @Field() path!: string;
+  /** exact | prefix（本期禁止 regex） */
+  @Field() matchType!: string;
+  @Field(() => String, { nullable: true }) note?: string | null;
+  @Field(() => Date) createdAt!: Date;
+}
+
+/** 文件管理视图：元数据 + 引用它的规则名 */
+@ObjectType('ManagedFile')
+export class ManagedFileModel {
+  @Field(() => ID) id!: string;
+  @Field() assetName!: string;
+  @Field() originalName!: string;
+  @Field() contentType!: string;
+  @Field(() => Int) size!: number;
+  @Field(() => Date) uploadedAt!: Date;
+  @Field(() => [String]) referencedBy!: string[];
+}
+
+/** 恢复配置前的差异预览（敏感值类别化，不含明文） */
+@ObjectType('ConfigDiff')
+export class ConfigDiffModel {
+  @Field() version!: string;
+  @Field() exportedAt!: string;
+  @Field(() => [ConfigDiffFieldModel]) changes!: ConfigDiffFieldModel[];
+}
+
+@ObjectType('ConfigDiffField')
+export class ConfigDiffFieldModel {
+  @Field() field!: string;
+  @Field() current!: string;
+  @Field() incoming!: string;
+  @Field() changed!: boolean;
+}
+
+/** 清空历史响应结果 */
+@ObjectType('ClearResult')
+export class ClearResultModel {
+  @Field(() => Int) count!: number;
+  /** delete（物理删除）| clear_body（仅清响应体） */
+  @Field() mode!: string;
+}
+
 @ObjectType('KickResult')
 export class KickResultModel {
   @Field(() => ID) id!: string;
@@ -301,6 +375,8 @@ export class VersionInfoModel {
   @Field(() => String, { nullable: true }) source?: string | null;
 }
 
+/* ------------------------------ 输入类型 ------------------------------ */
+
 @InputType()
 export class TrafficFilterInput {
   @Field(() => String, { nullable: true }) path?: string;
@@ -312,10 +388,47 @@ export class TrafficFilterInput {
   @Field(() => String, { nullable: true }) kind?: string;
   /** 封禁访问：only=只看 / all=全部 / hide=隐藏（默认） */
   @Field(() => String, { nullable: true }) banned?: string;
+  /**
+   * 状态码范围语法：5xx / 2xx / 500-599。
+   * 非法格式一律忽略（不打断流量页查询），解析规则见 traffic.service.ts。
+   */
+  @Field(() => String, { nullable: true }) statusPattern?: string;
+  /** 模糊搜索字段白名单：path/userName/deviceKey/reqBody/respBody/sourceIp/ipLocation */
+  @Field(() => [String], { nullable: true }) fuzzyFields?: string[];
+  /** 模糊文本：仅当 fuzzyFields 非空时生效 */
+  @Field(() => String, { nullable: true }) fuzzyText?: string;
   @Field(() => Date, { nullable: true }) from?: Date;
   @Field(() => Date, { nullable: true }) to?: Date;
   @Field(() => Int, { nullable: true }) limit?: number;
   @Field(() => Int, { nullable: true }) offset?: number;
+}
+
+/** 规则组新建/编辑入参（defaultParams 为 JSON 文本） */
+@InputType()
+export class RuleGroupInput {
+  @Field() name!: string;
+  @Field(() => String, { nullable: true }) description?: string;
+  @Field(() => String, { nullable: true }) color?: string;
+  @Field(() => String, { nullable: true }) defaultParams?: string;
+}
+
+/** 清空历史响应入参：mode=delete|clear_body，范围 before 或 all（二选一） */
+@InputType()
+export class ClearTrafficInput {
+  @Field() mode!: string;
+  @Field(() => Date, { nullable: true }) before?: Date;
+  @Field(() => Boolean, { nullable: true }) all?: boolean;
+}
+
+/** 一键托管 HTML 入参 */
+@InputType()
+export class HostHtmlInput {
+  @Field() filename!: string;
+  @Field() base64!: string;
+  /** 目标路径（不带前导 /） */
+  @Field() path!: string;
+  @Field(() => Int, { nullable: true }) status?: number;
+  @Field(() => Boolean, { nullable: true }) overwrite?: boolean;
 }
 
 @InputType()

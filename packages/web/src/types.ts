@@ -51,6 +51,11 @@ export interface TrafficRow {
   siteName?: string | null;
   siteId?: string | null;
   kind: string | null;
+  /** 以下四项由后端 @ResolveField 实时计算；列表未请求时为 undefined */
+  crawlerScore?: number;
+  crawlerLabel?: string;
+  crawlerHits?: string;
+  crawlerManualFlag?: boolean;
 }
 
 /** 代理规则（GraphQL `Rule`） */
@@ -96,11 +101,23 @@ export interface Rule {
   smartContentType: boolean;
 }
 
-/** 规则组 */
+/** 规则组（T04 扩展：描述 / 颜色 / 组内默认参数 A 组 8 项） */
 export interface RuleGroup {
   id: string;
   name: string;
+  description: string;
+  color: string;
+  /** JSON 文本，白名单字段见 DEFAULT_PARAM_FIELDS */
+  defaultParams: string;
   createdAt: string;
+}
+
+/** 新建/编辑规则组入参（GraphQL RuleGroupInput） */
+export interface RuleGroupInput {
+  name: string;
+  description?: string;
+  color?: string;
+  defaultParams?: string;
 }
 
 /** 用户组 */
@@ -182,12 +199,13 @@ export interface StatsBucket {
   matched: number;
 }
 
-/** 状态码分布（2xx / 3xx / 4xx / 5xx 计数） */
+/** 状态码分布（2xx / 3xx / 4xx / 5xx / blocked 计数；999 单列不计入 5xx） */
 export interface StatusBuckets {
   s2xx: number;
   s3xx: number;
   s4xx: number;
   s5xx: number;
+  sBlocked: number;
 }
 
 /** 按小时明细（hour 为 ISO 字符串） */
@@ -229,10 +247,31 @@ export interface TrafficFilter {
   /** 封禁访问：only=只看 / all=全部 / hide=隐藏（默认） */
   banned?: string;
   status?: number;
+  /** F9.4：状态码范围语法（5xx / 2xx / 500-599），非法值后端忽略 */
+  statusPattern?: string;
+  /** F9.4：模糊搜索字段白名单（path/userName/deviceKey/reqBody/respBody/sourceIp/ipLocation） */
+  fuzzyFields?: string[];
+  /** F9.4：模糊搜索文本；仅当 fuzzyFields 非空时生效 */
+  fuzzyText?: string;
+  deviceKey?: string;
+  deviceKeys?: string[];
   from?: string;
   to?: string;
   limit?: number;
   offset?: number;
+}
+
+/** 流量分页结果 */
+export interface TrafficPage {
+  total: number;
+  hasMore: boolean;
+  items: TrafficRow[];
+}
+
+/** 同路径历史（单点回溯） */
+export interface TrafficNear {
+  anchorIndex: number;
+  items: TrafficRow[];
 }
 
 /** 重放请求体（POST /replay） */
@@ -487,6 +526,10 @@ export interface IpIdentityRow {
   accountKey: string | null;
   banned: boolean;
   banExpiresAt: string | null;
+  /** F9.2 批量标记/备注，未标记为 null */
+  tag?: string | null;
+  /** F9.2 白名单：命中封禁也放行 */
+  whitelisted?: boolean;
 }
 
 /* ---------------------------- DNS（Cloudflare） ---------------------------- */
@@ -515,4 +558,125 @@ export interface DnsRecordInput {
   content: string;
   ttl?: number;
   proxied?: boolean;
+}
+
+/* ---------------------------- 流量详情 v1（T03） ---------------------------- */
+
+/** 一条 HTTP 头（数组值在展示层合并为逗号串） */
+export interface HeaderPair {
+  key: string;
+  value: string;
+}
+
+/** 爬虫单维度命中依据 */
+export interface CrawlerDimensionHit {
+  hit: boolean;
+  evidence: string;
+}
+
+/** 爬虫三维度命中明细（crawlerHits 的 JSON 结构） */
+export interface CrawlerHits {
+  path: CrawlerDimensionHit;
+  header: CrawlerDimensionHit;
+  cors: CrawlerDimensionHit;
+}
+
+/** 爬虫等级（后端 label 对外是 String，前端收窄为三档） */
+export type CrawlerLabel = 'high' | 'medium' | 'low';
+
+/** 手动标记的爬虫路径（GraphQL `CrawlerPathMark`） */
+export interface CrawlerPathMark {
+  id: string;
+  path: string;
+  /** exact / prefix（本期禁止 regex，防 ReDoS） */
+  matchType: string;
+  note: string | null;
+  createdAt: string;
+}
+
+/** 一键托管 HTML 入参（GraphQL `HostHtmlInput`） */
+export interface HostHtmlInput {
+  filename: string;
+  base64: string;
+  /** 目标路径，不带前导 / */
+  path: string;
+  status?: number;
+  overwrite?: boolean;
+}
+
+/* ---------------------------- 管理类页面（T04） ---------------------------- */
+
+/** 应用配置（GraphQL Config，含 otaFullUrl 计算字段） */
+export interface ConfigModel {
+  upstreamBase: string;
+  loginExpiredStatus: number | null;
+  loginExpiredMessage: string | null;
+  consolePath: string;
+  consoleEnabled: boolean;
+  consolePort: number;
+  defaultProxy: boolean;
+  theme: string;
+  minErrorSamples: number;
+  bannedDefaultMethod: string;
+  otaBaseUrl: string;
+  otaShareCode: string;
+  otaFullUrl: string;
+  cookieSecure: boolean;
+  corsOrigins: string;
+  trustedProxies: string;
+}
+
+/** 配置差异预览中的单字段（敏感值只给类别，不泄露明文） */
+export interface ConfigDiffField {
+  field: string;
+  current: string;
+  incoming: string;
+  changed: boolean;
+}
+
+/** 配置差异预览（GraphQL ConfigDiff） */
+export interface ConfigDiff {
+  version: string;
+  exportedAt: string;
+  changes: ConfigDiffField[];
+}
+
+/** 清空历史响应入参：before / all 二选一，mode=delete|clear_body */
+export interface ClearTrafficInput {
+  mode: 'delete' | 'clear_body';
+  before?: string | null;
+  all?: boolean;
+}
+
+/** 清空结果 */
+export interface ClearResult {
+  count: number;
+  mode: string;
+}
+
+/** 文件管理列表项（REST /managed-files） */
+export interface ManagedFile {
+  id: string;
+  assetName: string;
+  originalName: string;
+  contentType: string;
+  size: number;
+  uploadedAt: string;
+  note: string | null;
+  /** 引用该文件的规则名（含 id） */
+  referencedBy: string[];
+}
+
+/** POST /managed-files/upload 返回 */
+export interface ManagedFileUploadResult {
+  ok: boolean;
+  name: string;
+  size: number;
+  contentType: string;
+}
+
+/** DELETE /managed-files/:name 返回 */
+export interface ManagedFileDeleteResult {
+  ok: boolean;
+  referenced: boolean;
 }

@@ -1,11 +1,45 @@
-import { Args, ID, Int, Parent, Query, ResolveField, Resolver } from '@nestjs/graphql';
+import { Args, Context, ID, Int, Mutation, Parent, Query, ResolveField, Resolver } from '@nestjs/graphql';
 import { UseGuards } from '@nestjs/common';
+import type { Request } from 'express';
 import type { TrafficLog } from '@prisma/client';
-import { TrafficService } from '../traffic/traffic.service';
+import { TrafficService, type TrafficFilter } from '../traffic/traffic.service';
+import { CrawlerService, type CrawlerEvaluation } from '../traffic/crawler.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { AuditService } from '../audit/audit.service';
 import { toJsonText } from '../common/json-field';
+import { auditMeta } from '../common/audit-context';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
-import { TrafficFilterInput, TrafficLogModel, TrafficPageModel } from './types';
+import {
+  ClearResultModel,
+  ClearTrafficInput,
+  ExportResultModel,
+  TrafficFilterInput,
+  TrafficLogModel,
+  TrafficPageModel,
+} from './types';
+
+type ResolverContext = { req?: Request };
+
+/** GraphQL 入参 → Service 过滤条件：列表与导出共用，保证筛选口径一致 */
+function toTrafficFilter(f: TrafficFilterInput): TrafficFilter {
+  return {
+    path: f.path,
+    method: f.method,
+    status: f.status,
+    statusPattern: f.statusPattern,
+    fuzzyFields: f.fuzzyFields,
+    fuzzyText: f.fuzzyText,
+    userName: f.userName,
+    userNames: f.userNames,
+    deviceKey: f.deviceKey,
+    kind: f.kind,
+    banned: f.banned === 'only' || f.banned === 'all' || f.banned === 'hide' ? f.banned : 'hide',
+    from: f.from,
+    to: f.to,
+    limit: f.limit,
+    offset: f.offset,
+  };
+}
 
 function toTrafficModel(t: TrafficLog): TrafficLogModel {
   return {
@@ -52,6 +86,11 @@ function toTrafficModel(t: TrafficLog): TrafficLogModel {
     siteId: t.siteId,
     siteName: t.siteName,
     note: t.note,
+    // 以下三项由 @ResolveField 实时覆盖；这里只是满足 GraphQL 非空契约的占位
+    crawlerScore: t.crawlerScore ?? 0,
+    crawlerLabel: t.crawlerLabel ?? 'low',
+    crawlerHits: t.crawlerHits ?? '{}',
+    crawlerManualFlag: t.crawlerManualFlag ?? false,
   };
 }
 
@@ -66,6 +105,8 @@ export class TrafficResolver {
   constructor(
     private readonly trafficService: TrafficService,
     private readonly prisma: PrismaService,
+    private readonly crawler: CrawlerService,
+    private readonly audit: AuditService,
   ) {}
 
   /** 命中规则名：按 id 解析，规则已删除时回落为 id 本身 */
@@ -88,24 +129,43 @@ export class TrafficResolver {
     return name;
   }
 
+  /**
+   * 爬虫特征度实时计算：三个 @ResolveField 共用一次评分，
+   * 用 WeakMap 按 parent 对象缓存（同一条记录在一条 GraphQL 查询里只算一次）。
+   */
+  private readonly crawlerCache = new WeakMap<TrafficLogModel, CrawlerEvaluation>();
+
+  private async evaluate(row: TrafficLogModel): Promise<CrawlerEvaluation> {
+    const cached = this.crawlerCache.get(row);
+    if (cached) return cached;
+    const result = await this.crawler.evaluate({
+      path: row.path,
+      reqHeaders: row.reqHeaders,
+      reqBody: row.reqBody,
+    });
+    this.crawlerCache.set(row, result);
+    return result;
+  }
+
+  @ResolveField(() => Int, { name: 'crawlerScore' })
+  async crawlerScore(@Parent() row: TrafficLogModel): Promise<number> {
+    return (await this.evaluate(row)).score;
+  }
+
+  @ResolveField(() => String, { name: 'crawlerLabel' })
+  async crawlerLabel(@Parent() row: TrafficLogModel): Promise<string> {
+    return (await this.evaluate(row)).label;
+  }
+
+  @ResolveField(() => String, { name: 'crawlerHits' })
+  async crawlerHits(@Parent() row: TrafficLogModel): Promise<string> {
+    return (await this.evaluate(row)).hitsText;
+  }
 
   @Query(() => TrafficPageModel)
   async traffic(@Args('filter', { type: () => TrafficFilterInput, nullable: true }) filter?: TrafficFilterInput): Promise<TrafficPageModel> {
     const f = filter ?? {};
-    const { items, total, hasMore } = await this.trafficService.query({
-      path: f.path,
-      method: f.method,
-      status: f.status,
-      userName: f.userName,
-      userNames: f.userNames,
-      deviceKey: f.deviceKey,
-      kind: f.kind,
-      banned: f.banned === 'only' || f.banned === 'all' ? f.banned : 'hide',
-      from: f.from,
-      to: f.to,
-      limit: f.limit,
-      offset: f.offset,
-    });
+    const { items, total, hasMore } = await this.trafficService.query(toTrafficFilter(f));
     return { items: items.map(toTrafficModel), total, hasMore };
   }
 
@@ -129,5 +189,53 @@ export class TrafficResolver {
   ): Promise<TrafficPageModel> {
     const { items, index } = await this.trafficService.near(id, radius ?? 15);
     return { items: items.map(toTrafficModel), total: items.length, hasMore: false, anchorIndex: index };
+  }
+
+  /** 清空前显示影响条数（clear_body 只统计有响应体的记录） */
+  @Query(() => Int)
+  async countTrafficToClear(@Args('input', { type: () => ClearTrafficInput }) input: ClearTrafficInput): Promise<number> {
+    return this.trafficService.countToClear(input);
+  }
+
+  /** 两模式清空：delete 物理删 / clear_body 仅清响应体；审计 traffic.clear */
+  @Mutation(() => ClearResultModel)
+  async clearTrafficResponses(
+    @Args('input', { type: () => ClearTrafficInput }) input: ClearTrafficInput,
+    @Context() ctx?: ResolverContext,
+  ): Promise<ClearResultModel> {
+    const result = await this.trafficService.clear(input);
+    await this.audit.record({
+      action: 'traffic.clear',
+      ...auditMeta(ctx),
+      detail: {
+        mode: result.mode,
+        before: input.before ? input.before.toISOString() : null,
+        all: input.all === true,
+        count: result.count,
+      },
+    });
+    return result;
+  }
+
+  /** 按筛选条件导出响应 JSON（敏感头 <redacted> 占位），审计 traffic.exportResponses */
+  @Mutation(() => ExportResultModel)
+  async exportTrafficResponses(
+    @Args('filter', { type: () => TrafficFilterInput }) filter: TrafficFilterInput,
+    @Context() ctx?: ResolverContext,
+  ): Promise<ExportResultModel> {
+    const json = await this.trafficService.exportResponses(toTrafficFilter(filter));
+    let count = 0;
+    try {
+      const parsed = JSON.parse(json) as { count?: number };
+      count = typeof parsed.count === 'number' ? parsed.count : 0;
+    } catch {
+      count = 0;
+    }
+    await this.audit.record({
+      action: 'traffic.exportResponses',
+      ...auditMeta(ctx),
+      detail: { filter, count },
+    });
+    return { json };
   }
 }

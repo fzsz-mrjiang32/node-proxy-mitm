@@ -68,15 +68,20 @@ export class VersionService {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 4000);
       const query = source.shareCode ? `?sharecode=${source.shareCode}` : '';
-      let res: Response;
+      // 新版分发源只暴露 /version.json；少数老源仍暴露 /version。仅 404 时回退，
+      // 两个请求共用同一个 controller，保持原有「整次检查最多 4 秒」的超时上限。
       try {
-        res = await fetch(`${source.baseUrl}/version${query}`, { signal: controller.signal });
+        for (const endpoint of ['/version.json', '/version']) {
+          const res = await fetch(`${source.baseUrl}${endpoint}${query}`, { signal: controller.signal });
+          if (res.status === 404) continue;
+          if (!res.ok) return null;
+          const data = (await res.json()) as RemoteVersion;
+          return typeof data.version === 'string' && data.version.trim() ? data : null;
+        }
+        return null;
       } finally {
         clearTimeout(timer);
       }
-      if (!res.ok) return null;
-      const data = (await res.json()) as RemoteVersion;
-      return typeof data.version === 'string' && data.version.trim() ? data : null;
     } catch (e) {
       this.logger.warn(`检查版本失败: ${String(e)}`);
       return null;

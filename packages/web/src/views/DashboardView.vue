@@ -15,7 +15,7 @@ import type { Stats, StatusBuckets } from '../types';
 const STATS_FIELDS = `
   total matched avgDurationMs errorRate errorRateReady rangeHours
   p50 p95 p99 reqPerSec
-  statusBuckets { s2xx s3xx s4xx s5xx }
+  statusBuckets { s2xx s3xx s4xx s5xx sBlocked }
   series { hour total matched }
   hourly { hour total matched p95 }
   topPaths { path count }
@@ -74,11 +74,11 @@ function openPathHistory(path: string): void {
 const topMax = computed(() => Math.max(1, ...topPaths.value.map((p) => p.count)));
 
 /* ---------------- 状态码分布 ---------------- */
-const emptyBuckets: StatusBuckets = { s2xx: 0, s3xx: 0, s4xx: 0, s5xx: 0 };
+const emptyBuckets: StatusBuckets = { s2xx: 0, s3xx: 0, s4xx: 0, s5xx: 0, sBlocked: 0 };
 
 const statusTotal = computed(() => {
   const b = stats.value?.statusBuckets ?? emptyBuckets;
-  return b.s2xx + b.s3xx + b.s4xx + b.s5xx;
+  return b.s2xx + b.s3xx + b.s4xx + b.s5xx + b.sBlocked;
 });
 
 interface StatusSegment {
@@ -97,6 +97,8 @@ const statusSegments = computed<StatusSegment[]>(() => {
     { key: 's3xx', label: '3xx', cls: 'seg--3xx' },
     { key: 's4xx', label: '4xx', cls: 'seg--4xx' },
     { key: 's5xx', label: '5xx', cls: 'seg--5xx' },
+    // 999 由后端从 s5xx 拆出单列；不计入错误率（F9.3）
+    { key: 'sBlocked', label: t('dashboard.blocked'), cls: 'seg--blocked' },
   ];
   return rows.map((r) => {
     const count = b[r.key];
@@ -297,13 +299,14 @@ onUnmounted(() => {
             ></span>
           </div>
           <div class="status-legend">
-            <span v-for="s in statusSegments" :key="s.key" class="status-item">
+            <span v-for="s in statusSegments" :key="s.key" class="status-item" :title="s.key === 'sBlocked' ? t('dashboard.blockedHint') : undefined">
               <i class="dot" :class="s.cls"></i>
               <span class="mono">{{ s.label }}</span>
               <b class="mono">{{ s.count }}</b>
               <span class="muted mono">{{ s.pct }}%</span>
             </span>
           </div>
+          <p class="legend-hint">{{ t('dashboard.blockedHint') }}</p>
         </template>
       </div>
 
@@ -436,25 +439,37 @@ onUnmounted(() => {
   background: var(--ok);
 }
 .dot.seg--3xx {
-  background: #3b82f6;
+  background: var(--accent);
 }
 .dot.seg--4xx {
-  background: #f59e0b;
+  background: var(--warn);
 }
 .dot.seg--5xx {
   background: var(--bad);
+}
+.dot.seg--blocked {
+  background: var(--muted);
 }
 .status-seg.seg--2xx {
   background: var(--ok);
 }
 .status-seg.seg--3xx {
-  background: #3b82f6;
+  background: var(--accent);
 }
 .status-seg.seg--4xx {
-  background: #f59e0b;
+  background: var(--warn);
 }
 .status-seg.seg--5xx {
   background: var(--bad);
+}
+.status-seg.seg--blocked {
+  background: var(--muted);
+}
+.legend-hint {
+  margin: 10px 0 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted);
 }
 .status-legend {
   display: grid;

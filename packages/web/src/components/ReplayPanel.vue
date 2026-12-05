@@ -4,7 +4,7 @@ import { ElMessage } from 'element-plus';
 // Monaco 按需加载（打开重放面板时才拉取）
 const CodeEditor = defineAsyncComponent(() => import('./CodeEditor.vue'));
 const CodeViewer = defineAsyncComponent(() => import('./CodeViewer.vue'));
-import { replayHeaders, replayRequest } from '../api';
+import { copyText, replayHeaders, replayRequest } from '../api';
 import { t } from '../i18n';
 import { useIsMobile } from '../composables/useMedia';
 import { formatMs } from '../utils/time';
@@ -14,7 +14,15 @@ import type { ReplayResult, TrafficRow } from '../types';
  * 临时重放面板：预填原始请求，用户可改任意字段（method / path / query / headers / body）
  * 后直接发送 —— 这就是「mock 下一个请求 + 临时改字段」。
  */
-const props = defineProps<{ modelValue: boolean; row: TrafficRow | null }>();
+const props = withDefaults(
+  defineProps<{
+    modelValue: boolean;
+    row: TrafficRow | null;
+    /** 详情里编辑过的本地草稿：头/体优先用草稿预填，不写回历史 */
+    draft?: { headers?: string; body?: string } | null;
+  }>(),
+  { draft: null },
+);
 const emit = defineEmits<{ 'update:modelValue': [boolean] }>();
 
 const isMobile = useIsMobile();
@@ -65,13 +73,31 @@ function looksJson(text: string | null): boolean {
   }
 }
 
+/** 本地草稿头覆盖远端预填头；解析失败时保持原预填，不让坏草稿打断重放。 */
+function applyDraftHeaders(): void {
+  const text = props.draft?.headers;
+  if (typeof text !== 'string' || !text.trim()) return;
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    const headers: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (value !== null && value !== undefined) headers[key] = String(value);
+    }
+    form.headers = JSON.stringify(headers, null, 2);
+  } catch {
+    /* 草稿头尚未写完整，继续用原预填 */
+  }
+}
+
 /** 打开时按当前流量预填（每次打开都重置结果，避免看到上一条的响应） */
 async function prefill(row: TrafficRow): Promise<void> {
   form.method = row.method;
   form.path = row.path;
   form.query = row.query ?? '';
-  form.body = row.reqBody ?? '';
-  form.bodyMode = looksJson(row.reqBody) || (row.reqContentType ?? '').includes('json') ? 'json' : 'raw';
+  const draftBody = typeof props.draft?.body === 'string' ? props.draft.body : null;
+  form.body = draftBody ?? row.reqBody ?? '';
+  form.bodyMode = looksJson(form.body) || (row.reqContentType ?? '').includes('json') ? 'json' : 'raw';
   if (form.bodyMode === 'json') form.body = prettyJson(form.body);
   result.value = null;
   errorMsg.value = '';
@@ -85,8 +111,9 @@ async function prefill(row: TrafficRow): Promise<void> {
       headers[k] = v;
     }
     form.headers = JSON.stringify(headers, null, 2);
+    applyDraftHeaders();
     if (!fetched.complete) {
-      errorMsg.value = '凭证已过期，请手动补全';
+      errorMsg.value = t('replay.credentialsExpired');
       ElMessage.warning(errorMsg.value);
     }
   } catch {
@@ -102,7 +129,8 @@ async function prefill(row: TrafficRow): Promise<void> {
       headers = {};
     }
     form.headers = JSON.stringify(headers, null, 2);
-    errorMsg.value = '凭证已过期，请手动补全';
+    applyDraftHeaders();
+    errorMsg.value = t('replay.credentialsExpired');
   }
 }
 
@@ -183,7 +211,7 @@ const statusClass = computed(() => {
 
 function copyResult(): void {
   if (!result.value) return;
-  void navigator.clipboard?.writeText(result.value.body);
+  void copyText(result.value.body);
   ElMessage.success(t('common.copied'));
 }
 </script>

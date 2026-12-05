@@ -42,6 +42,14 @@ const navGroups: NavGroup[] = [
     ],
   },
   {
+    key: 'nav.groupManage',
+    items: [
+      { path: '/files', key: 'nav.files', icon: 'file' },
+      { path: '/stats', key: 'nav.stats', icon: 'chart' },
+      { path: '/rule-groups', key: 'nav.ruleGroups', icon: 'layers' },
+    ],
+  },
+  {
     key: 'nav.groupGateway',
     items: [
       { path: '/gateway', key: 'nav.gatewaySites', icon: 'globe', exact: true },
@@ -69,14 +77,15 @@ const navGroups: NavGroup[] = [
 
 const navItems = navGroups.flatMap((g) => g.items);
 
-/** 移动端底栏 5 个入口 + 更多 */
-const dockPrimary: NavItem[] = [
-  navItems[0],
-  navItems[1],
-  navItems[2],
-  navItems[3],
-  navItems[6],
-];
+/**
+ * 移动端底栏 5 个高频入口 + 更多。
+ * 按路径挑选而不是按数组下标：T04 在总览与网关之间插入了「管理」分组，
+ * 下标会随插入位移，路径不会（文件/统计/规则组都落在「更多」分组里）。
+ */
+const DOCK_PRIMARY_PATHS = ['/', '/traffic', '/rules', '/gateway', '/users/sessions'];
+const dockPrimary: NavItem[] = DOCK_PRIMARY_PATHS.map(
+  (path) => navItems.find((item) => item.path === path),
+).filter((item): item is NavItem => Boolean(item));
 const dockMore: NavItem[] = navItems.filter((i) => !dockPrimary.includes(i));
 const moreOpen = ref(false);
 
@@ -258,7 +267,7 @@ onUnmounted(() => observer?.disconnect());
         </button>
         <div class="seg seg--full">
           <button v-for="l in locales" :key="l" :class="{ on: locale === l }" @click="setLocale(l)">
-            {{ l === 'zh' ? '中文' : 'EN' }}
+            {{ l === 'zh' ? t('common.langZh') : t('common.langEn') }}
           </button>
         </div>
         <button class="logout" @click="onLogout">{{ t('nav.logout') }}</button>
@@ -340,7 +349,7 @@ onUnmounted(() => observer?.disconnect());
       class="dock-handle"
       type="button"
       :aria-expanded="!dockHidden"
-      aria-label="展开底部导航"
+      :aria-label="t('nav.showDock')"
       @click="revealDock"
     >
       <span></span>

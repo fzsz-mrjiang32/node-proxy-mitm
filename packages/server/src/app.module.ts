@@ -20,6 +20,12 @@ import { OtaController } from './ota/ota.controller';
 import { ReplayController } from './replay/replay.controller';
 import { EventsController } from './events/events.controller';
 import { RulesResolver } from './graphql/rules.resolver';
+import { CrawlerResolver } from './graphql/crawler.resolver';
+import { CrawlerService } from './traffic/crawler.service';
+import { ConfigCryptoService } from './config/config-crypto.service';
+import { ManagedFileService } from './rules/managed-file.service';
+import { ManagedFileController } from './rules/managed-file.controller';
+import { HostHtmlService } from './rules/host-html.service';
 import { RewriteToolResolver } from './graphql/rewrite-tool.resolver';
 import { TrafficResolver } from './graphql/traffic.resolver';
 import { SessionsResolver } from './graphql/sessions.resolver';
@@ -32,6 +38,8 @@ import { WafResolver } from './graphql/waf.resolver';
 import { IpIdentityResolver } from './graphql/ip-identity.resolver';
 import { DnsResolver } from './graphql/dns.resolver';
 import { IpIdentityService } from './traffic/ip-identity.service';
+import { IpMetaService } from './traffic/ip-meta.service';
+import { IpBatchResolver } from './graphql/ip-batch.resolver';
 
 import { SiteService } from './gateway/site.service';
 import { TlsService } from './gateway/tls.service';
@@ -73,7 +81,15 @@ const CONSOLE_PATH = normalizeConsolePath(process.env.CONSOLE_PATH);
     AuthModule,
     TrafficModule,
   ],
-  controllers: [RawController, ToolsController, OtaController, ReplayController, EventsController, AssetController],
+  controllers: [
+    RawController,
+    ToolsController,
+    OtaController,
+    ReplayController,
+    EventsController,
+    AssetController,
+    ManagedFileController,
+  ],
   providers: [
     RulesService,
     SessionsService,
@@ -81,10 +97,15 @@ const CONSOLE_PATH = normalizeConsolePath(process.env.CONSOLE_PATH);
     IdentityService,
     RuleGroupService,
     AssetService,
+    ManagedFileService,
+    CrawlerService,
+    ConfigCryptoService,
+    HostHtmlService,
     UserGroupService,
     BannedIpService,
-    // IP 身份视图（聚合 + 绑定 + 封禁，最多 4 条查询）
+    // IP 身份视图（聚合 + 绑定 + 封禁 + 标记/白名单）
     IpIdentityService,
+    IpMetaService,
     KickService,
     VersionService,
     AuditService,
@@ -101,6 +122,7 @@ const CONSOLE_PATH = normalizeConsolePath(process.env.CONSOLE_PATH);
     PluginService,
     // ---- GraphQL ----
     RulesResolver,
+    CrawlerResolver,
     RewriteToolResolver,
     TrafficResolver,
     SessionsResolver,
@@ -111,8 +133,9 @@ const CONSOLE_PATH = normalizeConsolePath(process.env.CONSOLE_PATH);
     KickResolver,
     // WAF 预设组：把预设展开成普通 block 规则，规则页可继续微调
     WafResolver,
-    // IP 身份页 / DNS 页
+    // IP 身份页 / DNS 页 / IP 批量管理（F9.2）
     IpIdentityResolver,
+    IpBatchResolver,
     DnsResolver,
     GatewayResolver,
   ],

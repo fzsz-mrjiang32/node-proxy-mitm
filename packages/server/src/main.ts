@@ -89,6 +89,8 @@ async function bootstrap(): Promise<void> {
   app.use(`${consolePath}/ota`, jsonParser);
   // 规则响应文件上传（base64 JSON body，独立解析器）
   app.use(`${consolePath}/rule-asset`, jsonParser);
+  // 文件管理上传（同一套 base64 JSON body 解析器）
+  app.use(`${consolePath}/managed-files`, jsonParser);
 
   // HMAC 全字段验签：必须在 body parser 之后、任何路由之前
   app.use(createHmacMiddleware(app));
@@ -121,7 +123,17 @@ async function bootstrap(): Promise<void> {
     };
     // /events 是 SSE 长连接（无扩展名的 GET），必须在 SPA 回退之前被排除，
     // 否则会被当成前端路由返回 index.html
-    const API_SUBPATHS = ['/graphql', '/auth', '/raw', '/tools', '/ota', '/replay', '/events'];
+    const API_SUBPATHS = [
+      '/graphql',
+      '/auth',
+      '/raw',
+      '/tools',
+      '/ota',
+      '/replay',
+      '/events',
+      '/managed-files',
+      '/rule-asset',
+    ];
     app.use(consolePath, (req: Request, res: Response, next: NextFunction) => {
       if (req.method !== 'GET' && req.method !== 'HEAD') return next();
       if (path.extname(req.path)) return next();
