@@ -84,6 +84,8 @@ type Config {
   consoleEnabled: Boolean!
   consolePath: String!
   consolePort: Int!
+  cookieSecure: Boolean!
+  corsOrigins: String!
   defaultProxy: Boolean!
   loginExpiredMessage: String
   loginExpiredStatus: Int
@@ -91,6 +93,7 @@ type Config {
   otaBaseUrl: String!
   otaShareCode: String!
   theme: String!
+  trustedProxies: String!
   upstreamBase: String!
 }
 
@@ -623,11 +626,14 @@ type TrafficPage {
 
 input UpdateConfigInput {
   bannedDefaultMethod: String
+  cookieSecure: Boolean
+  corsOrigins: String
   loginExpiredMessage: String
   loginExpiredStatus: Int
   minErrorSamples: Int
   otaBaseUrl: String
   otaShareCode: String
+  trustedProxies: String
   upstreamBase: String
 }
 

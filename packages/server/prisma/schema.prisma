@@ -354,6 +354,12 @@ model AppConfig {
   otaBaseUrl          String   @default("")
   /// OTA 更新源分享码（拼成 ?sharecode=xxx；可为空）
   otaShareCode        String   @default("")
+  /// 管理会话 cookie 仅经 HTTPS 传输（审计 H-2；需部署在 TLS 之后，否则会登不上）
+  cookieSecure        Boolean  @default(false)
+  /// CORS 允许的 Origin 白名单（逗号分隔，含 scheme）；空=反射任意 Origin（历史行为）
+  corsOrigins         String   @default("")
+  /// 可信代理白名单（逗号分隔 IP/CIDR）；空=信任本机与全部私网（历史行为）
+  trustedProxies      String   @default("")
   updatedAt           DateTime @updatedAt
 }
 

@@ -19,6 +19,21 @@ import type { Request } from 'express';
 
 let trustedList: { exact: Set<string>; cidrs: Array<{ base: bigint; bits: number; family: 4 | 6 }> } | null = null;
 let trustedParsedFrom = '';
+/** 是否显式配置了白名单（非空 = 只信列表内来源，不再默认信任全部私网） */
+let trustedExplicit = false;
+/** 由 AppConfigService 注入的运行时配置；null = 尚未注入，回退到 env */
+let trustedConfigRaw: string | null = null;
+
+/**
+ * 设置页热更新可信代理白名单（同步，立即生效）。
+ * AppConfigService 在 get() 与 update() 时调用；env 仅作尚未初始化时的兜底。
+ */
+export function setTrustedProxies(raw: string | undefined | null): void {
+  trustedConfigRaw = raw == null ? '' : String(raw);
+  // 强制重新解析：设成不可能与 trim 后字符串相等的值（空串也要能清掉旧列表）
+  trustedParsedFrom = '\u0000force';
+  parseTrustedProxies();
+}
 
 function ipv4ToBigInt(ip: string): bigint | null {
   const parts = ip.split('.');
@@ -57,9 +72,12 @@ function ipv6ToBigInt(ip: string): bigint | null {
 }
 
 function parseTrustedProxies(): void {
-  const raw = (process.env.TRUSTED_PROXIES ?? '').trim();
+  // 运行时配置（设置页）优先；未注入时才用 env，避免两处配置打架
+  const source = trustedConfigRaw !== null ? trustedConfigRaw : process.env.TRUSTED_PROXIES ?? '';
+  const raw = source.trim();
   if (raw === trustedParsedFrom) return;
   trustedParsedFrom = raw;
+  trustedExplicit = raw !== '';
   if (!raw) {
     trustedList = null;
     return;
@@ -121,7 +139,7 @@ export function isTrustedPeer(raw: string | null | undefined): boolean {
   const ip = stripMappedIpv4(raw);
   parseTrustedProxies();
   // 显式配置优先：只有白名单内的来源可信（审计 M-2）
-  if (trustedParsedFrom !== '') return inTrustedList(ip);
+  if (trustedExplicit) return inTrustedList(ip);
   if (ip === '127.0.0.1' || ip === '::1') return true;
   if (/^10\./.test(ip)) return true;
   if (/^192\.168\./.test(ip)) return true;

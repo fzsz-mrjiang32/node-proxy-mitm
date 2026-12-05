@@ -183,6 +183,12 @@ export class ConfigModel {
   @Field() otaBaseUrl!: string;
   /** OTA 更新源分享码；空串=不带 sharecode 参数 */
   @Field() otaShareCode!: string;
+  /** 管理 cookie 仅经 HTTPS 传输 */
+  @Field() cookieSecure!: boolean;
+  /** CORS 来源白名单（逗号分隔）；空串=反射任意 Origin */
+  @Field() corsOrigins!: string;
+  /** 可信代理白名单（逗号分隔 IP/CIDR） */
+  @Field() trustedProxies!: string;
 }
 
 @ObjectType('StatsBucket')
@@ -392,6 +398,12 @@ export class UpdateConfigInput {
   @Field(() => String, { nullable: true }) otaBaseUrl?: string;
   /** OTA 更新源分享码；传空串表示不带该参数 */
   @Field(() => String, { nullable: true }) otaShareCode?: string;
+  /** 管理 cookie 仅经 HTTPS 传输（需在 TLS 之后部署） */
+  @Field(() => Boolean, { nullable: true }) cookieSecure?: boolean;
+  /** CORS 来源白名单：逗号分隔的 http(s)://host，传空串=反射任意 Origin */
+  @Field(() => String, { nullable: true }) corsOrigins?: string;
+  /** 可信代理白名单：逗号分隔 IP/CIDR，传空串=信任本机与私网 */
+  @Field(() => String, { nullable: true }) trustedProxies?: string;
 }
 
 /** 规则最近一次 JSON 响应样例（改写工具入参来源） */

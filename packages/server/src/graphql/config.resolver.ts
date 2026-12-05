@@ -31,6 +31,9 @@ export class ConfigResolver {
       bannedDefaultMethod: c.bannedDefaultMethod,
       otaBaseUrl: c.otaBaseUrl,
       otaShareCode: c.otaShareCode,
+      cookieSecure: c.cookieSecure,
+      corsOrigins: c.corsOrigins,
+      trustedProxies: c.trustedProxies,
     };
   }
 
@@ -46,6 +49,9 @@ export class ConfigResolver {
         bannedDefaultMethod: input.bannedDefaultMethod,
         otaBaseUrl: input.otaBaseUrl,
         otaShareCode: input.otaShareCode,
+        cookieSecure: input.cookieSecure,
+        corsOrigins: input.corsOrigins,
+        trustedProxies: input.trustedProxies,
       });
     } catch (e) {
       // 规范化函数抛的是普通 Error（地址非法 / 字符不在白名单），转成 400 语义
@@ -66,6 +72,9 @@ export class ConfigResolver {
       bannedDefaultMethod: c.bannedDefaultMethod,
       otaBaseUrl: c.otaBaseUrl,
       otaShareCode: c.otaShareCode,
+      cookieSecure: c.cookieSecure,
+      corsOrigins: c.corsOrigins,
+      trustedProxies: c.trustedProxies,
     };
   }
 

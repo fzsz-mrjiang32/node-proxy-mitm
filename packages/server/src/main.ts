@@ -13,7 +13,7 @@ import { PrismaService } from './prisma/prisma.service';
 import { ensureSeed } from './seed/bootstrap';
 import { createProxyMiddleware } from './proxy/proxy.middleware';
 import { createHmacMiddleware } from './auth/hmac.middleware';
-import { normalizeConsolePath } from './config/app-config.service';
+import { AppConfigService, normalizeConsolePath } from './config/app-config.service';
 import { ListenerManager } from './gateway/listener.manager';
 import { AcmeService } from './gateway/acme.service';
 import { TlsService } from './gateway/tls.service';
@@ -53,17 +53,27 @@ async function bootstrap(): Promise<void> {
   if (consolePath !== '/') app.setGlobalPrefix(consolePath.replace(/^\//, ''));
 
   app.use(cookieParser());
-  // CORS：默认反射任意 Origin（控制台与部署域不固定的历史行为）；
-  // 生产建议设置 CORS_ORIGINS=https://a.example.com,https://b.example.com 收紧为白名单（审计 M-1）
-  const corsOrigins = (process.env.CORS_ORIGINS ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  app.enableCors(
-    corsOrigins.length > 0
-      ? { origin: corsOrigins, credentials: true }
-      : { origin: true, credentials: true },
-  );
+  // CORS：白名单存在 AppConfig，设置页改完立即生效（审计 M-1）。
+  // 空列表 = 反射任意 Origin（兼容控制台与部署域不固定的历史行为）。
+  // 用 origin 回调而非静态数组：cors 中间件在启动时注册，配置却会热改。
+  const appConfig = app.get(AppConfigService);
+  app.enableCors({
+    origin: (requestOrigin, callback) => {
+      void appConfig
+        .get()
+        .then((c) => {
+          const list = c.corsOrigins
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          // 无 Origin（curl / 同源）直接放行；空白名单保持反射历史行为
+          if (!requestOrigin || list.length === 0) return callback(null, true);
+          return callback(null, list.includes(requestOrigin) ? requestOrigin : false);
+        })
+        .catch(() => callback(null, false));
+    },
+    credentials: true,
+  });
 
   const webDist = resolveWebDist();
   if (webDist) {

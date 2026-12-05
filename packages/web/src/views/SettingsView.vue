@@ -136,6 +136,12 @@ const form = reactive({
   otaBaseUrl: '',
   /** OTA 更新源分享码（空=不带 sharecode 参数） */
   otaShareCode: '',
+  /** 安全：管理 cookie 仅 HTTPS 传输（需部署在 TLS 之后） */
+  cookieSecure: false,
+  /** 安全：CORS 来源白名单（逗号分隔），空=任意 Origin */
+  corsOrigins: '',
+  /** 安全：可信代理白名单（逗号分隔 IP/CIDR），空=本机与私网 */
+  trustedProxies: '',
 });
 
 const processSaving = ref(false);
@@ -185,9 +191,12 @@ async function load(): Promise<void> {
         bannedDefaultMethod: string;
         otaBaseUrl: string;
         otaShareCode: string;
+        cookieSecure: boolean;
+        corsOrigins: string;
+        trustedProxies: string;
       };
     }>(
-      `query { config { consolePath consolePort consoleEnabled defaultProxy minErrorSamples bannedDefaultMethod otaBaseUrl otaShareCode } }`,
+      `query { config { consolePath consolePort consoleEnabled defaultProxy minErrorSamples bannedDefaultMethod otaBaseUrl otaShareCode cookieSecure corsOrigins trustedProxies } }`,
     );
     form.consolePath = data.config.consolePath;
     form.consolePort = data.config.consolePort;
@@ -197,6 +206,9 @@ async function load(): Promise<void> {
     form.bannedDefaultMethod = data.config.bannedDefaultMethod === 'status403' ? 'status403' : 'drop';
     form.otaBaseUrl = data.config.otaBaseUrl ?? '';
     form.otaShareCode = data.config.otaShareCode ?? '';
+    form.cookieSecure = Boolean(data.config.cookieSecure);
+    form.corsOrigins = data.config.corsOrigins ?? '';
+    form.trustedProxies = data.config.trustedProxies ?? '';
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
   } finally {
@@ -281,6 +293,33 @@ async function saveOtaSource(): Promise<void> {
     ElMessage.success(t('common.saved'));
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  }
+}
+
+/** 安全加固三项：cookieSecure / corsOrigins / trustedProxies，均为运行时热生效 */
+async function saveSecurity(): Promise<void> {
+  // 用 HTTPS 打开页面才允许开 secure cookie：否则浏览器会拒绝写入，下一次登录直接失败
+  if (form.cookieSecure && !isHttps.value) {
+    ElMessage.warning(t('settingsExtra.secureRequiresHttps'));
+    form.cookieSecure = false;
+    return;
+  }
+  try {
+    await gql(
+      `mutation($input: UpdateConfigInput!) { updateConfig(input: $input) { cookieSecure corsOrigins trustedProxies } }`,
+      {
+        input: {
+          cookieSecure: form.cookieSecure,
+          corsOrigins: form.corsOrigins,
+          trustedProxies: form.trustedProxies,
+        },
+      },
+    );
+    ElMessage.success(t('common.saved'));
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+    // 后端规范化失败时回填真实值，避免界面显示与生效配置不一致
+    await load();
   }
 }
 
@@ -561,6 +600,45 @@ onUnmounted(() => window.clearInterval(healthTimer));
           </div>
           <p class="foot-hint">{{ t('settings.hmacHint') }}</p>
 
+          <!-- 三项安全加固：之前只能改 .env + 重启，现在在页面里直接改、即时生效 -->
+          <div class="group security-group">
+            <div class="row-item">
+              <div class="row-main">
+                <div class="row-label">{{ t('settingsExtra.cookieSecure') }}</div>
+                <div class="row-hint">{{ t('settingsExtra.cookieSecureHint') }}</div>
+              </div>
+              <el-switch v-model="form.cookieSecure" />
+            </div>
+            <div class="row-item row-item--stack">
+              <div class="row-main">
+                <div class="row-label">{{ t('settingsExtra.corsOrigins') }}</div>
+                <div class="row-hint">{{ t('settingsExtra.corsOriginsHint') }}</div>
+              </div>
+              <el-input
+                v-model="form.corsOrigins"
+                class="mono"
+                :placeholder="t('settingsExtra.corsOriginsPlaceholder')"
+                clearable
+              />
+            </div>
+            <div class="row-item row-item--stack">
+              <div class="row-main">
+                <div class="row-label">{{ t('settingsExtra.trustedProxies') }}</div>
+                <div class="row-hint">{{ t('settingsExtra.trustedProxiesHint') }}</div>
+              </div>
+              <el-input
+                v-model="form.trustedProxies"
+                class="mono"
+                :placeholder="t('settingsExtra.trustedProxiesPlaceholder')"
+                clearable
+              />
+            </div>
+          </div>
+          <p class="foot-hint">{{ t('settingsExtra.securityHotHint') }}</p>
+          <div class="pane-actions">
+            <button class="btn btn--primary" @click="saveSecurity">{{ t('common.save') }}</button>
+          </div>
+
           <!-- WAF 预设：一键把常见攻击特征落成 block 规则 -->
           <div class="group waf-group">
             <div class="waf-head">
@@ -742,6 +820,9 @@ onUnmounted(() => window.clearInterval(healthTimer));
 }
 .foot-hint.warn {
   color: var(--warn);
+}
+.security-group {
+  margin-top: 16px;
 }
 .waf-group {
   margin-top: 16px;

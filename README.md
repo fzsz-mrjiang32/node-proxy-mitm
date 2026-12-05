@@ -54,8 +54,8 @@
 - 代理请求体默认 32MB、上游响应体默认 64MB 硬上限，超限即断，防内存打爆
 - 入库前脱敏：敏感字段名集合 + 词根正则 + JWT 值形态三层匹配，一律替换为 `***`
 - 活凭证只存进程内存（LRU，30 分钟 TTL），绝不落库；管理会话 signKey 由 `JWT_SECRET` + sid 运行时派生，不落库
-- 管理端 bcrypt + JWT（HttpOnly cookie，`COOKIE_SECURE=1` 可强制 secure）+ 登录限流 + 单会话
-- 可信代理白名单（`TRUSTED_PROXIES`）、CORS 白名单（`CORS_ORIGINS`）、`/events` 本机免认证默认关闭
+- 管理端 bcrypt + JWT（HttpOnly cookie，可在「设置 → 安全」开启仅 HTTPS 传输）+ 登录限流 + 单会话
+- 可信代理白名单、CORS 白名单均在「设置 → 安全」可视化配置、即时生效；`/events` 本机免认证默认关闭
 
 ## 快速开始
 
@@ -115,9 +115,11 @@ pnpm dev:web      # 5173，Vite 把 /graphql /auth /raw 代理到 8080
 | `OTA_ENFORCE_SIGNATURE` | `1` | OTA manifest 强制 ed25519 验签；置 `0` 跳过（仅排障用） |
 | `OTA_SIGN_PUBKEY` | 空 | 自定义验签公钥（PEM 或 base64 SPKI）；默认用代码内嵌公钥 |
 | `OTA_ALLOW_HTTP` | `0` | 置 `1` 允许 http 更新源（默认拒绝，防中间人换脚本） |
-| `COOKIE_SECURE` | `0` | 置 `1` 让管理 cookie 仅经 HTTPS 传输（生产 TLS 后建议开启） |
-| `CORS_ORIGINS` | 空 | 逗号分隔的 CORS 白名单；留空 = 反射任意 Origin（历史行为） |
-| `TRUSTED_PROXIES` | 空 | 逗号分隔 IP/CIDR；设置后仅列表内来源可信 `X-Forwarded-For` |
+| `COOKIE_SECURE` | `0` | 管理 cookie 仅经 HTTPS 传输（生产 TLS 后建议开启）。**v0.7.7 起首选「设置 → 安全」页面开关**；这里仅作首次建库初值 |
+| `CORS_ORIGINS` | 空 | 逗号分隔的 CORS 白名单；留空 = 反射任意 Origin。同上，设置页可改 |
+| `TRUSTED_PROXIES` | 空 | 逗号分隔 IP/CIDR；设置后仅列表内来源可信 `X-Forwarded-For`。同上，设置页可改 |
+
+> 这三项自 v0.7.7 起存库热生效：控制台「设置 → 安全」里改完立即生效，不用编辑 `.env`、不用重启。`.env` 里的值只在数据库首次初始化时作为默认值。
 | `EVENTS_LOCAL_BYPASS` | `0` | 置 `1` 才允许本机免认证访问 `/events` 统计（默认关闭） |
 | `PROXY_MAX_REQ_BYTES` | 32MB | 代理请求体上限，超限回 413 |
 | `PROXY_MAX_RES_BYTES` | 64MB | 上游响应体上限，超限中断转发 |

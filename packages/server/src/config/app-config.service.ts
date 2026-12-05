@@ -2,6 +2,7 @@ import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { PrismaService } from '../prisma/prisma.service';
+import { setTrustedProxies } from '../common/client-ip';
 
 /**
  * 数据目录（存规则响应文件、临时产物等）。
@@ -44,6 +45,12 @@ export interface AppConfigView {
   otaBaseUrl: string;
   /** OTA 更新源分享码，空串=不带 sharecode 参数 */
   otaShareCode: string;
+  /** 管理 cookie 仅经 HTTPS 传输（需部署在 TLS 之后） */
+  cookieSecure: boolean;
+  /** CORS 允许 Origin 白名单（逗号分隔，含 scheme）；空串=反射任意 Origin */
+  corsOrigins: string;
+  /** 可信代理白名单（逗号分隔 IP/CIDR）；空串=信任本机与私网 */
+  trustedProxies: string;
 }
 
 /** 规范化控制台路径：必须以 / 开头、不以 / 结尾，且不能是根 */
@@ -106,6 +113,58 @@ export function normalizeOtaShareCode(raw: string | undefined | null): string {
 }
 
 /**
+ * 规范化 CORS Origin 白名单。
+ * 每个 origin 必须是绝对 URL（scheme://host[:port]），不允许通配符与路径；
+ * 多个用逗号分隔。空串=反射任意 Origin（历史行为）。
+ */
+export function normalizeCorsOrigins(raw: string | undefined | null): string {
+  const input = String(raw ?? '').trim();
+  if (!input) return '';
+  const out: string[] = [];
+  for (const part of input.split(',')) {
+    const item = part.trim();
+    if (!item) continue;
+    let u: URL;
+    try {
+      u = new URL(item);
+    } catch {
+      throw new Error(`CORS 来源不是合法地址：${item}`);
+    }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+      throw new Error(`CORS 来源只支持 http/https：${item}`);
+    }
+    if (u.pathname !== '/' || u.search || u.hash) {
+      throw new Error(`CORS 来源只填协议+域名，不要带路径或参数：${item}`);
+    }
+    const origin = u.origin;
+    if (!origin || origin === 'null') throw new Error(`CORS 来源缺少主机名：${item}`);
+    if (!out.includes(origin)) out.push(origin);
+  }
+  if (out.length > 50) throw new Error('CORS 来源最多 50 个');
+  return out.join(',');
+}
+
+/**
+ * 规范化可信代理白名单：逗号分隔的 IP / CIDR。
+ * 字符白名单很窄（数字、点、冒号、斜杠、字母 a-f、空格、逗号），
+ * 既挡住注入，也让设置页填错时得到即时反馈。空串=历史行为。
+ */
+export function normalizeTrustedProxies(raw: string | undefined | null): string {
+  const input = String(raw ?? '').trim();
+  if (!input) return '';
+  if (input.length > 2000) throw new Error('可信代理列表过长（上限 2000 字符）');
+  if (!/^[0-9a-fA-F:.,/\s]+$/.test(input)) {
+    throw new Error('可信代理只支持 IP / CIDR（如 127.0.0.1,10.0.0.0/8）');
+  }
+  const items = input
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (items.length > 100) throw new Error('可信代理最多 100 项');
+  return items.join(',');
+}
+
+/**
  * 运行时配置。
  * - upstreamBase / 登录失效码 / defaultProxy / theme 存库，页面热改
  * - consolePath / consolePort 属于进程级参数，以 .env 为准（改后自动重启生效）
@@ -121,6 +180,8 @@ export class AppConfigService implements OnModuleInit {
 
   async onModuleInit(): Promise<void> {
     await this.ensureInitialized();
+    // 启动时即把可信代理白名单同步给 client-ip，避免第一个请求读到 env 旧值
+    setTrustedProxies((await this.get()).trustedProxies);
   }
 
   /** 数据目录（DATA_DIR 优先，缺省 packages/server/data） */
@@ -145,6 +206,9 @@ export class AppConfigService implements OnModuleInit {
       // 环境变量仅作为「首次建库」的初值，之后以库为准（可在设置页改）
       otaBaseUrl: normalizeOtaBaseUrl(process.env.OTA_BASE_URL ?? ''),
       otaShareCode: normalizeOtaShareCode(process.env.OTA_SHARE_CODE ?? ''),
+      cookieSecure: process.env.COOKIE_SECURE === '1',
+      corsOrigins: normalizeCorsOrigins(process.env.CORS_ORIGINS ?? ''),
+      trustedProxies: normalizeTrustedProxies(process.env.TRUSTED_PROXIES ?? ''),
     };
   }
 
@@ -167,6 +231,9 @@ export class AppConfigService implements OnModuleInit {
           bannedDefaultMethod: env.bannedDefaultMethod,
           otaBaseUrl: env.otaBaseUrl,
           otaShareCode: env.otaShareCode,
+          cookieSecure: env.cookieSecure,
+          corsOrigins: env.corsOrigins,
+          trustedProxies: env.trustedProxies,
         },
       });
       this.logger.log(`初始化 AppConfig: upstream=${env.upstreamBase} console=${env.consolePath}`);
@@ -193,9 +260,14 @@ export class AppConfigService implements OnModuleInit {
           bannedDefaultMethod: row.bannedDefaultMethod ?? env.bannedDefaultMethod,
           otaBaseUrl: row.otaBaseUrl ?? env.otaBaseUrl,
           otaShareCode: row.otaShareCode ?? env.otaShareCode,
+          cookieSecure: row.cookieSecure ?? env.cookieSecure,
+          corsOrigins: row.corsOrigins ?? env.corsOrigins,
+          trustedProxies: row.trustedProxies ?? env.trustedProxies,
         }
       : env;
     this.cachedAt = now;
+    // 热同步：设置页改完可信代理后，pickClientIp 下次调用即生效
+    setTrustedProxies(this.cache.trustedProxies);
     return this.cache;
   }
 
@@ -225,6 +297,10 @@ export class AppConfigService implements OnModuleInit {
       otaBaseUrl: patch.otaBaseUrl === undefined ? current.otaBaseUrl : normalizeOtaBaseUrl(patch.otaBaseUrl),
       otaShareCode:
         patch.otaShareCode === undefined ? current.otaShareCode : normalizeOtaShareCode(patch.otaShareCode),
+      cookieSecure: patch.cookieSecure ?? current.cookieSecure,
+      corsOrigins: patch.corsOrigins === undefined ? current.corsOrigins : normalizeCorsOrigins(patch.corsOrigins),
+      trustedProxies:
+        patch.trustedProxies === undefined ? current.trustedProxies : normalizeTrustedProxies(patch.trustedProxies),
     };
     await this.prisma.appConfig.update({
       where: { id: 'singleton' },
@@ -241,10 +317,14 @@ export class AppConfigService implements OnModuleInit {
         bannedDefaultMethod: next.bannedDefaultMethod,
         otaBaseUrl: next.otaBaseUrl,
         otaShareCode: next.otaShareCode,
+        cookieSecure: next.cookieSecure,
+        corsOrigins: next.corsOrigins,
+        trustedProxies: next.trustedProxies,
       },
     });
     this.cache = next;
     this.cachedAt = Date.now();
+    setTrustedProxies(next.trustedProxies);
     return next;
   }
 

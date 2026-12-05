@@ -4,12 +4,14 @@ import { AuthService } from './auth.service';
 import { AUTH_COOKIE, JwtAuthGuard } from './jwt-auth.guard';
 import { TrafficService } from '../traffic/traffic.service';
 import { pickClientIp } from '../common/client-ip';
+import { AppConfigService } from '../config/app-config.service';
 
 @Controller('auth')
 export class AuthController {
   constructor(
     private readonly auth: AuthService,
     private readonly traffic: TrafficService,
+    private readonly config: AppConfigService,
   ) {}
 
   /**
@@ -32,11 +34,13 @@ export class AuthController {
     try {
       const { token, signKey } = await this.auth.login(ip, String(body?.password ?? ''), ua);
       const maxAge = this.auth.ttlSeconds() * 1000;
+      // 跟随设置页的 cookieSecure（审计 H-2）：默认 false（App/浏览器可能走 http），
+      // 部署在 TLS 之后再到「设置 → 安全」打开即可，无需改 .env、无需重启
+      const { cookieSecure } = await this.config.get();
       res.cookie(AUTH_COOKIE, token, {
         httpOnly: true,
         sameSite: 'lax',
-        // 默认 false（App/浏览器可能走 http）；置于 TLS 之后建议 COOKIE_SECURE=1（审计 H-2）
-        secure: process.env.COOKIE_SECURE === '1',
+        secure: cookieSecure,
         maxAge,
         path: '/',
       });
