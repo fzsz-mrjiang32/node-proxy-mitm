@@ -1,19 +1,51 @@
-import { Body, Controller, Delete, Get, Param, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  NotFoundException,
+  Param,
+  Patch,
+  Post,
+  Query,
+  Req,
+  Res,
+  UseGuards,
+} from '@nestjs/common';
 import type { Request, Response } from 'express';
 import path from 'node:path';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { AuditService } from '../audit/audit.service';
 import { auditMeta } from '../common/audit-context';
-import { ManagedFileService, type ManagedFileUploadResult } from './managed-file.service';
+import {
+  ManagedFileService,
+  type ManagedFileDeleteResult,
+  type ManagedFileStatView,
+  type ManagedFolderView,
+} from './managed-file.service';
 
 export interface UploadManagedFileBody {
   filename?: string;
   base64?: string;
+  /** 目标文件夹（F11.4）；缺省 = 根目录 */
+  folderId?: string;
+}
+
+export interface RenameManagedFileBody {
+  name?: string;
+}
+
+export interface CreateFolderBody {
+  name?: string;
 }
 
 /**
  * 文件管理 REST 入口（控制台前缀默认 /_console）。
  * 上传/下载都走 authFetch（HMAC 签名 + cookie），由 JwtAuthGuard 兜底鉴权。
+ *
+ * v0.9.1（F11.3/F11.4）新增：文件夹（新建/列表）、重命名、权限信息查看、
+ * 上传大小上限走 AppConfig.maxUploadBytes（超限 413，前端引导去设置调整）。
+ * 说明：沿用 REST 链路而非 GraphQL mutation，与既有上传/删除/审计/HMAC 校验保持同一通道。
  */
 @Controller('managed-files')
 @UseGuards(JwtAuthGuard)
@@ -23,16 +55,35 @@ export class ManagedFileController {
     private readonly audit: AuditService,
   ) {}
 
-  /** 列表：元数据 + 引用它的规则名 */
+  /** 列表：元数据（含 folderId）+ 引用它的规则名 */
   @Get()
   async list(): Promise<unknown[]> {
     return this.files.list();
   }
 
-  /** 上传：复用 AssetService 白名单/2MB 校验，成功后落元数据 */
+  /** 文件夹列表（单层，附文件数） */
+  @Get('folders')
+  async listFolders(): Promise<ManagedFolderView[]> {
+    return this.files.listFolders();
+  }
+
+  /** 新建文件夹；重名 409，写 file.createFolder 审计 */
+  @Post('folders')
+  async createFolder(@Body() body: CreateFolderBody, @Req() req: Request): Promise<ManagedFolderView> {
+    const folder = await this.files.createFolder(body?.name ?? '');
+    await this.audit.record({
+      action: 'file.createFolder',
+      ...auditMeta({ req }),
+      target: folder.name,
+      detail: { name: folder.name },
+    });
+    return folder;
+  }
+
+  /** 上传：复用 AssetService 白名单 + AppConfig 上限校验，成功后落元数据 */
   @Post('upload')
-  async upload(@Body() body: UploadManagedFileBody): Promise<ManagedFileUploadResult> {
-    return this.files.upload(body?.filename ?? '', body?.base64 ?? '');
+  async upload(@Body() body: UploadManagedFileBody): Promise<unknown> {
+    return this.files.upload(body?.filename ?? '', body?.base64 ?? '', body?.folderId ?? null);
   }
 
   /** 下载/预览：inline=1 时用 content-disposition:inline，便于浏览器内联展示 */
@@ -58,9 +109,37 @@ export class ManagedFileController {
     res.end(buf);
   }
 
+  /** 权限信息查看（F11.4-⑥）：所有者 / 权限位 / 大小 / 时间，只读 */
+  @Get(':name/stat')
+  async stat(@Param('name') name: string): Promise<ManagedFileStatView> {
+    const stat = this.files.statFor(name);
+    if (!stat) {
+      // 与 download 的 404 口径一致
+      throw new NotFoundException({ status: 404, msg: '文件不存在', data: null });
+    }
+    return stat;
+  }
+
+  /** 重命名（F11.4-⑤）：只改显示名，不动磁盘资产名；写 file.rename 审计 */
+  @Patch(':name/rename')
+  async rename(
+    @Param('name') name: string,
+    @Body() body: RenameManagedFileBody,
+    @Req() req: Request,
+  ): Promise<{ ok: boolean }> {
+    const result = await this.files.rename(name, body?.name ?? '');
+    await this.audit.record({
+      action: 'file.rename',
+      ...auditMeta({ req }),
+      target: name,
+      detail: { from: name, to: String(body?.name ?? '').trim() },
+    });
+    return result;
+  }
+
   /** 删除：被规则引用时返回 FORBIDDEN（由 ApiError 透出引用规则名）；成功写 file.delete 审计 */
   @Delete(':name')
-  async remove(@Param('name') name: string, @Req() req: Request): Promise<{ ok: boolean; referenced: boolean }> {
+  async remove(@Param('name') name: string, @Req() req: Request): Promise<ManagedFileDeleteResult> {
     const result = await this.files.remove(name);
     await this.audit.record({
       action: 'file.delete',

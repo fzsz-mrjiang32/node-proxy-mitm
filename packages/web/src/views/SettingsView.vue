@@ -18,11 +18,12 @@ const theme = useThemeStore();
  * F10.11 设置单层化：分类锚点 + 原独立子页（统计/插件/日志/关于）内嵌为 section。
  * 状态走 ?section=，旧 /settings/plugins、/stats、/plugins、/about 路由 redirect。
  * 任何设置项 ≤2 次点击可达（dock 设置 → 左侧分类，无二级导航）。
+ * F11.2：「界面语言 / 主题」归入「外观」分组，原「常规」分组移除（旧 ?section=general 链接回退到默认外观页）。
  */
 const cat = useQueryTab(
   'section',
-  ['general', 'appearance', 'console', 'network', 'security', 'config', 'audit', 'stats', 'plugins', 'logs', 'about'],
-  'general',
+  ['appearance', 'console', 'network', 'security', 'config', 'audit', 'stats', 'plugins', 'logs', 'about'],
+  'appearance',
 );
 
 const StatsManageView = defineAsyncComponent(() => import('./StatsManageView.vue'));
@@ -128,7 +129,6 @@ async function toggleWaf(preset: WafPresetInfo, enabled: boolean): Promise<void>
 }
 
 const categories = computed<Array<{ id: string; label: string }>>(() => [
-  { id: 'general', label: t('settingsExtra.catGeneral') },
   { id: 'appearance', label: t('settingsExtra.catAppearance') },
   { id: 'console', label: t('settingsExtra.catConsole') },
   { id: 'network', label: t('settingsExtra.catNetwork') },
@@ -168,6 +168,8 @@ const form = reactive({
   wafTrustedIps: '',
   /** F10.18：导出/详情读取响应体时打码（请求头恒打码） */
   maskSensitiveBody: true,
+  /** F11.3：上传大小上限（MB；后端按字节存储 1MB–80MB） */
+  maxUploadMb: 2,
 });
 
 const processSaving = ref(false);
@@ -223,9 +225,10 @@ async function load(): Promise<void> {
         trustedProxies: string;
         wafTrustedIps: string;
         maskSensitiveBody: boolean;
+        maxUploadBytes: number;
       };
     }>(
-      `query { config { consolePath consolePort consoleEnabled defaultProxy minErrorSamples bannedDefaultMethod otaBaseUrl otaShareCode otaFullUrl cookieSecure corsOrigins trustedProxies wafTrustedIps maskSensitiveBody } }`,
+      `query { config { consolePath consolePort consoleEnabled defaultProxy minErrorSamples bannedDefaultMethod otaBaseUrl otaShareCode otaFullUrl cookieSecure corsOrigins trustedProxies wafTrustedIps maskSensitiveBody maxUploadBytes } }`,
     );
     form.consolePath = data.config.consolePath;
     form.consolePort = data.config.consolePort;
@@ -242,6 +245,8 @@ async function load(): Promise<void> {
     form.trustedProxies = data.config.trustedProxies ?? '';
     form.wafTrustedIps = data.config.wafTrustedIps ?? '';
     form.maskSensitiveBody = data.config.maskSensitiveBody !== false;
+    // F11.3：字节 → MB（设置页按 MB 输入）
+    form.maxUploadMb = Math.max(1, Math.round((data.config.maxUploadBytes ?? 2097152) / 1048576));
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
   } finally {
@@ -356,7 +361,7 @@ async function onConfigImported(): Promise<void> {
   await load();
 }
 
-/** 安全加固三项：cookieSecure / corsOrigins / trustedProxies，均为运行时热生效 */
+/** 安全加固三项 + F10.18 响应体打码 + F11.3 上传大小上限，均为运行时热生效 */
 async function saveSecurity(): Promise<void> {
   // 用 HTTPS 打开页面才允许开 secure cookie：否则浏览器会拒绝写入，下一次登录直接失败
   if (form.cookieSecure && !isHttps.value) {
@@ -364,9 +369,14 @@ async function saveSecurity(): Promise<void> {
     form.cookieSecure = false;
     return;
   }
+  const maxUploadMb = Math.round(Number(form.maxUploadMb));
+  if (!Number.isFinite(maxUploadMb) || maxUploadMb < 1 || maxUploadMb > 80) {
+    ElMessage.warning(t('settingsExtra.maxUploadInvalid'));
+    return;
+  }
   try {
     await gql(
-      `mutation($input: UpdateConfigInput!) { updateConfig(input: $input) { cookieSecure corsOrigins trustedProxies wafTrustedIps maskSensitiveBody } }`,
+      `mutation($input: UpdateConfigInput!) { updateConfig(input: $input) { cookieSecure corsOrigins trustedProxies wafTrustedIps maskSensitiveBody maxUploadBytes } }`,
       {
         input: {
           cookieSecure: form.cookieSecure,
@@ -374,6 +384,7 @@ async function saveSecurity(): Promise<void> {
           trustedProxies: form.trustedProxies,
           wafTrustedIps: form.wafTrustedIps,
           maskSensitiveBody: form.maskSensitiveBody,
+          maxUploadBytes: maxUploadMb * 1048576,
         },
       },
     );
@@ -418,9 +429,10 @@ onUnmounted(() => window.clearInterval(healthTimer));
       </aside>
 
       <div class="panes">
-        <!-- ============ 常规 ============ -->
-        <section v-show="cat === 'general'" class="pane">
-          <h2 class="pane-title">{{ t('settingsExtra.catGeneral') }}</h2>
+        <!-- ============ 外观（F11.2：界面语言 / 主题归入本组） ============ -->
+        <section v-show="cat === 'appearance'" class="pane">
+          <h2 class="pane-title">{{ t('settingsExtra.catAppearance') }}</h2>
+
           <div class="group">
             <div class="row-item">
               <div class="row-main">
@@ -442,14 +454,7 @@ onUnmounted(() => window.clearInterval(healthTimer));
                 <button :class="{ on: theme.mode === 'dark' }" @click="theme.set('dark')">{{ t('theme.dark') }}</button>
               </div>
             </div>
-          </div>
-        </section>
 
-        <!-- ============ 外观 ============ -->
-        <section v-show="cat === 'appearance'" class="pane">
-          <h2 class="pane-title">{{ t('settingsExtra.catAppearance') }}</h2>
-
-          <div class="group">
             <div class="row-item row-item--stack">
               <div class="row-main">
                 <div class="row-label">{{ t('settingsExtra.accent') }}</div>
@@ -653,6 +658,21 @@ onUnmounted(() => window.clearInterval(healthTimer));
                 <div class="row-hint">{{ t('settingsExtra.maskSensitiveBodyHint') }}</div>
               </div>
               <el-switch v-model="form.maskSensitiveBody" />
+            </div>
+            <!-- F11.3：上传大小上限（文件管理 413 引导直达这里） -->
+            <div class="row-item">
+              <div class="row-main">
+                <div class="row-label">{{ t('settingsExtra.maxUpload') }}</div>
+                <div class="row-hint">{{ t('settingsExtra.maxUploadHint') }}</div>
+              </div>
+              <div class="ctl ctl--sm">
+                <el-input-number
+                  v-model="form.maxUploadMb"
+                  :min="1"
+                  :max="80"
+                  controls-position="right"
+                />
+              </div>
             </div>
             <div class="row-item">
               <div class="row-main">

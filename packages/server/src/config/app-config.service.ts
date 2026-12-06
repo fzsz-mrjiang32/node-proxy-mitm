@@ -65,6 +65,27 @@ export interface AppConfigView {
   deviceLookupParamTemplate: string;
   /** 响应字段映射 JSON 文本；空串=约定默认路径 */
   deviceLookupUserFields: string;
+  /** 文件管理上传单文件上限（F11.3，字节；默认 2MB，设置-安全 可调 1MB–80MB） */
+  maxUploadBytes: number;
+}
+
+/** 上传大小上限的硬天花板：同时决定 managed-files 解析层天花板是否够用（base64 约膨胀 1.37 倍） */
+export const MAX_UPLOAD_LIMIT_BYTES = 80 * 1024 * 1024;
+/** 上传大小下限：防止误设 0 导致所有上传被拒 */
+export const MIN_UPLOAD_LIMIT_BYTES = 1024 * 1024;
+/** 默认上传上限：与 v0.9.0 硬编码值（MAX_ASSET_BYTES=2MB）一致 */
+export const DEFAULT_UPLOAD_LIMIT_BYTES = 2 * 1024 * 1024;
+
+/**
+ * 规范化上传大小上限（F11.3）：非正数 / 非法值回退默认 2MB，夹紧到 [1MB, 80MB]。
+ * 接受字节或「以 MB 计的整数」（历史输入习惯：2 → 2MB）。
+ */
+export function normalizeMaxUploadBytes(raw: number | string | null | undefined): number {
+  let value = Math.round(Number(raw));
+  if (!Number.isFinite(value) || value <= 0) value = DEFAULT_UPLOAD_LIMIT_BYTES;
+  // ≤1000 视为 MB 口径（设置页按 MB 输入），否则按字节
+  if (value <= 1000) value = value * 1024 * 1024;
+  return Math.min(MAX_UPLOAD_LIMIT_BYTES, Math.max(MIN_UPLOAD_LIMIT_BYTES, value));
 }
 
 /** 规范化控制台路径：必须以 / 开头、不以 / 结尾，且不能是根 */
@@ -278,6 +299,8 @@ export class AppConfigService implements OnModuleInit {
       deviceLookupUrl: '',
       deviceLookupParamTemplate: 'deviceId={deviceId}',
       deviceLookupUserFields: '',
+      // 上传大小上限（F11.3）：env 仅作首次建库初值，之后以库为准（设置页可改）
+      maxUploadBytes: normalizeMaxUploadBytes(process.env.MAX_UPLOAD_BYTES ?? ''),
     };
   }
 
@@ -309,6 +332,7 @@ export class AppConfigService implements OnModuleInit {
           deviceLookupUrl: env.deviceLookupUrl,
           deviceLookupParamTemplate: env.deviceLookupParamTemplate,
           deviceLookupUserFields: env.deviceLookupUserFields,
+          maxUploadBytes: env.maxUploadBytes,
         },
       });
       this.logger.log(`初始化 AppConfig: upstream=${env.upstreamBase} console=${env.consolePath}`);
@@ -344,6 +368,7 @@ export class AppConfigService implements OnModuleInit {
           deviceLookupUrl: row.deviceLookupUrl ?? env.deviceLookupUrl,
           deviceLookupParamTemplate: row.deviceLookupParamTemplate ?? env.deviceLookupParamTemplate,
           deviceLookupUserFields: row.deviceLookupUserFields ?? env.deviceLookupUserFields,
+          maxUploadBytes: row.maxUploadBytes ?? env.maxUploadBytes,
         }
       : env;
     this.cachedAt = now;
@@ -395,6 +420,8 @@ export class AppConfigService implements OnModuleInit {
         patch.deviceLookupUserFields === undefined
           ? current.deviceLookupUserFields
           : normalizeDeviceLookupUserFields(patch.deviceLookupUserFields),
+      maxUploadBytes:
+        patch.maxUploadBytes === undefined ? current.maxUploadBytes : normalizeMaxUploadBytes(patch.maxUploadBytes),
     };
     await this.prisma.appConfig.update({
       where: { id: 'singleton' },
@@ -420,6 +447,7 @@ export class AppConfigService implements OnModuleInit {
         deviceLookupUrl: next.deviceLookupUrl,
         deviceLookupParamTemplate: next.deviceLookupParamTemplate,
         deviceLookupUserFields: next.deviceLookupUserFields,
+        maxUploadBytes: next.maxUploadBytes,
       },
     });
     this.cache = next;

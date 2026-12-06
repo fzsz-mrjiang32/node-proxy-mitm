@@ -96,8 +96,14 @@ export class AssetService {
    * 保存一个资产。
    * @param filename 仅用于取扩展名，其余部分丢弃（绝不用用户文件名）
    * @param base64 文件内容（可带 data URL 前缀）
+   * @param limitBytes 单文件上限（字节）；默认 2MB。文件管理上传（F11.3）传入
+   *   AppConfig.maxUploadBytes，规则响应资产维持 2MB 不变。
    */
-  async save(filename: string, base64: string): Promise<{ name: string; size: number; contentType: string }> {
+  async save(
+    filename: string,
+    base64: string,
+    limitBytes: number = MAX_ASSET_BYTES,
+  ): Promise<{ name: string; size: number; contentType: string }> {
     const ext = extOf(filename);
     if (!ext) {
       throw new BadRequestException({ status: 400, msg: 'filename 缺少扩展名', data: null });
@@ -118,8 +124,9 @@ export class AssetService {
     if (buf.length === 0) {
       throw new BadRequestException({ status: 400, msg: 'base64 解析后为空', data: null });
     }
-    if (buf.length > MAX_ASSET_BYTES) {
-      throw new BadRequestException({ status: 400, msg: `文件超过 ${MAX_ASSET_BYTES} 字节`, data: null });
+    const limit = Math.max(1, Math.trunc(Number(limitBytes) || MAX_ASSET_BYTES));
+    if (buf.length > limit) {
+      throw new BadRequestException({ status: 400, msg: `文件超过 ${limit} 字节`, data: null });
     }
 
     const name = generateAssetName(ext);

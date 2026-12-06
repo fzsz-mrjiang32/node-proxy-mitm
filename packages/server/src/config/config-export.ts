@@ -32,6 +32,7 @@ export const CONFIG_EXPORT_FIELDS = [
   'deviceLookupUrl',
   'deviceLookupParamTemplate',
   'deviceLookupUserFields',
+  'maxUploadBytes',
 ] as const;
 
 export type ConfigField = (typeof CONFIG_EXPORT_FIELDS)[number];

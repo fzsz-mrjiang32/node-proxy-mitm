@@ -242,6 +242,8 @@ export class ConfigModel {
   @Field() deviceLookupParamTemplate!: string;
   /** 响应字段映射 JSON 文本；空串=约定默认路径 */
   @Field() deviceLookupUserFields!: string;
+  /** 文件管理上传单文件上限（F11.3，字节；1MB–80MB，设置-安全 可调） */
+  @Field(() => Int) maxUploadBytes!: number;
 }
 
 @ObjectType('StatsBucket')
@@ -586,6 +588,8 @@ export class UpdateConfigInput {
   @Field(() => String, { nullable: true }) deviceLookupParamTemplate?: string;
   /** 响应字段映射 JSON 文本；空串=约定默认路径 */
   @Field(() => String, { nullable: true }) deviceLookupUserFields?: string;
+  /** 文件管理上传单文件上限（F11.3，字节；1MB–80MB） */
+  @Field(() => Int, { nullable: true }) maxUploadBytes?: number;
 }
 
 /* ------------------------------ v0.9.0 增量类型 ------------------------------ */

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import express, { json } from 'express';
-import type { NextFunction, Request, Response } from 'express';
+import type { ErrorRequestHandler, NextFunction, Request, Response } from 'express';
 import cookieParser from 'cookie-parser';
 
 import { AppModule } from './app.module';
@@ -87,13 +87,37 @@ async function bootstrap(): Promise<void> {
   app.use(`${consolePath}/graphql`, jsonParser);
   app.use(`${consolePath}/replay`, jsonParser);
   app.use(`${consolePath}/ota`, jsonParser);
-  // 规则响应文件上传（base64 JSON body，独立解析器）
+  // 规则响应文件上传（base64 JSON body，独立解析器，维持 2MB 级别）
   app.use(`${consolePath}/rule-asset`, jsonParser);
-  // 文件管理上传（同一套 base64 JSON body 解析器）
-  app.use(`${consolePath}/managed-files`, jsonParser);
+  // 文件管理上传（F11.3）：解析层只设宽松天花板（默认 128MB，可用 UPLOAD_BODY_LIMIT 覆盖），
+  // 精确上限由 AppConfig.maxUploadBytes 在 ManagedFileController 内校验（超限 413 可读报错）。
+  // 天花板必须 ≥ 配置上限 × 1.4（base64 约膨胀 1.37 倍），保证「调大配置后无需重启即生效」。
+  const uploadBodyLimit = process.env.UPLOAD_BODY_LIMIT ?? '128mb';
+  app.use(`${consolePath}/managed-files`, json({ limit: uploadBodyLimit, verify: captureRawBody }));
 
   // HMAC 全字段验签：必须在 body parser 之后、任何路由之前
   app.use(createHmacMiddleware(app));
+
+  // body-parser 413（entity.too.large）→ 可读 JSON（F11.3 验收：不能让用户只看到裸 413）。
+  // 配置级超限在 ManagedFileController 内报「文件超过大小限制 X MB」；
+  // 这里兜底的是超过解析层天花板的极端情况。必须在 app.init() 之前注册，
+  // 否则 Nest init 追加的错误处理器会先吞掉错误。
+  const payloadTooLargeHandler: ErrorRequestHandler = (err, req, res, next) => {
+    const tooLarge =
+      (err as { type?: string }).type === 'entity.too.large' ||
+      (err as { status?: number }).status === 413 ||
+      (err as { statusCode?: number }).statusCode === 413;
+    if (!tooLarge) {
+      next(err);
+      return;
+    }
+    res.status(413).json({
+      ok: false,
+      msg: '请求体超过服务端上限，文件太大无法上传（可在 设置 → 安全 调整「上传大小上限」）',
+      path: req.path,
+    });
+  };
+  app.use(payloadTooLargeHandler);
 
   // 健康检查：/health 永远可用（OTA 脚本与负载均衡依赖），不进代理
   const healthHandler = (_req: Request, res: Response): void => {

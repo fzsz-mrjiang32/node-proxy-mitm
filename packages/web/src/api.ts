@@ -24,7 +24,9 @@ import type {
   KickResult,
   ManagedFile,
   ManagedFileDeleteResult,
+  ManagedFileStat,
   ManagedFileUploadResult,
+  ManagedFolder,
   ReplayInput,
   ReplayResult,
   RewritePreview,
@@ -710,7 +712,8 @@ export async function createTrafficInterceptRule(row: TrafficRow): Promise<Rule>
 const CONFIG_FIELDS = `upstreamBase loginExpiredStatus loginExpiredMessage consolePath consoleEnabled
   consolePort defaultProxy theme minErrorSamples bannedDefaultMethod otaBaseUrl otaShareCode
   otaFullUrl cookieSecure corsOrigins trustedProxies maskSensitiveBody
-  wafTrustedIps deviceLookupEnabled deviceLookupUrl deviceLookupParamTemplate deviceLookupUserFields`;
+  wafTrustedIps deviceLookupEnabled deviceLookupUrl deviceLookupParamTemplate deviceLookupUserFields
+  maxUploadBytes`;
 const CONFIG_DIFF_FIELDS = 'version exportedAt changes { field current incoming changed }';
 const RULE_GROUP_FIELDS = 'id name description color defaultParams priority matchCountSum execCountSum createdAt';
 
@@ -784,19 +787,47 @@ function parseRestJson<T>(res: Response, fallback: T): Promise<T> {
   return res.json().then((raw) => raw as T).catch(() => fallback);
 }
 
-/** 已上传文件列表（含引用它的规则名） */
+/** 已上传文件列表（含引用它的规则名与归属文件夹） */
 export async function listManagedFiles(): Promise<ManagedFile[]> {
   const res = await authFetch('/managed-files');
   if (!res.ok) throw new ApiError(`HTTP ${res.status}`, res.status);
   return (await parseRestJson<ManagedFile[]>(res, [])) ?? [];
 }
 
-/** 上传文件（服务端生成资产名；复用 AssetService 白名单与 2MB 限制） */
-export async function uploadManagedFile(filename: string, base64: string): Promise<ManagedFileUploadResult> {
+/** 文件夹列表（单层，附文件数；F11.4） */
+export async function listManagedFolders(): Promise<ManagedFolder[]> {
+  const res = await authFetch('/managed-files/folders');
+  if (!res.ok) throw new ApiError(`HTTP ${res.status}`, res.status);
+  return (await parseRestJson<ManagedFolder[]>(res, [])) ?? [];
+}
+
+/** 新建文件夹；重名时服务端返回 409 + msg（F11.4） */
+export async function createManagedFolder(name: string): Promise<ManagedFolder> {
+  const res = await authFetch('/managed-files/folders', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name }),
+  });
+  const data = await parseRestJson<Partial<ManagedFolder> & { msg?: string }>(res, {});
+  if (!res.ok || !data.id) throw new ApiError(data.msg ?? `HTTP ${res.status}`, res.status);
+  return {
+    id: String(data.id),
+    name: String(data.name ?? name),
+    fileCount: typeof data.fileCount === 'number' ? data.fileCount : 0,
+    createdAt: String(data.createdAt ?? ''),
+  };
+}
+
+/** 上传文件（服务端生成资产名；上限由 AppConfig.maxUploadBytes 校验，超限 413） */
+export async function uploadManagedFile(
+  filename: string,
+  base64: string,
+  folderId?: string | null,
+): Promise<ManagedFileUploadResult> {
   const res = await authFetch('/managed-files/upload', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ filename, base64 }),
+    body: JSON.stringify({ filename, base64, folderId: folderId ?? null }),
   });
   const data = await parseRestJson<Partial<ManagedFileUploadResult> & { msg?: string }>(res, {});
   if (!res.ok || data.ok !== true) throw new ApiError(data.msg ?? `HTTP ${res.status}`, res.status);
@@ -805,6 +836,38 @@ export async function uploadManagedFile(filename: string, base64: string): Promi
     name: typeof data.name === 'string' ? data.name : '',
     size: typeof data.size === 'number' ? data.size : 0,
     contentType: typeof data.contentType === 'string' ? data.contentType : '',
+  };
+}
+
+/** 重命名（只改显示名；F11.4） */
+export async function renameManagedFile(assetName: string, newName: string): Promise<void> {
+  const res = await authFetch(`/managed-files/${encodeURIComponent(assetName)}/rename`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: newName }),
+  });
+  if (!res.ok) {
+    const data = await parseRestJson<{ msg?: string }>(res, {});
+    throw new ApiError(data.msg ?? `HTTP ${res.status}`, res.status);
+  }
+}
+
+/** 权限信息查看（所有者 / 权限位 / 大小 / 时间；F11.4） */
+export async function statManagedFile(assetName: string): Promise<ManagedFileStat> {
+  const res = await authFetch(`/managed-files/${encodeURIComponent(assetName)}/stat`);
+  if (!res.ok) {
+    const data = await parseRestJson<{ msg?: string }>(res, {});
+    throw new ApiError(data.msg ?? `HTTP ${res.status}`, res.status);
+  }
+  const data = await parseRestJson<Partial<ManagedFileStat>>(res, {});
+  return {
+    size: typeof data.size === 'number' ? data.size : 0,
+    mode: typeof data.mode === 'string' ? data.mode : '',
+    uid: typeof data.uid === 'number' ? data.uid : -1,
+    gid: typeof data.gid === 'number' ? data.gid : -1,
+    createdAt: typeof data.createdAt === 'string' ? data.createdAt : '',
+    modifiedAt: typeof data.modifiedAt === 'string' ? data.modifiedAt : '',
+    accessedAt: typeof data.accessedAt === 'string' ? data.accessedAt : '',
   };
 }
 

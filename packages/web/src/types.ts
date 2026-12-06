@@ -739,6 +739,8 @@ export interface ConfigModel {
   deviceLookupParamTemplate: string;
   /** 响应字段映射 JSON 文本 */
   deviceLookupUserFields: string;
+  /** F11.3：文件管理上传单文件上限（字节；1MB–80MB，设置-安全 可调） */
+  maxUploadBytes: number;
 }
 
 /* ---------------------------- v0.9.0 T07 增量类型 ---------------------------- */
@@ -823,8 +825,31 @@ export interface ManagedFile {
   size: number;
   uploadedAt: string;
   note: string | null;
+  /** 归属文件夹（F11.4）；null = 根目录 */
+  folderId: string | null;
   /** 引用该文件的规则名（含 id） */
   referencedBy: string[];
+}
+
+/** 托管文件夹（F11.4 新建文件夹） */
+export interface ManagedFolder {
+  id: string;
+  name: string;
+  /** 文件夹内文件数 */
+  fileCount: number;
+  createdAt: string;
+}
+
+/** 文件权限信息（F11.4 只读查看） */
+export interface ManagedFileStat {
+  size: number;
+  /** 八进制权限位，如 '644' */
+  mode: string;
+  uid: number;
+  gid: number;
+  createdAt: string;
+  modifiedAt: string;
+  accessedAt: string;
 }
 
 /** POST /managed-files/upload 返回 */
