@@ -3,6 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { tryResolveRepoPath } from '../common/paths';
 import { AppConfigService } from '../config/app-config.service';
+import { BUILD_VERSION } from './build-version';
 
 const CACHE_TTL_MS = 60 * 60 * 1000;
 const DEFAULT_VERSION = '0.7.3';
@@ -40,6 +41,9 @@ export class VersionService {
   }
 
   current(): string {
+    // 优先上报「本进程构建时」的版本：磁盘 version.json 会被 OTA 覆盖为新值，
+    // 旧进程若未重启会谎报新版本，导致 OTA 后无法验证进程是否真的重启过。
+    if (BUILD_VERSION !== '0.0.0-dev') return BUILD_VERSION;
     const file = this.versionFile();
     if (!existsSync(file)) {
       try {

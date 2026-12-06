@@ -9,6 +9,7 @@ import type { ErrorRequestHandler, NextFunction, Request, Response } from 'expre
 import cookieParser from 'cookie-parser';
 
 import { AppModule } from './app.module';
+import { BUILD_VERSION } from './version/build-version';
 import { PrismaService } from './prisma/prisma.service';
 import { ensureSeed } from './seed/bootstrap';
 import { createProxyMiddleware } from './proxy/proxy.middleware';
@@ -119,11 +120,14 @@ async function bootstrap(): Promise<void> {
   };
   app.use(payloadTooLargeHandler);
 
-  // 健康检查：/health 永远可用（OTA 脚本与负载均衡依赖），不进代理
+  // 健康检查：/health 永远可用（OTA 脚本与负载均衡依赖），不进代理。
+  // version 为当前进程「构建时」的版本号——OTA 脚本用它验证旧进程是否真的被重启
+  //（磁盘 version.json 会被更新覆盖，无法反映运行中进程的真实构建版本）。
   const healthHandler = (_req: Request, res: Response): void => {
     void res.json({
       ok: true,
       ts: new Date().toISOString(),
+      version: BUILD_VERSION,
       consolePath,
       consolePort,
       httpPort: port,

@@ -79,6 +79,17 @@ type CertificateDetail {
   validTo: String!
 }
 
+input ClearAllStatsInput {
+  auditLogs: Boolean
+  bannedDevices: Boolean
+  bannedIps: Boolean
+  crawlerMarks: Boolean
+}
+
+type ClearAllStatsResult {
+  detail: String!
+}
+
 type ClearResult {
   count: Int!
   mode: String!
@@ -98,8 +109,15 @@ type Config {
   cookieSecure: Boolean!
   corsOrigins: String!
   defaultProxy: Boolean!
+  deviceLookupEnabled: Boolean!
+  deviceLookupParamTemplate: String!
+  deviceLookupProtocol: String!
+  deviceLookupUrl: String!
+  deviceLookupUserFields: String!
   loginExpiredMessage: String
   loginExpiredStatus: Int
+  maskSensitiveBody: Boolean!
+  maxUploadBytes: Int!
   minErrorSamples: Int!
   otaBaseUrl: String!
   otaFullUrl: String!
@@ -107,6 +125,7 @@ type Config {
   theme: String!
   trustedProxies: String!
   upstreamBase: String!
+  wafTrustedIps: String!
 }
 
 type ConfigDiff {
@@ -156,6 +175,10 @@ input CreateRuleInput {
   name: String!
   note: String
   overrideStatus: Int
+  passthroughMode: String
+  passthroughPathMode: String
+  passthroughPathPrefix: String
+  passthroughUrl: String
   priority: Int
   redirectStatus: Int
   redirectTo: String
@@ -179,6 +202,37 @@ input CreateRuleInput {
 A date-time string at UTC, such as 2019-12-03T09:54:33Z, compliant with the date-time format.
 """
 scalar DateTime
+
+type DeviceIdentity {
+  deviceId: String!
+  firstSeenAt: DateTime!
+  hitCount: Int!
+  id: ID!
+  ips: String!
+  lastGeo: String!
+  lastSeenAt: DateTime!
+  users: String!
+}
+
+type DeviceLookupResult {
+  message: String
+  ok: Boolean!
+  users: [DeviceUser!]!
+}
+
+type DeviceUser {
+  accountKey: String
+  name: String
+  organName: String
+  userName: String
+}
+
+input DeviceUserInput {
+  accountKey: String
+  name: String
+  organName: String
+  userName: String
+}
 
 type DnsAccount {
   apiTokenMasked: String!
@@ -278,7 +332,29 @@ type IpIdentity {
   lastSeen: DateTime!
   tag: String
   userName: String
+  users: [IpUserBinding!]!
   whitelisted: Boolean!
+}
+
+input IpIdentityFilterInput {
+  banned: Boolean
+  countries: [String!]
+  ip: String
+  onlyBound: Boolean
+  region: String
+  tag: String
+  whitelisted: Boolean
+}
+
+input IpIdentitySortInput {
+  field: String!
+  order: String = "desc"
+}
+
+type IpUserBinding {
+  accountKey: String
+  lastSeen: DateTime!
+  userName: String
 }
 
 type JsonSample {
@@ -315,10 +391,13 @@ type Mutation {
   batchSetPriority(ids: [ID!]!, start: Int!, step: Int!): BatchResult!
   batchToggleRules(enabled: Boolean!, ids: [ID!]!): BatchResult!
   batchUnbanSessions(ids: [ID!]!): BatchResult!
+  bindDeviceIdentityUsers(deviceId: String!, users: [DeviceUserInput!]!): DeviceIdentity
+  clearAllStats(input: ClearAllStatsInput!): ClearAllStatsResult!
   clearTrafficResponses(input: ClearTrafficInput!): ClearResult!
   createCertificate(altNames: String, challenge: String, dnsAccountId: String, domain: String!, keyType: String): Certificate!
   createHtmlHostRule(input: HostHtmlInput!): Rule!
   createIdentityModule(config: String, kind: String!, name: String!, note: String): IdentityModule!
+  createRawDownloadToken(id: ID!): String!
   createRule(input: CreateRuleInput!): Rule!
   createRuleFromTraffic(action: String!, id: ID!): Rule!
   createRuleGroup(input: RuleGroupInput!): RuleGroup!
@@ -326,7 +405,9 @@ type Mutation {
   createSite(input: SiteInput!): Site!
   createSiteFromDomain(dnsAccountId: String, domain: String!, issueCert: Boolean, listenPort: Int, protocols: String, sourcePath: String, targetHost: String!, targetPath: String, targetPort: Int!, targetScheme: String, tlsPort: Int): Site!
   createUserGroup(name: String!): UserGroup!
+  createWafAccessRule(input: WafAccessRuleInput!): WafAccessRule!
   deleteCertificate(id: ID!): Boolean!
+  deleteDeviceIdentity(deviceId: String!): Boolean!
   deleteDnsAccount(id: ID!): Boolean!
   deleteDnsRecord(accountId: String!, recordId: String!, zoneId: String!): Boolean!
   deleteGatewayPort(id: ID!): [GatewayPort!]!
@@ -335,6 +416,7 @@ type Mutation {
   deleteRuleGroup(id: ID!, mode: String): Boolean!
   deleteSite(id: ID!): Boolean!
   deleteUserGroup(id: ID!): Boolean!
+  deleteWafAccessRule(id: String!): Boolean!
   detectPublicIp: String!
   disableWafPreset(key: String!): Int!
   enableWafPreset(key: String!): Int!
@@ -344,8 +426,11 @@ type Mutation {
   exportTrafficResponses(filter: TrafficFilterInput!): ExportResult!
   generateRewriteStep(input: JsonStepInput!): StepPreview!
   importConfig(apply: Boolean!, passphrase: String!, payload: String!): ConfigDiff!
+  importWafAccessRules(kind: String!, lines: [String!]!, list: String!): WafImportResult!
   issueCertificate(id: ID!, staging: Boolean): String!
   kickSessions(ids: [ID!]!): [KickResult!]!
+  lookupDeviceUsers(deviceId: String!): DeviceLookupResult!
+  markRawViewed(id: ID!): Boolean!
   markTrafficCrawler(id: ID!): Boolean!
   moveRulesToGroup(groupId: ID, ids: [ID!]!): BatchResult!
   moveSessionsToGroup(groupId: ID, ids: [ID!]!): BatchResult!
@@ -353,6 +438,7 @@ type Mutation {
   removeCrawlerPathMark(id: ID!): Boolean!
   renameRuleGroup(id: ID!, name: String!): RuleGroup!
   renameUserGroup(id: ID!, name: String!): UserGroup!
+  reorderRuleGroups(items: [PriorityInput!]!): Boolean!
   reorderRules(items: [PriorityInput!]!): Boolean!
   restartGateway: String!
   revokeSession(id: ID!): Boolean!
@@ -369,6 +455,7 @@ type Mutation {
   togglePlugin(enabled: Boolean!, id: ID!): [Plugin!]!
   toggleRule(enabled: Boolean!, id: ID!): Rule!
   toggleSite(enabled: Boolean!, id: ID!): Site!
+  toggleWafAccessRule(enabled: Boolean!, id: String!): WafAccessRule!
   unbanDevice(deviceKey: String!): Boolean!
   unbanIp(ip: String!): Boolean!
   unbanIps(ips: [String!]!): BatchResult!
@@ -379,6 +466,7 @@ type Mutation {
   updateRule(input: UpdateRuleInput!): Rule!
   updateRuleGroup(id: ID!, input: RuleGroupInput!): RuleGroup!
   updateSite(id: ID!, input: SiteInput!): Site!
+  updateWafAccessRule(id: String!, input: WafAccessRuleInput!): WafAccessRule!
   uploadCertificate(altNames: String, certPem: String!, domain: String!, keyPem: String!): Certificate!
   upsertDnsRecord(accountId: String!, input: DnsRecordInput!, zoneId: String!): DnsRecord!
   whitelistIps(enabled: Boolean!, ips: [String!]!): BatchResult!
@@ -426,17 +514,19 @@ type Query {
   consoleLogsSince(afterSeq: Int!, limit: Int): [ConsoleLog!]!
   countTrafficToClear(input: ClearTrafficInput!): Int!
   crawlerPathMarks: [CrawlerPathMark!]!
+  deviceIdentity(deviceId: String!): DeviceIdentity
   dnsAccounts: [DnsAccount!]!
   dnsRecords(accountId: String!, zoneId: String!): [DnsRecord!]!
   dnsZones(accountId: String!): [DnsZone!]!
   exportConfig(passphrase: String!): String!
   gatewayPorts: [GatewayPort!]!
   identityModules: [IdentityModule!]!
-  ipIdentities(keyword: String, onlyBound: Boolean, range: String, take: Int): [IpIdentity!]!
+  ipIdentities(filter: IpIdentityFilterInput, keyword: String, onlyBound: Boolean, range: String, sort: IpIdentitySortInput, take: Int): [IpIdentity!]!
   localMachineIps: [String!]!
   plugins: [Plugin!]!
   ports: [PortStatus!]!
   previewConfigImport(passphrase: String!, payload: String!): ConfigDiff!
+  ruleDryRun(input: RuleDryRunInput!): RuleDryRunResult!
   ruleGroups: [RuleGroup!]!
   ruleJsonSample(pathContains: String, ruleId: ID!): JsonSample!
   rules: [Rule!]!
@@ -449,7 +539,9 @@ type Query {
   trafficUserOptions(search: String): [String!]!
   userGroups: [UserGroup!]!
   versionInfo(refresh: Boolean): VersionInfo!
+  wafAccessRules(kind: String, list: String): [WafAccessRule!]!
   wafPresets: [WafPresetInfo!]!
+  wafProtectedIps: [String!]!
 }
 
 type RewritePreview {
@@ -467,7 +559,10 @@ type Rule {
   delayMs: Int
   dropMode: String!
   enabled: Boolean!
+  execCount: Int!
   id: ID!
+  lastMatchAt: DateTime
+  matchCount: Int!
   matchMethod: String
   matchPath: String!
   mockBody: String
@@ -475,6 +570,10 @@ type Rule {
   name: String!
   note: String
   overrideStatus: Int
+  passthroughMode: String!
+  passthroughPathMode: String!
+  passthroughPathPrefix: String!
+  passthroughUrl: String!
   priority: Int!
   redirectStatus: Int!
   redirectTo: String
@@ -495,13 +594,32 @@ type Rule {
   userGroupScope: String!
 }
 
+input RuleDryRunInput {
+  clientIp: String
+  deviceId: String
+  limit: Int
+  path: String
+  userName: String
+  windowHours: Int
+}
+
+type RuleDryRunResult {
+  matchedCount: Int!
+  matchedIds: [ID!]!
+  samples: [TrafficLog!]!
+  total: Int!
+}
+
 type RuleGroup {
   color: String!
   createdAt: DateTime!
   defaultParams: String!
   description: String!
+  execCountSum: Int!
   id: ID!
+  matchCountSum: Int!
   name: String!
+  priority: Int!
 }
 
 input RuleGroupInput {
@@ -631,10 +749,12 @@ type StepPreview {
 
 input TrafficFilterInput {
   banned: String
+  deviceId: String
   deviceKey: String
   from: DateTime
   fuzzyFields: [String!]
   fuzzyText: String
+  hitRuleId: ID
   kind: String
   limit: Int
   method: String
@@ -643,6 +763,7 @@ input TrafficFilterInput {
   status: Int
   statusPattern: String
   to: DateTime
+  userId: String
   userName: String
   userNames: [String!]
 }
@@ -657,10 +778,12 @@ type TrafficLog {
   crawlerLabel: String!
   crawlerManualFlag: Boolean!
   crawlerScore: Int!
+  deviceIds: String
   deviceKey: String
   durationMs: Int!
   errorMessage: String
   errorType: String
+  hitRuleIds: String
   httpVersion: String
   id: ID!
   kind: String
@@ -684,6 +807,7 @@ type TrafficLog {
   timingBodyMs: Int
   timingDnsMs: Int
   timingDownloadMs: Int
+  timingInboundTlsMs: Int
   timingRuleMs: Int
   timingTcpMs: Int
   timingTlsMs: Int
@@ -696,12 +820,14 @@ type TrafficLog {
   upstreamPort: Int
   upstreamUrl: String
   userName: String
+  wafHit: String
 }
 
 type TrafficPage {
   anchorIndex: Int
   hasMore: Boolean!
   items: [TrafficLog!]!
+  matchMode: String
   total: Int!
 }
 
@@ -709,13 +835,21 @@ input UpdateConfigInput {
   bannedDefaultMethod: String
   cookieSecure: Boolean
   corsOrigins: String
+  deviceLookupEnabled: Boolean
+  deviceLookupParamTemplate: String
+  deviceLookupProtocol: String
+  deviceLookupUrl: String
+  deviceLookupUserFields: String
   loginExpiredMessage: String
   loginExpiredStatus: Int
+  maskSensitiveBody: Boolean
+  maxUploadBytes: Int
   minErrorSamples: Int
   otaBaseUrl: String
   otaShareCode: String
   trustedProxies: String
   upstreamBase: String
+  wafTrustedIps: String
 }
 
 input UpdateRuleInput {
@@ -732,6 +866,10 @@ input UpdateRuleInput {
   name: String
   note: String
   overrideStatus: Int
+  passthroughMode: String
+  passthroughPathMode: String
+  passthroughPathPrefix: String
+  passthroughUrl: String
   priority: Int
   redirectStatus: Int
   redirectTo: String
@@ -764,6 +902,36 @@ type VersionInfo {
   latest: String
   source: String
   updateAvailable: Boolean!
+}
+
+type WafAccessRule {
+  country: String!
+  createdAt: DateTime!
+  enabled: Boolean!
+  id: ID!
+  kind: String!
+  list: String!
+  method: String!
+  note: String
+  pattern: String!
+  region: String!
+  updatedAt: DateTime!
+}
+
+input WafAccessRuleInput {
+  country: String
+  enabled: Boolean
+  kind: String
+  list: String
+  method: String
+  note: String
+  pattern: String
+  region: String
+}
+
+type WafImportResult {
+  imported: Int!
+  skipped: [String!]!
 }
 
 type WafPresetInfo {
