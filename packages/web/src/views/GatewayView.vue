@@ -4,10 +4,12 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import { Plus, Refresh } from '@element-plus/icons-vue';
 import PageHeader from '../components/PageHeader.vue';
 import { gql } from '../api';
+import { fetchDnsRecords, fetchDnsZones, upsertDnsRecord, deleteDnsRecord } from '../api';
 import { t } from '../i18n';
 import { useIsMobile } from '../composables/useMedia';
 import { useQueryTab } from '../composables/useQueryTab';
-import type { CertificateDetail, CertificateRow, DnsAccount, IdentityModule, PortStatus, Site } from '../types';
+import { dnsTypeClass, dnsTtlLabel, isCfWorkersRecord } from '../utils/dns-display';
+import type { CertificateDetail, CertificateRow, DnsAccount, DnsRecord, DnsZone, IdentityModule, PortStatus, Site } from '../types';
 
 const isMobile = useIsMobile();
 
@@ -572,6 +574,185 @@ async function removeDns(a: DnsAccount): Promise<void> {
   await loadAll();
 }
 
+/* ---------------- DNS 记录（v0.9.5 恢复记录列表；CF Workers 识别） ---------------- */
+
+const recAccountId = ref('');
+const recZoneId = ref('');
+const zones = ref<DnsZone[]>([]);
+const records = ref<DnsRecord[]>([]);
+const recordsLoading = ref(false);
+const zonesLoading = ref(false);
+const recBusyId = ref<string | null>(null);
+
+/** 只有这三类记录支持橙色云代理 */
+const PROXYABLE = new Set(['A', 'AAAA', 'CNAME']);
+const REC_TYPES = ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS', 'SRV', 'CAA'];
+const TTL_OPTIONS: Array<{ value: number; labelKey: string }> = [
+  { value: 1, labelKey: 'dns.ttlAuto' },
+  { value: 60, labelKey: 'dns.ttl60' },
+  { value: 300, labelKey: 'dns.ttl300' },
+  { value: 3600, labelKey: 'dns.ttl3600' },
+  { value: 86400, labelKey: 'dns.ttl86400' },
+];
+
+function canProxy(type: string): boolean {
+  return PROXYABLE.has(String(type ?? '').toUpperCase());
+}
+
+function recTypeClass(type: string): string {
+  return dnsTypeClass(type);
+}
+
+function recTtlLabel(ttl: number): string {
+  return dnsTtlLabel(ttl, t('dns.ttlAuto'));
+}
+
+async function loadRecZones(): Promise<void> {
+  zones.value = [];
+  recZoneId.value = '';
+  if (!recAccountId.value) return;
+  zonesLoading.value = true;
+  try {
+    zones.value = await fetchDnsZones(recAccountId.value);
+    const preferred = accounts.value.find((a) => a.id === recAccountId.value)?.zoneId ?? '';
+    const hit = zones.value.find((z) => z.id === preferred) ?? zones.value[0];
+    recZoneId.value = hit?.id ?? '';
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('dns.loadFailed'));
+  } finally {
+    zonesLoading.value = false;
+  }
+}
+
+async function loadRecords(): Promise<void> {
+  if (!recAccountId.value || !recZoneId.value) {
+    records.value = [];
+    return;
+  }
+  recordsLoading.value = true;
+  try {
+    records.value = await fetchDnsRecords(recAccountId.value, recZoneId.value);
+  } catch (e) {
+    records.value = [];
+    ElMessage.error(e instanceof Error ? e.message : t('dns.loadFailed'));
+  } finally {
+    recordsLoading.value = false;
+  }
+}
+
+watch(recAccountId, async () => {
+  const prevZone = recZoneId.value;
+  await loadRecZones();
+  // zoneId 未变化时 watcher 不触发，手动刷一次保证记录更新
+  if (recZoneId.value === prevZone) await loadRecords();
+});
+watch(recZoneId, loadRecords);
+
+/* 记录新增 / 编辑 / 删除 */
+const recDialog = ref(false);
+const recEditingId = ref<string | null>(null);
+const recForm = reactive({ type: 'A', name: '', content: '', ttl: 1, proxied: false });
+
+function openRecCreate(): void {
+  if (!recZoneId.value) {
+    ElMessage.warning(t('dns.noZone'));
+    return;
+  }
+  recEditingId.value = null;
+  Object.assign(recForm, { type: 'A', name: '', content: '', ttl: 1, proxied: false });
+  recDialog.value = true;
+}
+
+function openRecEdit(row: DnsRecord): void {
+  recEditingId.value = row.id;
+  Object.assign(recForm, {
+    type: row.type,
+    name: row.name,
+    content: row.content,
+    ttl: TTL_OPTIONS.some((o) => o.value === row.ttl) ? row.ttl : 300,
+    proxied: row.proxied,
+  });
+  recDialog.value = true;
+}
+
+// 类型切到不支持代理时强制关闭代理开关，避免提交被 CF 拒绝
+watch(
+  () => recForm.type,
+  (type) => {
+    if (!canProxy(type)) recForm.proxied = false;
+  },
+);
+
+async function submitRec(): Promise<void> {
+  if (!recAccountId.value || !recZoneId.value) return;
+  if (!recForm.name.trim()) {
+    ElMessage.warning(t('dns.name'));
+    return;
+  }
+  recordsLoading.value = true;
+  try {
+    await upsertDnsRecord(recAccountId.value, recZoneId.value, {
+      id: recEditingId.value,
+      type: recForm.type,
+      name: recForm.name.trim(),
+      content: recForm.content.trim(),
+      ttl: recForm.ttl,
+      proxied: canProxy(recForm.type) ? recForm.proxied : false,
+    });
+    recDialog.value = false;
+    ElMessage.success(t('dns.saved'));
+    await loadRecords();
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  } finally {
+    recordsLoading.value = false;
+  }
+}
+
+/** 一键切换代理开关：直接 PUT 同一条记录 */
+async function toggleRecProxy(row: DnsRecord): Promise<void> {
+  if (!recAccountId.value || !recZoneId.value || !canProxy(row.type)) return;
+  recBusyId.value = row.id;
+  try {
+    const updated = await upsertDnsRecord(recAccountId.value, recZoneId.value, {
+      id: row.id,
+      type: row.type,
+      name: row.name,
+      content: row.content,
+      ttl: row.ttl,
+      proxied: !row.proxied,
+    });
+    row.proxied = updated.proxied;
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+    await loadRecords();
+  } finally {
+    recBusyId.value = null;
+  }
+}
+
+async function removeRec(row: DnsRecord): Promise<void> {
+  try {
+    await ElMessageBox.confirm(t('dns.deleteConfirm', { name: row.name }), t('common.confirm'), {
+      type: 'warning',
+      confirmButtonText: t('common.delete'),
+      cancelButtonText: t('common.cancel'),
+    });
+  } catch {
+    return;
+  }
+  recBusyId.value = row.id;
+  try {
+    await deleteDnsRecord(recAccountId.value, recZoneId.value, row.id);
+    ElMessage.success(t('dns.deleteDone'));
+    await loadRecords();
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  } finally {
+    recBusyId.value = null;
+  }
+}
+
 /* ---------------- 身份模块 ---------------- */
 
 const modDialog = ref(false);
@@ -689,6 +870,10 @@ async function loadAll(): Promise<void> {
     accounts.value = data.dnsAccounts;
     modules.value = data.identityModules;
     ports.value = data.ports;
+    // DNS 记录浏览默认选第一个账号（v0.9.5 记录列表恢复）
+    if (!recAccountId.value && accounts.value.length > 0) {
+      recAccountId.value = accounts.value[0].id;
+    }
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
   } finally {
@@ -905,6 +1090,99 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
           </div>
         </div>
         <p class="hint">{{ t('gateway.dnsHint') }}</p>
+
+        <!-- v0.9.5 记录列表恢复（原 DnsView 下沉）：账号 / Zone 联动 + 记录表 -->
+        <template v-if="accounts.length > 0">
+          <div class="rec-section-title">{{ t('dns.title') }}</div>
+          <div class="rec-selector">
+            <el-select v-model="recAccountId" class="rec-sel" :placeholder="t('dns.account')">
+              <el-option v-for="a in accounts" :key="a.id" :label="`${a.name} · ${a.apiTokenMasked}`" :value="a.id" />
+            </el-select>
+            <el-select
+              v-model="recZoneId"
+              class="rec-sel"
+              :placeholder="zonesLoading ? t('dns.loadingZones') : t('dns.zone')"
+              :loading="zonesLoading"
+            >
+              <el-option v-for="z in zones" :key="z.id" :label="z.name" :value="z.id" />
+            </el-select>
+            <el-button type="primary" :icon="Plus" :disabled="!recZoneId" @click="openRecCreate">
+              {{ t('dns.newRecord') }}
+            </el-button>
+            <span class="pill">{{ t('dns.total', { n: records.length }) }}</span>
+          </div>
+
+          <!-- 移动端卡片 -->
+          <div v-if="isMobile" class="rec-cards" v-loading="recordsLoading">
+            <div v-for="row in records" :key="row.id" class="rec-card">
+              <div class="rec-head">
+                <span class="type-tag" :class="recTypeClass(row.type)">{{ row.type }}</span>
+                <span class="mono rec-name">{{ row.name }}</span>
+              </div>
+              <div class="mono rec-content">
+                <!-- CF Workers 自定义域名：AAAA + 100::/100::1 + proxied → 徽标，不展示占位值 -->
+                <el-tooltip v-if="isCfWorkersRecord(row)" :content="row.content" placement="top">
+                  <span class="tag tag-info workers-tag">{{ t('dns.workersDomain') }}</span>
+                </el-tooltip>
+                <template v-else>{{ row.content }}</template>
+              </div>
+              <div class="rec-foot">
+                <span class="muted small">{{ t('dns.ttl') }} · {{ recTtlLabel(row.ttl) }}</span>
+                <span class="rec-actions">
+                  <el-button size="small" @click="openRecEdit(row)">{{ t('common.edit') }}</el-button>
+                  <el-button size="small" type="danger" plain :loading="recBusyId === row.id" @click="removeRec(row)">
+                    {{ t('common.delete') }}
+                  </el-button>
+                </span>
+              </div>
+            </div>
+            <div v-if="records.length === 0 && !recordsLoading" class="empty muted">{{ t('dns.noRecords') }}</div>
+          </div>
+
+          <!-- 桌面表格 -->
+          <div v-else class="table-card">
+            <el-table :data="records" v-loading="recordsLoading" size="small" style="width: 100%">
+              <el-table-column :label="t('dns.type')" width="96">
+                <template #default="{ row }">
+                  <span class="type-tag" :class="recTypeClass(row.type)">{{ row.type }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column :label="t('dns.name')" min-width="180">
+                <template #default="{ row }">
+                  <span class="mono">{{ row.name }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column :label="t('dns.pointTo')" min-width="220">
+                <template #default="{ row }">
+                  <!-- CF Workers 自定义域名：显示徽标，tooltip 保留原始占位值 -->
+                  <el-tooltip v-if="isCfWorkersRecord(row)" :content="row.content" placement="top">
+                    <span class="tag tag-info workers-tag">{{ t('dns.workersDomain') }}</span>
+                  </el-tooltip>
+                  <span v-else class="mono content-cell">{{ row.content }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column :label="t('dns.ttl')" width="90">
+                <template #default="{ row }">
+                  <span class="muted">{{ recTtlLabel(row.ttl) }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column :label="t('dns.proxied')" width="90">
+                <template #default="{ row }">
+                  <span class="tag" :class="row.proxied ? 'tag-ok' : ''">{{ row.proxied ? t('dns.proxiedOn') : t('dns.proxiedOff') }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column :label="t('common.actions')" width="130" fixed="right">
+                <template #default="{ row }">
+                  <el-button link type="primary" @click="openRecEdit(row)">{{ t('common.edit') }}</el-button>
+                  <el-button link type="danger" :loading="recBusyId === row.id" @click="removeRec(row)">
+                    {{ t('common.delete') }}
+                  </el-button>
+                </template>
+              </el-table-column>
+            </el-table>
+            <div v-if="records.length === 0 && !recordsLoading" class="empty muted">{{ t('dns.noRecords') }}</div>
+          </div>
+        </template>
       </el-tab-pane>
     </el-tabs>
 
@@ -1247,6 +1525,54 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
       </template>
     </el-dialog>
 
+    <!-- ============ DNS 记录弹窗（v0.9.5 恢复） ============ -->
+    <el-dialog
+      v-model="recDialog"
+      class="site-dialog"
+      :title="recEditingId ? t('dns.editRecord') : t('dns.newRecord')"
+      :width="isMobile ? '96%' : '520px'"
+      append-to-body
+      :close-on-click-modal="false"
+    >
+      <el-form label-position="top">
+        <div class="grid-2">
+          <el-form-item :label="t('dns.type')">
+            <el-select v-model="recForm.type" style="width: 100%">
+              <el-option v-for="ty in REC_TYPES" :key="ty" :label="ty" :value="ty" />
+            </el-select>
+          </el-form-item>
+          <el-form-item :label="t('dns.ttl')">
+            <el-select v-model="recForm.ttl" style="width: 100%">
+              <el-option v-for="o in TTL_OPTIONS" :key="o.value" :label="t(o.labelKey)" :value="o.value" />
+            </el-select>
+            <div class="hint">{{ t('dns.ttlHint') }}</div>
+          </el-form-item>
+        </div>
+        <el-form-item :label="t('dns.name')">
+          <el-input v-model="recForm.name" class="mono" :placeholder="t('dns.namePlaceholder')" />
+        </el-form-item>
+        <el-form-item :label="t('dns.content')">
+          <el-input
+            v-if="recForm.type === 'TXT'"
+            v-model="recForm.content"
+            type="textarea"
+            :rows="3"
+            class="mono"
+            :placeholder="t('dns.contentPlaceholder')"
+          />
+          <el-input v-else v-model="recForm.content" class="mono" :placeholder="t('dns.contentPlaceholder')" />
+        </el-form-item>
+        <el-form-item :label="t('dns.proxied')">
+          <el-switch v-model="recForm.proxied" :disabled="!canProxy(recForm.type)" />
+          <div class="hint">{{ canProxy(recForm.type) ? t('dns.proxiedHint') : t('dns.proxiedUnsupported') }}</div>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="recDialog = false">{{ t('common.cancel') }}</el-button>
+        <el-button type="primary" :loading="recordsLoading" @click="submitRec">{{ t('common.save') }}</el-button>
+      </template>
+    </el-dialog>
+
     <!-- ============ 模块弹窗 ============ -->
     <el-dialog v-model="modDialog" class="site-dialog" :title="t('gateway.tabModules')" :width="isMobile ? '96%' : '560px'" append-to-body>
       <el-form label-position="top">
@@ -1322,6 +1648,101 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+/* DNS 记录浏览（v0.9.5 恢复） */
+.rec-section-title {
+  margin: 18px 0 10px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.rec-selector {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.rec-sel {
+  min-width: 200px;
+  max-width: 300px;
+}
+.rec-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.rec-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 12px 14px;
+  box-shadow: var(--shadow-soft);
+}
+.rec-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.rec-name {
+  font-size: 12.5px;
+  word-break: break-all;
+}
+.rec-content {
+  margin-top: 6px;
+  font-size: 12px;
+  word-break: break-all;
+  color: var(--ink-2);
+}
+.rec-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-soft);
+}
+.rec-actions {
+  display: flex;
+  gap: 8px;
+}
+.type-tag {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 700;
+  border: 1px solid var(--line);
+  background: var(--field);
+  color: var(--ink-2);
+}
+.type-tag.type--blue {
+  background: rgba(47, 92, 246, 0.08);
+  border-color: rgba(47, 92, 246, 0.2);
+  color: var(--accent);
+}
+.type-tag.type--purple {
+  background: rgba(136, 87, 229, 0.1);
+  border-color: rgba(136, 87, 229, 0.24);
+  color: #8857e5;
+}
+.type-tag.type--gray {
+  color: var(--muted);
+}
+.type-tag.type--green {
+  background: rgba(15, 157, 107, 0.1);
+  border-color: rgba(15, 157, 107, 0.25);
+  color: var(--ok);
+}
+.workers-tag {
+  cursor: help;
+}
+.content-cell {
+  word-break: break-all;
 }
 .dns-card {
   background: var(--surface);

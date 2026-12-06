@@ -47,6 +47,15 @@ const ICONS: Record<string, string> = {
     '<path d="M12 18h.01" /><path d="M17 18h5a2 2 0 0 0 1.94-2.5l-1.54-6a2 2 0 0 0-1.94-1.5h-8.92a2 2 0 0 0-1.94 1.5l-1.54 6A2 2 0 0 0 10 18h4" /><path d="M2 10V5a2 2 0 0 1 2-2h9" /><path d="M8 22h8" /><rect x="2" y="14" width="8" height="8" rx="2" />',
   server:
     '<rect width="20" height="8" x="2" y="2" rx="2" ry="2" /><rect width="20" height="8" x="2" y="14" rx="2" ry="2" /><line x1="6" x2="6.01" y1="6" y2="6" /><line x1="6" x2="6.01" y1="18" y2="18" />',
+  // v0.9.5 流量页图标统一：以下各项均逐字抄自 lucide-static v0.468.0 官方 SVG
+  'chevron-down': '<path d="m6 9 6 6 6-6" />',
+  'refresh-cw':
+    '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" /><path d="M21 3v5h-5" /><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" /><path d="M8 16H3v5" />',
+  ellipsis: '<circle cx="12" cy="12" r="1" /><circle cx="19" cy="12" r="1" /><circle cx="5" cy="12" r="1" />',
+  copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2" /><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />',
+  eye: '<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" /><circle cx="12" cy="12" r="3" />',
+  'eye-off':
+    '<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49" /><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242" /><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143" /><path d="m2 2 20 20" />',
 };
 
 const inner = computed(() => ICONS[props.name] ?? ICONS.info);

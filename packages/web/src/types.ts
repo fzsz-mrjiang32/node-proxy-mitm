@@ -36,6 +36,16 @@ export interface TrafficRow {
   clientIpGeo: string | null;
   upstreamIp: string | null;
   upstreamPort: number | null;
+  /** 本机监听 IP（v0.9.5 链路卡；null = 未记录） */
+  listenIp?: string | null;
+  /** 本机监听端口（v0.9.5 链路卡；null = 未记录） */
+  listenPort?: number | null;
+  /** 本机实际出口 IP（v0.9.5 链路卡；null = 未探测/历史记录） */
+  egressIp?: string | null;
+  /** 本机出口 IP 归属（v0.9.5 链路卡） */
+  egressIpGeo?: string | null;
+  /** 上游解析 IP 归属（v0.9.5 链路卡；历史记录为空串） */
+  upstreamIpGeo?: string | null;
   httpVersion: string | null;
   tlsVersion: string | null;
   timingDnsMs: number | null;
@@ -831,6 +841,8 @@ export interface ManagedFile {
   note: string | null;
   /** 归属文件夹（F11.4）；null = 根目录 */
   folderId: string | null;
+  /** 上传通道（v0.9.5）：files = 文件管理；ruleAssets = 规则响应资产 */
+  scope: string;
   /** 引用该文件的规则名（含 id） */
   referencedBy: string[];
 }

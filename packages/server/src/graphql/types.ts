@@ -145,6 +145,16 @@ export class TrafficLogModel {
   @Field() clientIpGeo!: string;
   @Field(() => String, { nullable: true }) upstreamIp?: string | null;
   @Field(() => Int, { nullable: true }) upstreamPort?: number | null;
+  /** 本机监听 IP（v0.9.5 链路卡；入站侧） */
+  @Field(() => String, { nullable: true }) listenIp?: string | null;
+  /** 本机监听端口（v0.9.5 链路卡；入站侧） */
+  @Field(() => Int, { nullable: true }) listenPort?: number | null;
+  /** 本机实际出口 IP（v0.9.5 链路卡；代理卡） */
+  @Field(() => String, { nullable: true }) egressIp?: string | null;
+  /** 本机出口 IP 归属（v0.9.5 链路卡；代理卡） */
+  @Field(() => String, { nullable: true }) egressIpGeo?: string | null;
+  /** 上游解析 IP 归属（v0.9.5 链路卡；源站卡，修复曾错填上游域名的问题） */
+  @Field(() => String, { nullable: true }) upstreamIpGeo?: string | null;
   @Field(() => String, { nullable: true }) httpVersion?: string | null;
   @Field(() => String, { nullable: true }) tlsVersion?: string | null;
   @Field(() => Int, { nullable: true }) timingDnsMs?: number | null;

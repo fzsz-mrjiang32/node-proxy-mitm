@@ -609,7 +609,7 @@ export async function exportTrafficResponses(filter: TrafficFilter): Promise<str
 const TRAFFIC_CORE_FIELDS = `id ts method path query status
   durationMs matchedRuleId matchedRuleName matchedRules upstreamUrl contentType bodyIsBinary
   timingRuleMs timingUpstreamMs timingBodyMs reqSize respSize errorType errorMessage
-  clientIp clientIpGeo upstreamIp upstreamPort httpVersion tlsVersion
+  clientIp clientIpGeo upstreamIp upstreamPort listenIp listenPort egressIp egressIpGeo upstreamIpGeo httpVersion tlsVersion
   timingDnsMs timingTcpMs timingTlsMs timingTtfbMs timingDownloadMs
   reqContentType userName accountKey deviceKey tokenHash kind siteName siteId note
   deviceIds timingInboundTlsMs hitRuleIds wafHit`;
@@ -787,9 +787,9 @@ function parseRestJson<T>(res: Response, fallback: T): Promise<T> {
   return res.json().then((raw) => raw as T).catch(() => fallback);
 }
 
-/** 已上传文件列表（含引用它的规则名与归属文件夹） */
-export async function listManagedFiles(): Promise<ManagedFile[]> {
-  const res = await authFetch('/managed-files');
+/** 已上传文件列表（含引用它的规则名与归属文件夹）；v0.9.5 支持按上传通道过滤 */
+export async function listManagedFiles(scope?: 'files' | 'ruleAssets' | 'all'): Promise<ManagedFile[]> {
+  const res = await authFetch(scope ? `/managed-files?scope=${encodeURIComponent(scope)}` : '/managed-files');
   if (!res.ok) throw new ApiError(`HTTP ${res.status}`, res.status);
   return (await parseRestJson<ManagedFile[]>(res, [])) ?? [];
 }
@@ -818,16 +818,18 @@ export async function createManagedFolder(name: string): Promise<ManagedFolder> 
   };
 }
 
-/** 上传文件（服务端生成资产名；上限由 AppConfig.maxUploadBytes 校验，超限 413） */
+/** 上传文件（服务端生成资产名；上限由 AppConfig.maxUploadBytes 校验，超限 413）。
+ * v0.9.5：scope 决定浏览层归属（files = 文件管理；ruleAssets = 规则上传位置），磁盘同目录。 */
 export async function uploadManagedFile(
   filename: string,
   base64: string,
   folderId?: string | null,
+  scope?: 'files' | 'ruleAssets',
 ): Promise<ManagedFileUploadResult> {
   const res = await authFetch('/managed-files/upload', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ filename, base64, folderId: folderId ?? null }),
+    body: JSON.stringify({ filename, base64, folderId: folderId ?? null, scope: scope ?? 'files' }),
   });
   const data = await parseRestJson<Partial<ManagedFileUploadResult> & { msg?: string }>(res, {});
   if (!res.ok || data.ok !== true) throw new ApiError(data.msg ?? `HTTP ${res.status}`, res.status);

@@ -19,6 +19,7 @@ import { AuditService } from '../audit/audit.service';
 import { auditMeta } from '../common/audit-context';
 import {
   ManagedFileService,
+  normalizeScope,
   type ManagedFileDeleteResult,
   type ManagedFileStatView,
   type ManagedFolderView,
@@ -29,6 +30,8 @@ export interface UploadManagedFileBody {
   base64?: string;
   /** 目标文件夹（F11.4）；缺省 = 根目录 */
   folderId?: string;
+  /** 上传通道（v0.9.5）：files = 文件管理；ruleAssets = 规则上传位置；缺省 files */
+  scope?: string;
 }
 
 export interface RenameManagedFileBody {
@@ -55,10 +58,14 @@ export class ManagedFileController {
     private readonly audit: AuditService,
   ) {}
 
-  /** 列表：元数据（含 folderId）+ 引用它的规则名 */
+  /**
+   * 列表：元数据（含 folderId / scope）+ 引用它的规则名。
+   * v0.9.5：?scope=files|ruleAssets 浏览层过滤；缺省返回全部（兼容旧调用方）。
+   */
   @Get()
-  async list(): Promise<unknown[]> {
-    return this.files.list();
+  async list(@Query('scope') scope?: string): Promise<unknown[]> {
+    const wanted = scope && scope !== 'all' ? normalizeScope(scope) : 'all';
+    return this.files.list(wanted);
   }
 
   /** 文件夹列表（单层，附文件数） */
@@ -80,10 +87,10 @@ export class ManagedFileController {
     return folder;
   }
 
-  /** 上传：复用 AssetService 白名单 + AppConfig 上限校验，成功后落元数据 */
+  /** 上传：复用 AssetService 白名单 + AppConfig 上限校验，成功后落元数据（scope 决定浏览层归属） */
   @Post('upload')
   async upload(@Body() body: UploadManagedFileBody): Promise<unknown> {
-    return this.files.upload(body?.filename ?? '', body?.base64 ?? '', body?.folderId ?? null);
+    return this.files.upload(body?.filename ?? '', body?.base64 ?? '', body?.folderId ?? null, normalizeScope(body?.scope));
   }
 
   /** 下载/预览：inline=1 时用 content-disposition:inline，便于浏览器内联展示 */

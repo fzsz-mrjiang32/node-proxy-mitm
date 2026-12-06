@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { Hide, View } from '@element-plus/icons-vue';
 import CodeEditor from '../CodeEditor.vue';
 import CopyIcon from '../CopyIcon.vue';
+import LucideIcon from '../LucideIcon.vue';
 import { t } from '../../i18n';
 import { isPrivateHeader, REDACTED } from '../../utils/copy-formats';
 import type { HeaderPair } from '../../types';
@@ -123,7 +123,7 @@ watch(
           :title="isUnlocked(h.key) ? t('header.hide') : t('header.reveal')"
           @click="toggleUnlocked(h)"
         >
-          <el-icon :size="13"><Hide v-if="isUnlocked(h.key)" /><View v-else /></el-icon>
+          <LucideIcon :name="isUnlocked(h.key) ? 'eye-off' : 'eye'" :size="13" />
         </button>
         <CopyIcon :value="copyValue(h)" :label="t('header.copyField')" />
       </div>

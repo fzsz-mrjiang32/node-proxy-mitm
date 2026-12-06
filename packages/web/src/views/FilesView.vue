@@ -40,6 +40,12 @@ const loading = ref(false);
 const busyName = ref('');
 const fileInput = ref<HTMLInputElement | null>(null);
 
+/**
+ * v0.9.5 位置切换：files = 文件管理；ruleAssets = 规则上传（规则响应资产通道）。
+ * 两者磁盘同一存储，仅浏览层区分；上传到「规则上传」位置时落规则资产通道。
+ */
+const scope = ref<'files' | 'ruleAssets'>('files');
+
 /** F11.3：服务端配置的上传上限（字节）；0 = 尚未取到配置（不做前端预检） */
 const maxUploadBytes = ref(0);
 const limitMb = computed(() => (maxUploadBytes.value > 0 ? formatBytes(maxUploadBytes.value) : '2 MB'));
@@ -69,14 +75,16 @@ const detailStat = ref<ManagedFileStat | null>(null);
 const detailLoading = ref(false);
 
 const visibleFolders = computed(() => {
-  if (currentFolder.value) return [];
+  // 规则上传位置为平铺视图，不显示文件夹
+  if (scope.value !== 'files' || currentFolder.value) return [];
   const q = keyword.value.trim().toLowerCase();
   if (!q) return folders.value;
   return folders.value.filter((f) => f.name.toLowerCase().includes(q));
 });
 
 const visibleRows = computed(() => {
-  const folderId = currentFolder.value?.id ?? null;
+  // 规则上传位置不看文件夹归属（资产通道始终平铺）
+  const folderId = scope.value === 'files' ? (currentFolder.value?.id ?? null) : null;
   const q = keyword.value.trim().toLowerCase();
   return rows.value.filter((row) => {
     if ((row.folderId ?? null) !== folderId) return false;
@@ -89,12 +97,15 @@ const visibleRows = computed(() => {
   });
 });
 
-const emptyText = computed(() => (currentFolder.value ? t('files.emptyFolder') : t('files.empty')));
+const emptyText = computed(() => {
+  if (scope.value === 'ruleAssets') return t('files.emptyRuleAssets');
+  return currentFolder.value ? t('files.emptyFolder') : t('files.empty');
+});
 
 async function load(): Promise<void> {
   loading.value = true;
   try {
-    const [files, dirs] = await Promise.all([listManagedFiles(), listManagedFolders()]);
+    const [files, dirs] = await Promise.all([listManagedFiles(scope.value), listManagedFolders()]);
     rows.value = files;
     folders.value = dirs;
     // 当前文件夹可能已被（未来功能）删除：回根目录
@@ -106,6 +117,14 @@ async function load(): Promise<void> {
   } finally {
     loading.value = false;
   }
+}
+
+/** 切换位置：回根目录并重新拉取（文件管理 / 规则上传同一存储，仅过滤口径不同） */
+function setScope(next: 'files' | 'ruleAssets'): void {
+  if (scope.value === next) return;
+  scope.value = next;
+  currentFolder.value = null;
+  void load();
 }
 
 async function loadLimit(): Promise<void> {
@@ -222,7 +241,8 @@ async function confirmUpload(): Promise<void> {
         throw new ApiError(t('files.tooLarge', { mb: limitMb.value }), 413);
       }
       const base64 = await readAsBase64(item.file);
-      await uploadManagedFile(item.name, base64, currentFolder.value?.id ?? null);
+      // 统一走文件管理上传通道；「规则上传」位置落规则资产通道（scope），磁盘同目录
+      await uploadManagedFile(item.name, base64, scope.value === 'files' ? (currentFolder.value?.id ?? null) : null, scope.value);
       item.status = 'ok';
       ok += 1;
     } catch (e) {
@@ -417,7 +437,7 @@ onMounted(() => {
   <div>
     <PageHeader :title="t('files.title')" :subtitle="t('files.subtitle')">
       <template #actions>
-        <button class="btn" @click="createFolder">
+        <button v-if="scope === 'files'" class="btn" @click="createFolder">
           <el-icon :size="14"><FolderAdd /></el-icon>
           {{ t('files.newFolder') }}
         </button>
@@ -432,10 +452,20 @@ onMounted(() => {
     <input ref="fileInput" class="hidden-file" type="file" multiple :accept="ACCEPT" @change="onFileChange" />
 
     <div class="filter-bar">
+      <!-- v0.9.5 位置切换：文件管理 / 规则上传（同一存储，浏览层区分） -->
+      <div class="scope-seg" role="tablist" :aria-label="t('files.title')">
+        <button type="button" :class="{ on: scope === 'files' }" @click="setScope('files')">
+          {{ t('files.scopeFiles') }}
+        </button>
+        <button type="button" :class="{ on: scope === 'ruleAssets' }" @click="setScope('ruleAssets')">
+          {{ t('files.scopeRuleAssets') }}
+        </button>
+      </div>
       <el-input v-model="keyword" clearable :placeholder="t('files.filterPlaceholder')" class="search" />
       <span class="pill">{{ t('common.total', { n: visibleRows.length }) }}</span>
     </div>
     <p class="hint">{{ t('files.note', { mb: limitMb }) }} {{ t('files.dropHint') }}</p>
+    <p class="hint">{{ t('files.scopeHint') }}</p>
 
     <!-- 面包屑 + 拖拽上传落区（F11.4-②） -->
     <div
@@ -446,7 +476,8 @@ onMounted(() => {
       @dragleave="dragOver = false"
       @drop.prevent="onDrop"
     >
-      <div class="folder-bar">
+      <!-- 面包屑仅文件管理位置；规则上传为平铺视图（资产通道无文件夹） -->
+      <div v-if="scope === 'files'" class="folder-bar">
         <button class="crumb" :class="{ on: !currentFolder }" type="button" @click="enterFolder(null)">
           {{ t('files.rootFolder') }}
         </button>
@@ -601,6 +632,39 @@ onMounted(() => {
   align-items: center;
   gap: 10px;
   margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+/* 位置切换（文件管理 / 规则上传）：沿用侧栏语言切换的分段按钮观感 */
+.scope-seg {
+  display: flex;
+  flex: none;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--surface);
+}
+.scope-seg > button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 7px 14px;
+  min-height: 34px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.scope-seg > button + button {
+  border-left: 1px solid var(--line);
+}
+.scope-seg > button:hover {
+  color: var(--ink);
+}
+.scope-seg > button.on {
+  background: var(--accent-8);
+  color: var(--accent);
 }
 .search {
   max-width: 320px;

@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { Refresh } from '@element-plus/icons-vue';
+import LucideIcon from '../components/LucideIcon.vue';
 import PageHeader from '../components/PageHeader.vue';
 import TrafficDrawer from '../components/TrafficDrawer.vue';
 import { banIp, fetchTrafficPage, fetchTrafficUserOptions, gql, unbanIp } from '../api';
@@ -512,7 +512,7 @@ onUnmounted(() => {
         <span v-if="lastUpdated" class="mono muted only-desktop">{{ clock(lastUpdated.toISOString()) }}</span>
         <span class="pill">{{ totalLabel }}</span>
         <button class="btn" :disabled="loading" @click="load(true)">
-          <el-icon :size="14" :class="{ spin: loading }"><Refresh /></el-icon>
+          <LucideIcon name="refresh-cw" :size="14" :class="{ spin: loading }" />
           {{ loading ? t('traffic.refreshing') : t('traffic.refresh') }}
         </button>
       </template>
@@ -616,7 +616,7 @@ onUnmounted(() => {
     <div class="only-mobile">
       <button class="btn filter-toggle" @click="filtersOpen = !filtersOpen">
         {{ t('traffic.filters') }}
-        <span class="chev" :class="{ open: filtersOpen }">▾</span>
+        <span class="chev" :class="{ open: filtersOpen }"><LucideIcon name="chevron-down" :size="12" /></span>
       </button>
       <div v-show="filtersOpen" class="filters filters--mobile">
         <el-input v-model="filters.path" :placeholder="t('traffic.filterPath')" clearable @keyup.enter="load(true)" />

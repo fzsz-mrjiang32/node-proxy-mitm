@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { ArrowDown } from '@element-plus/icons-vue';
+import LucideIcon from '../LucideIcon.vue';
 import { withBase } from '../../base';
 import { t } from '../../i18n';
 
@@ -56,7 +56,7 @@ watch(
       <span class="label">{{ t('media.preview') }} · {{ t(labelKey) }}</span>
       <span class="grow"></span>
       <span class="mono muted">{{ hasBytes ? t('media.preview') : t('media.noBytes') }}</span>
-      <el-icon class="chev" :class="{ open }" :size="13"><ArrowDown /></el-icon>
+      <LucideIcon class="chev" :class="{ open }" name="chevron-down" :size="13" />
     </button>
     <div v-if="open" class="media-body">
       <div v-if="!hasBytes" class="mono muted media-fallback">{{ t('media.noBytes') }}</div>

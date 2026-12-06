@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, reactive, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { ArrowDown } from '@element-plus/icons-vue';
+import LucideIcon from './LucideIcon.vue';
 import { useRouter } from 'vue-router';
 import {
   banIp,
@@ -529,7 +529,7 @@ const upstreamHost = computed(() => {
             <span class="pill pill--mono">{{ blockSize(block.key) }}</span>
             <span v-if="blockContentType(block.key)" class="pill pill--mono">{{ blockContentType(block.key) }}</span>
             <span class="grow"></span>
-            <el-icon class="chev" :class="{ open: blockOpen[hop][block.key] }" :size="14"><ArrowDown /></el-icon>
+            <LucideIcon class="chev" :class="{ open: blockOpen[hop][block.key] }" name="chevron-down" :size="14" />
           </button>
 
           <div v-if="blockOpen[hop][block.key]" class="blk-body">
@@ -577,7 +577,7 @@ const upstreamHost = computed(() => {
             <span class="label">{{ t('traffic.history') }}</span>
             <span class="grow"></span>
             <span class="mono muted">{{ historyOpen ? t('traffic.historyHint') : t('traffic.historyExpand') }}</span>
-            <el-icon class="chev" :class="{ open: historyOpen }" :size="13"><ArrowDown /></el-icon>
+            <LucideIcon class="chev" :class="{ open: historyOpen }" name="chevron-down" :size="13" />
           </button>
           <div v-if="!historyOpen" class="mono muted hist-empty">{{ t('traffic.historyExpand') }}</div>
           <div v-else-if="historyLoading" class="mono muted hist-empty">{{ t('common.loading') }}</div>

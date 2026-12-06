@@ -1,16 +1,27 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { ElDropdown, ElDropdownItem, ElDropdownMenu } from 'element-plus';
-import { MoreFilled } from '@element-plus/icons-vue';
 import LucideIcon from '../LucideIcon.vue';
 import CopyMenu from './CopyMenu.vue';
 import RuleTrace from '../RuleTrace.vue';
 import { t } from '../../i18n';
 import { formatMs } from '../../utils/time';
 import { geoText, sizeText, statusText } from '../../utils/traffic-display';
+import {
+  egressGeoOf,
+  egressIpOf,
+  hostOf,
+  listenAddrOf,
+  originGeoOf,
+  originHostOf,
+  originIpOf,
+  originPortOf,
+} from '../../utils/traffic-links';
 import type { HeaderPair, TrafficRow } from '../../types';
 
-/** 总览：三台（无源站两台）主机节点 + 常用操作入口。 */
+/** 总览：三台（无源站两台）主机节点 + 常用操作入口。
+ * v0.9.5 任务六：三卡统一逐行展示 域名 / IP / 端口 / 属地 / 延迟 / 响应码 / 用户——
+ * geo 与域名各取对的字段（源站属地取 upstreamIpGeo，不再错填上游域名）。 */
 const props = defineProps<{
   row: TrafficRow;
   hasUpstream: boolean;
@@ -29,62 +40,69 @@ const emit = defineEmits<{
   jump: ['client' | 'origin'];
 }>();
 
+interface NodeRow {
+  label: string;
+  text: string;
+}
+
 interface NodeView {
   key: 'client' | 'proxy' | 'origin';
   icon: string;
   titleKey: string;
-  ip: string;
-  geo: string;
-  latency: string;
-  status: string;
-  user: string;
+  rows: NodeRow[];
 }
-
-const upstreamHost = computed(() => {
-  const url = props.row.upstreamUrl;
-  if (!url) return '';
-  try {
-    return new URL(url).host;
-  } catch {
-    return '';
-  }
-});
 
 const nodes = computed<NodeView[]>(() => {
   const row = props.row;
-  const user = row.userName || row.deviceKey || t('common.none');
+  const dash = t('common.none');
+  const user = row.userName || row.deviceKey || dash;
   const list: NodeView[] = [
     {
+      // 本机（入站）：完整域名 + 监听 IP:端口 + 客户端 IP/属地 + 延迟/响应码/用户
       key: 'client',
       icon: 'globe',
       titleKey: 'overview.client',
-      ip: row.clientIp || t('common.none'),
-      geo: geoText(row.clientIpGeo) || t('common.none'),
-      latency: t('common.none'),
-      status: t('common.none'),
-      user,
+      rows: [
+        { label: t('overview.domain'), text: hostOf(row) || dash },
+        { label: t('overview.listen'), text: listenAddrOf(row) || dash },
+        { label: t('overview.ip'), text: row.clientIp || dash },
+        { label: t('overview.geo'), text: geoText(row.clientIpGeo) || dash },
+        { label: t('overview.latency'), text: formatMs(row.durationMs) },
+        { label: t('overview.status'), text: statusText(row.status) },
+        { label: t('overview.user'), text: user },
+      ],
     },
     {
+      // 代理（出口）：实际出口 IP + 属地 + 监听端口 + 上游域名 + 延迟/响应码/用户
       key: 'proxy',
       icon: 'network',
       titleKey: 'overview.proxy',
-      ip: row.siteName || t('common.none'),
-      geo: t('common.none'),
-      latency: formatMs(row.timingRuleMs),
-      status: statusText(row.status),
-      user,
+      rows: [
+        { label: t('overview.egressIp'), text: egressIpOf(row) || dash },
+        { label: t('overview.egressGeo'), text: egressGeoOf(row, geoText) || dash },
+        { label: t('overview.port'), text: row.listenPort ? String(row.listenPort) : dash },
+        { label: t('overview.upstreamDomain'), text: originHostOf(row) || dash },
+        { label: t('overview.latency'), text: formatMs(row.timingRuleMs) },
+        { label: t('overview.status'), text: statusText(row.status) },
+        { label: t('overview.user'), text: user },
+      ],
     },
   ];
   if (props.hasUpstream) {
     list.push({
+      // 源站：上游完整域名 + 解析 IP（不回退域名）+ 端口 + IP 属地（取 upstreamIpGeo）
       key: 'origin',
       icon: 'cloud',
       titleKey: 'overview.origin',
-      ip: row.upstreamIp || upstreamHost.value || t('common.none'),
-      geo: upstreamHost.value || t('common.none'),
-      latency: formatMs(row.timingUpstreamMs),
-      status: statusText(row.status),
-      user: t('common.none'),
+      rows: [
+        { label: t('overview.upstreamDomain'), text: originHostOf(row) || dash },
+        { label: t('overview.resolvedIp'), text: originIpOf(row) || dash },
+        { label: t('overview.port'), text: originPortOf(row) || dash },
+        { label: t('overview.geo'), text: originGeoOf(row, geoText) || dash },
+        { label: t('overview.latency'), text: formatMs(row.timingUpstreamMs) },
+        { label: t('overview.status'), text: statusText(row.status) },
+        { label: t('overview.user'), text: dash },
+      ],
     });
   }
   return list;
@@ -118,25 +136,9 @@ function onMoreCommand(command: string): void {
           <LucideIcon :name="node.icon" :size="15" />
           <span>{{ t(node.titleKey) }}</span>
         </div>
-        <div class="node-line">
-          <span class="node-key">{{ t('overview.ip') }}</span>
-          <span class="mono node-val">{{ node.ip }}</span>
-        </div>
-        <div class="node-line">
-          <span class="node-key">{{ t('overview.geo') }}</span>
-          <span class="mono node-val">{{ node.geo }}</span>
-        </div>
-        <div class="node-line">
-          <span class="node-key">{{ t('overview.latency') }}</span>
-          <span class="mono node-val">{{ node.latency }}</span>
-        </div>
-        <div class="node-line">
-          <span class="node-key">{{ t('overview.status') }}</span>
-          <span class="mono node-val">{{ node.status }}</span>
-        </div>
-        <div class="node-line">
-          <span class="node-key">{{ t('overview.user') }}</span>
-          <span class="mono node-val ellipsis">{{ node.user }}</span>
+        <div v-for="r in node.rows" :key="r.label" class="node-line">
+          <span class="node-key">{{ r.label }}</span>
+          <span class="mono node-val">{{ r.text }}</span>
         </div>
       </button>
     </div>
@@ -162,7 +164,7 @@ function onMoreCommand(command: string): void {
       />
       <ElDropdown trigger="click" @command="onMoreCommand">
         <button class="btn btn--sm" type="button">
-          <el-icon :size="13"><MoreFilled /></el-icon>
+          <LucideIcon name="ellipsis" :size="13" />
           {{ t('common.more') }}
         </button>
         <template #dropdown>

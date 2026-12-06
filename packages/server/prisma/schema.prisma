@@ -234,6 +234,9 @@ model ManagedFile {
   note         String?
   /// 归属文件夹（F11.4）；null = 根目录
   folderId     String?
+  /// 上传通道（v0.9.5）：files = 文件管理页上传；ruleAssets = 规则响应资产通道。
+  /// 两者磁盘同一目录（data/rule-assets），仅浏览层区分；存量数据默认 files，不迁移不移动。
+  scope        String   @default("files")
   folder       ManagedFolder? @relation(fields: [folderId], references: [id], onDelete: SetNull)
 
   @@index([folderId])
@@ -345,6 +348,14 @@ model TrafficLog {
   siteName          String?
   // 客户端 IP 归属（私网为"内网"，公网由可选 geo 查询填充）
   clientIpGeo       String @default("")
+  // v0.9.5 链路卡补全：本机监听 IP:端口（入站侧）
+  listenIp          String?
+  listenPort        Int?
+  // v0.9.5 链路卡补全：本机实际出口 IP 及其归属（代理卡）
+  egressIp          String?
+  egressIpGeo       String  @default("")
+  // v0.9.5 链路卡补全：上游解析 IP 的归属（源站卡；修复曾把上游域名错填进属地的问题）
+  upstreamIpGeo     String  @default("")
   // 备注标记：ip_banned=IP 封禁拦截（流量页可筛选，默认隐藏）
   note              String?
   // 爬虫判定快照（0-100 / high|medium|low）；展示时由 CrawlerService 实时计算覆盖

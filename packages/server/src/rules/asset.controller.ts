@@ -38,6 +38,8 @@ export class AssetController {
       originalName: body?.filename ?? '',
       contentType: saved.contentType,
       size: saved.size,
+      // v0.9.5：规则响应资产标记为 ruleAssets 通道，文件管理「规则上传」位置可见
+      scope: 'ruleAssets',
     });
     return { ok: true, name: saved.name, size: saved.size, contentType: saved.contentType };
   }

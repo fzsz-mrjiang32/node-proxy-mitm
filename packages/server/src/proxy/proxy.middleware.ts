@@ -15,6 +15,7 @@ import { applyJsonPatch } from '../common/json-patch';
 import { pickClientIp } from '../common/client-ip';
 import { hasControlChar } from '../common/text-guard';
 import { lookupGeo } from '../common/ip-geo';
+import { detectEgressIp } from '../common/egress-ip';
 import { applyHeaderRewrite } from '../common/rewrite/header-rewrite';
 import { runRewriteSteps } from '../common/rewrite/steps';
 import { conditionStage, evalCondition, parseCondition, type CondSubject } from '../common/rewrite/conditions';
@@ -269,6 +270,9 @@ export function createProxyMiddleware(app: INestApplication) {
     // 归属查询不阻塞转发：响应发出后再 await（私网立即返回，公网失败静默）
     const geoPromise = clientIp ? lookupGeo(clientIp) : Promise.resolve(null);
     const localPort = (req.socket as { localPort?: number } | undefined)?.localPort ?? 0;
+    // v0.9.5 链路卡：本机监听 IP + 实际出口 IP（探测进程级缓存，不阻塞转发主链路）
+    const listenIp = (req.socket as { localAddress?: string } | undefined)?.localAddress ?? null;
+    const egressIpPromise = detectEgressIp().catch(() => null);
 
     // ---------- WAF 访问控制（F10.22，早于 IP 封禁） ----------
     // 执行顺序铁律（G.13）：①管理员保护 → ②白名单 → ③黑名单 → ④IP 封禁(既有) → …
@@ -322,6 +326,8 @@ export function createProxyMiddleware(app: INestApplication) {
               upstreamUrl: null,
               clientIp,
               clientIpGeo: geoText,
+              listenIp,
+              listenPort: localPort,
               deviceIds,
               timingInboundTlsMs,
               wafHit: hitText,
@@ -374,6 +380,8 @@ export function createProxyMiddleware(app: INestApplication) {
             upstreamUrl: null,
             clientIp,
             clientIpGeo: geo ? `${geo.country}${geo.region ? ' ' + geo.region : ''}${geo.city ? ' ' + geo.city : ''}`.trim() : '',
+            listenIp,
+            listenPort: localPort,
             deviceIds,
             timingInboundTlsMs,
             kind: 'api',
@@ -438,6 +446,8 @@ export function createProxyMiddleware(app: INestApplication) {
               // TrafficLog 没有 note 列：把拦截原因落到 errorType，便于流量页筛出来
               errorType: 'block_exploits',
               clientIp,
+              listenIp,
+              listenPort: localPort,
               deviceIds,
               timingInboundTlsMs,
               wafHit,
@@ -1387,6 +1397,9 @@ export function createProxyMiddleware(app: INestApplication) {
       clientIpGeo: geo ? `${geo.country}${geo.region ? ' ' + geo.region : ''}${geo.city ? ' ' + geo.city : ''}`.trim() : '',
       upstreamIp: up.remoteIp,
       upstreamPort: up.remotePort,
+      listenIp,
+      listenPort: localPort,
+      egressIp: await egressIpPromise,
       httpVersion: up.httpVersion,
       tlsVersion: up.tlsVersion,
       timingDnsMs: up.timing.dnsMs,

@@ -28,9 +28,9 @@ interface NavGroup {
 }
 
 /**
- * v0.9.0 导航大合并（F10.1/F10.11）：dock 收敛 6 入口，
- * 原统计/端口/插件/关于/规则组/IP 身份/DNS 等入口下沉为页内 Tab 或设置 section，
- * 旧路径全部 redirect（router.ts）。dockMore「更多」弹层随之删除——无更多入口可收。
+ * v0.9.0 导航大合并（F10.1/F10.11）：dock 收敛入口，
+ * 原统计/插件/关于/规则组/IP 身份等入口下沉为页内 Tab 或设置 section。
+ * v0.9.5 反馈恢复：端口 / DNS 以 GatewayView 页内 pane 形式回到侧栏（/gateway?tab=ports|dns）。
  */
 const navGroups: NavGroup[] = [
   {
@@ -43,7 +43,11 @@ const navGroups: NavGroup[] = [
   },
   {
     key: 'nav.groupGateway',
-    items: [{ path: '/gateway', key: 'nav.gatewaySites', icon: 'globe', exact: true }],
+    items: [
+      { path: '/gateway', key: 'nav.gatewaySites', icon: 'globe', exact: true },
+      { path: '/gateway?tab=ports', key: 'nav.ports', icon: 'server' },
+      { path: '/gateway?tab=dns', key: 'nav.dns', icon: 'network' },
+    ],
   },
   {
     key: 'nav.groupUsers',
@@ -61,19 +65,46 @@ const navGroups: NavGroup[] = [
 
 const navItems = navGroups.flatMap((g) => g.items);
 
-/** 移动端底栏恰好 6 入口 + 主题切换（F10.1 验收：≤6 个核心入口） */
-const DOCK_PRIMARY_PATHS = ['/', '/traffic', '/rules', '/sessions', '/gateway', '/settings'];
+/**
+ * 移动端底栏 7 入口 + 主题切换（v0.9.5 反馈恢复：文件管理回到底栏；≤7 个核心入口）。
+ * 360px 宽下 7 图标 + 分隔线 + 主题切换仍单行不换行（极窄屏有压缩样式兜底）。
+ */
+const DOCK_PRIMARY_PATHS = ['/', '/traffic', '/rules', '/sessions', '/gateway', '/files', '/settings'];
 const dockPrimary: NavItem[] = DOCK_PRIMARY_PATHS.map(
   (path) => navItems.find((item) => item.path === path),
 ).filter((item): item is NavItem => Boolean(item));
 
 const locales: Locale[] = ['zh', 'en'];
 
+/**
+ * 导航高亮判定。
+ * v0.9.5：支持 `/gateway?tab=ports|dns` 这类带 query 的入口——
+ * 按 route.query.tab 精确匹配；无 tab 的 /gateway 只在 query 无 tab 或 tab=sites 时激活，
+ * 避免「站点」入口在端口/DNS pane 下也一直高亮。
+ */
 function isActive(path: string): boolean {
   if (path === '/') return route.path === '/';
+  const qIdx = path.indexOf('?');
+  const basePath = qIdx >= 0 ? path.slice(0, qIdx) : path;
   const item = navItems.find((i) => i.path === path);
-  if (item?.exact) return route.path === path;
-  return route.path === path || route.path.startsWith(`${path}/`);
+  if (item?.exact && qIdx < 0) {
+    if (basePath !== '/gateway') return route.path === basePath;
+    // 无 tab 的 /gateway：query 带 tab=ports|dns 时不激活（有各自入口负责）
+    const tab = Array.isArray(route.query.tab) ? route.query.tab[0] : route.query.tab;
+    return route.path === basePath && (tab === undefined || tab === null || tab === '' || tab === 'sites');
+  }
+  const pathMatched = route.path === basePath || route.path.startsWith(`${basePath}/`);
+  if (!pathMatched) return false;
+  if (qIdx < 0) {
+    return true;
+  }
+  // 带 query 的入口：逐键与当前路由比对
+  for (const [k, v] of new URLSearchParams(path.slice(qIdx + 1))) {
+    const cur = route.query[k];
+    const curText = Array.isArray(cur) ? cur[0] : cur;
+    if (curText !== v) return false;
+  }
+  return true;
 }
 
 async function onLogout(): Promise<void> {

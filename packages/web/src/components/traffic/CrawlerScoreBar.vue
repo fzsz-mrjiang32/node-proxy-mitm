@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
-import { ArrowDown } from '@element-plus/icons-vue';
+import LucideIcon from '../LucideIcon.vue';
 import {
   addCrawlerPathMark,
   fetchCrawlerPathMarks,
@@ -173,7 +173,7 @@ watch(
       <button class="crawler-link" type="button" @click="openMarkDialog">{{ t('crawler.markPath') }}</button>
       <button class="crawler-link" type="button" @click="toggleEvidence">
         {{ evidenceOpen ? t('crawler.collapse') : t('crawler.expand') }}
-        <el-icon class="chev" :class="{ open: evidenceOpen }" :size="12"><ArrowDown /></el-icon>
+        <LucideIcon class="chev" :class="{ open: evidenceOpen }" name="chevron-down" :size="12" />
       </button>
     </div>
 

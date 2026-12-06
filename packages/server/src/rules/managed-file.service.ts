@@ -30,6 +30,8 @@ export interface ManagedFileView {
   uploadedAt: Date;
   note: string | null;
   folderId: string | null;
+  /** 上传通道（v0.9.5）：files = 文件管理；ruleAssets = 规则响应资产 */
+  scope: string;
   /** 引用它的规则名（含 id），由 Rule.responseFile 反查 */
   referencedBy: string[];
 }
@@ -63,6 +65,14 @@ export interface ManagedFileDeleteResult {
 
 /** 文件夹名上限 */
 export const FOLDER_NAME_MAX = 64;
+
+/** 上传通道（v0.9.5）：文件管理页 / 规则响应资产。磁盘同目录，仅元数据层区分 */
+export type ManagedFileScope = 'files' | 'ruleAssets';
+
+/** 清洗 scope 入参；非法值回落 'files' */
+export function normalizeScope(raw: string | null | undefined): ManagedFileScope {
+  return raw === 'ruleAssets' ? 'ruleAssets' : 'files';
+}
 
 /**
  * 规范化文件夹名：拒绝空名、路径分隔符、控制字符与 . / ..，
@@ -135,6 +145,7 @@ export class ManagedFileService {
     size: number;
     note?: string | null;
     folderId?: string | null;
+    scope?: ManagedFileScope;
   }) {
     const original = path.basename(String(input.originalName ?? '')).slice(0, 255) || 'unnamed';
     const data = {
@@ -143,6 +154,7 @@ export class ManagedFileService {
       size: Math.max(0, Math.trunc(Number(input.size) || 0)),
       note: typeof input.note === 'string' ? input.note.trim().slice(0, 500) || null : null,
       folderId: typeof input.folderId === 'string' && input.folderId ? input.folderId : null,
+      scope: normalizeScope(input.scope),
     };
     return this.prisma.managedFile.upsert({
       where: { assetName: input.assetName },
@@ -166,21 +178,29 @@ export class ManagedFileService {
     return rules.map((r) => `${r.name}(${r.id})`);
   }
 
-  /** 列表：每条带引用规则名（folderId 由 Prisma 带出，前端按文件夹过滤） */
-  async list(): Promise<ManagedFileView[]> {
+  /**
+   * 列表：每条带引用规则名（folderId 由 Prisma 带出，前端按文件夹过滤）。
+   * v0.9.5：scope = 'files' | 'ruleAssets' | 'all'（缺省 all，兼容旧调用方）。
+   * 仅浏览层过滤——磁盘同一目录，现有文件不迁移不移动。
+   */
+  async list(scope?: 'files' | 'ruleAssets' | 'all'): Promise<ManagedFileView[]> {
     const files = await this.prisma.managedFile.findMany({ orderBy: { uploadedAt: 'desc' } });
+    const wanted = !scope || scope === 'all' ? null : scope;
     return Promise.all(
-      files.map(async (file) => ({
-        id: file.id,
-        assetName: file.assetName,
-        originalName: file.originalName,
-        contentType: file.contentType,
-        size: file.size,
-        uploadedAt: file.uploadedAt,
-        note: file.note,
-        folderId: file.folderId ?? null,
-        referencedBy: await this.referencedBy(file.assetName),
-      })),
+      files
+        .filter((file) => (wanted === null ? true : normalizeScope(file.scope) === wanted))
+        .map(async (file) => ({
+          id: file.id,
+          assetName: file.assetName,
+          originalName: file.originalName,
+          contentType: file.contentType,
+          size: file.size,
+          uploadedAt: file.uploadedAt,
+          note: file.note,
+          folderId: file.folderId ?? null,
+          scope: normalizeScope(file.scope),
+          referencedBy: await this.referencedBy(file.assetName),
+        })),
     );
   }
 
@@ -219,7 +239,12 @@ export class ManagedFileService {
    * 上传：读取 AppConfig.maxUploadBytes 校验（超限抛 413，由前端引导去设置调整），
    * 复用 AssetService 写盘（白名单扩展名 / 防路径逃逸沿用）并落元数据。
    */
-  async upload(filename: string, base64: string, folderId?: string | null): Promise<ManagedFileUploadResult> {
+  async upload(
+    filename: string,
+    base64: string,
+    folderId?: string | null,
+    scope?: ManagedFileScope,
+  ): Promise<ManagedFileUploadResult> {
     const limit = await this.uploadLimitBytes();
     // 文件夹必须存在：防止前端传错 id 后文件静默落根目录
     const folder = typeof folderId === 'string' && folderId
@@ -249,6 +274,7 @@ export class ManagedFileService {
       contentType: saved.contentType,
       size: saved.size,
       folderId: folder ? folder.id : null,
+      scope,
     });
     return { ok: true, name: saved.name, size: saved.size, contentType: saved.contentType };
   }

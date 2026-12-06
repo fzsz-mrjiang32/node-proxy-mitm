@@ -11,13 +11,13 @@ import WafAccessTab from '../components/WafAccessTab.vue';
 const CodeEditor = defineAsyncComponent(() => import('../components/CodeEditor.vue'));
 import ConditionEditor from '../components/rewrite/ConditionEditor.vue';
 import RewriteToolsPanel from '../components/rewrite/RewriteToolsPanel.vue';
-import { formatBytes, gql, uploadRuleAsset, ruleDryRun } from '../api';
+import { formatBytes, gql, listManagedFiles, uploadRuleAsset, ruleDryRun } from '../api';
 import { t } from '../i18n';
 import { useIsCoarsePointer, useIsMobile } from '../composables/useMedia';
 import { useQueryTab } from '../composables/useQueryTab';
 import { useLongPressDragSort } from '../composables/useDragSort';
 import { formatTime } from '../utils/time';
-import type { BatchResult, ExportResult, Rule, RuleGroup, UserGroup } from '../types';
+import type { BatchResult, ExportResult, ManagedFile, Rule, RuleGroup, UserGroup } from '../types';
 
 const allRules = ref<Rule[]>([]);
 /** F7.3：?groupId= 自动开启过滤；allRules 保留全量，过滤只影响展示与批量选择 */
@@ -432,6 +432,33 @@ function clearFile(): void {
   fileName.value = '';
 }
 
+/* ---------------- v0.9.5 引导走文件管理：从「文件管理 → 规则上传」选择响应文件 ---------------- */
+const pickOpen = ref(false);
+const pickLoading = ref(false);
+const pickRows = ref<ManagedFile[]>([]);
+
+async function openPickDialog(): Promise<void> {
+  pickOpen.value = true;
+  pickLoading.value = true;
+  try {
+    // 只列「规则上传」位置（scope=ruleAssets）；文件管理通道上传的文件互相可见但此处不列
+    pickRows.value = await listManagedFiles('ruleAssets');
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  } finally {
+    pickLoading.value = false;
+  }
+}
+
+function pickManagedFile(row: ManagedFile): void {
+  form.responseFile = row.assetName;
+  form.responseFileType = row.contentType || '';
+  fileSize.value = row.size;
+  fileName.value = row.originalName;
+  pickOpen.value = false;
+  ElMessage.success(t('rules.responseFileManaged'));
+}
+
 function onStepsUpdate(value: string): void {
   form.rewriteSteps = value;
 }
@@ -777,6 +804,9 @@ onMounted(() => {
 
 <template>
   <div>
+    <!-- v0.9.5 反馈：子页 tabs 统一放到最上面（与规则组/WAF 观感一致），标题在导航下方 -->
+    <SectionTabs :items="RULE_TABS" :active="`/rules?tab=${pageTab}`" />
+
     <PageHeader
       v-if="pageTab === 'rules'"
       :title="t('rules.title')"
@@ -792,8 +822,6 @@ onMounted(() => {
         </button>
       </template>
     </PageHeader>
-
-    <SectionTabs :items="RULE_TABS" :active="`/rules?tab=${pageTab}`" />
 
     <!-- ============ Tab 1：规则列表 ============ -->
     <template v-if="pageTab === 'rules'">
@@ -1156,6 +1184,9 @@ onMounted(() => {
                 <button class="btn btn--sm" type="button" :disabled="uploading" @click="pickFile">
                   {{ uploading ? t('common.loading') : form.responseFile ? t('rules.responseFileReplace') : t('rules.responseFileUpload') }}
                 </button>
+                <button class="btn btn--sm" type="button" @click="openPickDialog">
+                  {{ t('rules.responseFilePick') }}
+                </button>
                 <span v-if="form.responseFile" class="file-chip mono" :title="form.responseFile">
                   {{ fileName || form.responseFile }}
                   <span class="muted">· {{ form.responseFileType || '—' }}</span>
@@ -1167,6 +1198,7 @@ onMounted(() => {
                 </button>
               </div>
               <div class="hint">{{ t('rules.responseFileHint') }}</div>
+              <div class="hint">{{ t('rules.responseFileManaged') }}</div>
               <div class="switch-row">
                 <span class="row-label">{{ t('rules.smartContentType') }}</span>
                 <el-switch v-model="form.smartContentType" />
@@ -1269,6 +1301,26 @@ onMounted(() => {
           </button>
         </div>
       </template>
+    </el-dialog>
+
+    <!-- v0.9.5：从「文件管理 → 规则上传」选择响应文件（两端目录打通后文件互相可见） -->
+    <el-dialog v-model="pickOpen" :title="t('rules.responseFilePickTitle')" width="min(640px, 94vw)" align-center>
+      <div v-if="pickLoading" class="hint">{{ t('rules.responseFilePickLoading') }}</div>
+      <div v-else-if="pickRows.length === 0" class="hint">{{ t('rules.responseFilePickEmpty') }}</div>
+      <div v-else class="pick-list">
+        <button
+          v-for="row in pickRows"
+          :key="row.id"
+          class="pick-row"
+          type="button"
+          @click="pickManagedFile(row)"
+        >
+          <span class="pick-name ellipsis" :title="row.originalName">{{ row.originalName }}</span>
+          <span class="pill pill--mono">{{ row.contentType || t('common.unknown') }}</span>
+          <span class="mono muted pick-meta">{{ formatBytes(row.size) }}</span>
+          <span class="mono muted pick-meta">{{ formatTime(row.uploadedAt) }}</span>
+        </button>
+      </div>
     </el-dialog>
     </template>
 
@@ -1627,6 +1679,44 @@ onMounted(() => {
 }
 .hidden-file {
   display: none;
+}
+
+/* 响应文件选择（文件管理 → 规则上传） */
+.pick-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 52vh;
+  overflow-y: auto;
+}
+.pick-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.pick-row:hover {
+  border-color: var(--accent);
+  background: var(--accent-8);
+}
+.pick-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.pick-meta {
+  flex: none;
+  font-size: 11px;
 }
 
 @media (max-width: 899px) {

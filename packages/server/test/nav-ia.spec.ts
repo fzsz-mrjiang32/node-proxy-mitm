@@ -58,13 +58,13 @@ function stripComments(src: string): string {
     .join('\n');
 }
 
-describe('dock 恰 6 入口（F10.1 验收：≤6 个核心入口）', () => {
-  it('DOCK_PRIMARY_PATHS 恰好 6 条、无重复', () => {
+describe('dock 恰 7 入口（v0.9.5 反馈恢复：文件管理回到底栏；≤7 个核心入口）', () => {
+  it('DOCK_PRIMARY_PATHS 恰好 7 条、无重复', () => {
     const m = shellSrc.match(/DOCK_PRIMARY_PATHS\s*=\s*\[([^\]]*)\]/);
     expect(m).not.toBeNull();
     const paths = (m![1].match(/'([^']+)'/g) ?? []).map((s) => s.slice(1, -1));
-    expect(paths).toHaveLength(6);
-    expect(new Set(paths).size).toBe(6);
+    expect(paths).toHaveLength(7);
+    expect(new Set(paths).size).toBe(7);
   });
 
   it('每条 dock 路径都是真实路由，且能在侧栏 navGroups 命中（防静默缩编）', () => {
@@ -87,9 +87,16 @@ describe('dock 恰 6 入口（F10.1 验收：≤6 个核心入口）', () => {
   it('PRD §5.1 建议集：概览/流量/规则/会话/站点/设置全部在 dock 内', () => {
     const m = shellSrc.match(/DOCK_PRIMARY_PATHS\s*=\s*\[([^\]]*)\]/)!;
     const paths = (m[1].match(/'([^']+)'/g) ?? []).map((s) => s.slice(1, -1));
-    for (const p of ['/', '/traffic', '/rules', '/sessions', '/gateway', '/settings']) {
+    for (const p of ['/', '/traffic', '/rules', '/sessions', '/gateway', '/files', '/settings']) {
       expect(paths).toContain(p);
     }
+  });
+
+  it('v0.9.5 反馈恢复：侧栏含 端口/DNS pane 入口（/gateway?tab=ports|dns）', () => {
+    expect(shellSrc).toContain("path: '/gateway?tab=ports'");
+    expect(shellSrc).toContain("path: '/gateway?tab=dns'");
+    // isActive 按 query.tab 精确匹配（无 tab 的 /gateway 只在无 tab / tab=sites 时激活）
+    expect(shellSrc).toContain("'sites'");
   });
 });
 

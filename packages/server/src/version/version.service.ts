@@ -43,7 +43,10 @@ export class VersionService {
   current(): string {
     // 优先上报「本进程构建时」的版本：磁盘 version.json 会被 OTA 覆盖为新值，
     // 旧进程若未重启会谎报新版本，导致 OTA 后无法验证进程是否真的重启过。
-    if (BUILD_VERSION !== '0.0.0-dev') return BUILD_VERSION;
+    // String() 展宽字面量类型：BUILD_VERSION 烘焙为具体版本号（如 '0.9.5'）时，
+    // 与 '0.0.0-dev' 的字面量比较会被 TS2367 误判为恒真。
+    const baked = String(BUILD_VERSION);
+    if (baked && baked !== '0.0.0-dev') return baked;
     const file = this.versionFile();
     if (!existsSync(file)) {
       try {

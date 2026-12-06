@@ -39,6 +39,14 @@ export interface RecordInput {
   clientIpGeo?: string | null;
   upstreamIp?: string | null;
   upstreamPort?: number | null;
+  /** 本机监听 IP（v0.9.5 链路卡；req.socket.localAddress） */
+  listenIp?: string | null;
+  /** 本机监听端口（v0.9.5 链路卡；req.socket.localPort） */
+  listenPort?: number | null;
+  /** 本机实际出口 IP（v0.9.5 链路卡；进程级缓存探测，null 不落列） */
+  egressIp?: string | null;
+  /** 上游解析 IP 归属文本（v0.9.5 链路卡；缺省由 record 内 lookupGeo(upstreamIp) 填充） */
+  upstreamIpGeo?: string | null;
   httpVersion?: string | null;
   tlsVersion?: string | null;
   timingDnsMs?: number | null;
@@ -454,6 +462,19 @@ export class TrafficService implements OnModuleInit {
       const clientIpGeo = geo
         ? `${geo.country}${geo.region ? ' ' + geo.region : ''}${geo.city ? ' ' + geo.city : ''}`.trim()
         : (input.clientIpGeo ?? '');
+      // v0.9.5 链路卡：上游解析 IP 归属（修复源站卡错填域名）；同样 24h 缓存，失败静默
+      const upGeo =
+        process.env.IP_GEO_ENABLED === '0' || !input.upstreamIp
+          ? null
+          : await lookupGeo(input.upstreamIp).catch(() => null);
+      const upstreamIpGeo = (input.upstreamIpGeo ?? '').trim()
+        || (upGeo ? `${upGeo.country}${upGeo.region ? ' ' + upGeo.region : ''}${upGeo.city ? ' ' + upGeo.city : ''}`.trim() : '');
+      // v0.9.5 链路卡：出口 IP 归属（egressIp 为本机公网 IP，geo 同样命中缓存）
+      let egressIpGeo = '';
+      if (input.egressIp) {
+        const eg = process.env.IP_GEO_ENABLED === '0' ? null : await lookupGeo(input.egressIp).catch(() => null);
+        egressIpGeo = eg ? `${eg.country}${eg.region ? ' ' + eg.region : ''}${eg.city ? ' ' + eg.city : ''}`.trim() : '';
+      }
       // 打码开关（F10.10）：调用方显式传入优先；未传时读 AppConfig（热生效）。
       // 关=仅放宽请求/响应体，headers 无条件打码（隐私头打码永不放松）。
       let maskBody = input.maskBody;
@@ -507,6 +528,11 @@ export class TrafficService implements OnModuleInit {
           clientIpGeo,
           upstreamIp: input.upstreamIp ?? null,
           upstreamPort: input.upstreamPort ?? null,
+          listenIp: input.listenIp ?? null,
+          listenPort: input.listenPort ?? null,
+          egressIp: input.egressIp ?? null,
+          egressIpGeo,
+          upstreamIpGeo,
           httpVersion: input.httpVersion ?? null,
           tlsVersion: input.tlsVersion ?? null,
           timingDnsMs: input.timingDnsMs ?? null,
