@@ -7,7 +7,7 @@
 import { computed, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import PageHeader from '../components/PageHeader.vue';
-import { clearTrafficResponses, countTrafficToClear } from '../api';
+import { clearAllStats, clearTrafficResponses, countTrafficToClear } from '../api';
 import { t } from '../i18n';
 import type { ClearTrafficInput } from '../types';
 
@@ -95,6 +95,58 @@ async function clear(): Promise<void> {
     clearing.value = false;
   }
 }
+
+/* ---------------- 清空全部统计（quickfix）：运行时表必清，敏感清单/审计/标记可选 ---------------- */
+const clearBannedIps = ref(false);
+const clearBannedDevices = ref(false);
+const clearAuditLogs = ref(false);
+const clearCrawlerMarks = ref(false);
+const clearingAll = ref(false);
+
+const CLEAR_WORD = '清空';
+
+async function clearEverything(): Promise<void> {
+  // 第一次确认：列明范围
+  try {
+    await ElMessageBox.confirm(
+      t('stats.clearAllConfirm'),
+      t('stats.clearAllTitle'),
+      { type: 'warning', confirmButtonText: t('stats.clearAllBtn'), cancelButtonText: t('common.cancel') },
+    );
+  } catch {
+    return;
+  }
+  // 第二次确认：输入「清空」防误触
+  let word = '';
+  try {
+    word = await ElMessageBox.prompt(t('stats.clearAllPrompt', { word: CLEAR_WORD }), t('stats.clearAllTitle'), {
+      type: 'error',
+      confirmButtonText: t('stats.clearAllBtn'),
+      cancelButtonText: t('common.cancel'),
+      inputPattern: new RegExp(`^${CLEAR_WORD}$`),
+      inputErrorMessage: t('stats.clearAllPromptErr', { word: CLEAR_WORD }),
+    }).then((r) => String(r.value ?? ''));
+  } catch {
+    return;
+  }
+  if (word !== CLEAR_WORD) return;
+  clearingAll.value = true;
+  try {
+    const detail = await clearAllStats({
+      bannedIps: clearBannedIps.value,
+      bannedDevices: clearBannedDevices.value,
+      auditLogs: clearAuditLogs.value,
+      crawlerMarks: clearCrawlerMarks.value,
+    });
+    const keys = Object.keys(detail);
+    ElMessage.success(t('stats.clearAllDone', { detail: keys.map((k) => `${k}=${detail[k]}`).join(', ') }));
+    impact.value = null;
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  } finally {
+    clearingAll.value = false;
+  }
+}
 </script>
 
 <template>
@@ -152,6 +204,26 @@ async function clear(): Promise<void> {
       <div class="actions">
         <button class="btn btn--danger" :disabled="impact === null || clearing" @click="clear">
           {{ t('stats.confirmBtn') }}
+        </button>
+      </div>
+    </div>
+
+    <!-- 清空全部统计（quickfix） -->
+    <div class="card panel danger-panel">
+      <h2 class="panel-title">{{ t('stats.clearAllTitle') }}</h2>
+      <p class="hint">{{ t('stats.clearAllDesc') }}</p>
+
+      <div class="opts">
+        <label class="opt"><input v-model="clearBannedIps" type="checkbox" /><span>{{ t('stats.clearOptBannedIps') }}</span></label>
+        <label class="opt"><input v-model="clearBannedDevices" type="checkbox" /><span>{{ t('stats.clearOptBannedDevices') }}</span></label>
+        <label class="opt"><input v-model="clearAuditLogs" type="checkbox" /><span>{{ t('stats.clearOptAuditLogs') }}</span></label>
+        <label class="opt"><input v-model="clearCrawlerMarks" type="checkbox" /><span>{{ t('stats.clearOptCrawlerMarks') }}</span></label>
+      </div>
+      <p class="hint">{{ t('stats.clearAllAlways') }}</p>
+
+      <div class="actions">
+        <button class="btn btn--danger" :disabled="clearingAll" @click="clearEverything">
+          {{ t('stats.clearAllBtn') }}
         </button>
       </div>
     </div>
@@ -268,6 +340,32 @@ async function clear(): Promise<void> {
 }
 @media (max-width: 560px) {
   .modes {
+    grid-template-columns: 1fr;
+  }
+}
+.danger-panel {
+  border-color: color-mix(in srgb, var(--danger, #d9534f) 35%, var(--line));
+  margin-top: 16px;
+}
+.opts {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: 14px;
+}
+.opt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.opt input {
+  accent-color: var(--danger, #d9534f);
+}
+@media (max-width: 560px) {
+  .opts {
     grid-template-columns: 1fr;
   }
 }

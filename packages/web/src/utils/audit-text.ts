@@ -30,6 +30,8 @@ const ACTION_KEYS: Readonly<Record<string, string>> = {
   'traffic.rawDownloadToken': 'auditText.rawDownloadToken',
   'traffic.exportResponses': 'auditText.exportResponses',
   'traffic.clear': 'auditText.trafficClear',
+  // ---- 清空全部统计（quickfix） ----
+  'stats.clearAll': 'auditText.statsClearAll',
   // ---- 规则 / 规则组 ----
   'rule.reorder': 'auditText.ruleReorder',
   'ruleGroup.reorder': 'auditText.ruleGroupReorder',

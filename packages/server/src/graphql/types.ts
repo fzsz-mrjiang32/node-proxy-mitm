@@ -397,6 +397,21 @@ export class ClearResultModel {
   @Field() mode!: string;
 }
 
+/** 清空全部统计入参（quickfix）：默认只清运行时/统计数据，可选项默认 false */
+@InputType('ClearAllStatsInput')
+export class ClearAllStatsInput {
+  @Field(() => Boolean, { nullable: true }) bannedIps?: boolean;
+  @Field(() => Boolean, { nullable: true }) bannedDevices?: boolean;
+  @Field(() => Boolean, { nullable: true }) auditLogs?: boolean;
+  @Field(() => Boolean, { nullable: true }) crawlerMarks?: boolean;
+}
+
+/** 清空全部统计结果：各表删除行数明细（key=表语义名） */
+@ObjectType('ClearAllStatsResult')
+export class ClearAllStatsResultModel {
+  @Field() detail!: string;
+}
+
 @ObjectType('KickResult')
 export class KickResultModel {
   @Field(() => ID) id!: string;

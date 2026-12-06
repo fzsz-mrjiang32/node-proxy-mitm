@@ -17,7 +17,7 @@ import { t } from '../i18n';
 import { shortCt } from '../utils/traffic-display';
 import type { TrafficRow } from '../types';
 
-const props = defineProps<{ modelValue: boolean; row: TrafficRow | null }>();
+const props = defineProps<{ modelValue: boolean; row: TrafficRow | null; side?: 'req' | 'resp' }>();
 const emit = defineEmits<{ 'update:modelValue': [boolean] }>();
 
 const open = computed({
@@ -37,6 +37,8 @@ const imageSrc = ref('');
 const rawText = ref('');
 const truncated = ref(false);
 const totalSize = ref(0);
+/** 请求侧空体（GET 请求通常没有请求体） */
+const reqEmpty = ref(false);
 
 /** 内容类型 → 展示分支：图片 / 文本 / 二进制(hex) */
 function classify(ct: string): 'image' | 'text' | 'binary' {
@@ -65,12 +67,22 @@ async function load(): Promise<void> {
   rawText.value = '';
   truncated.value = false;
   totalSize.value = 0;
+  reqEmpty.value = false;
   contentType.value = '';
   try {
     void markRawViewed(row.id);
-    const { blob, contentType: ct } = await downloadRaw(row.id);
+    const side = props.side === 'req' ? 'req' : 'resp';
+    const { blob, contentType: ct } = await downloadRaw(row.id, side);
     contentType.value = ct;
     totalSize.value = blob.size;
+    // 请求侧空体（GET 请求通常没有请求体）：直接给出说明，不再走分类渲染
+    if (side === 'req' && blob.size === 0) {
+      isText.value = true;
+      rawText.value = '';
+      reqEmpty.value = true;
+      loading.value = false;
+      return;
+    }
     const kind = classify(ct);
     isImage.value = kind === 'image';
     isText.value = kind === 'text';
@@ -122,7 +134,8 @@ async function doDownload(): Promise<void> {
   if (!row?.id) return;
   downloading.value = true;
   try {
-    const { blob, filename } = await downloadRaw(row.id);
+    const side = props.side === 'req' ? 'req' : 'resp';
+    const { blob, filename } = await downloadRaw(row.id, side);
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -142,7 +155,8 @@ async function copyShortLink(): Promise<void> {
   if (!row?.id) return;
   linkBusy.value = true;
   try {
-    const url = await rawDownloadUrl(row.id);
+    const side = props.side === 'req' ? 'req' : 'resp';
+    const url = await rawDownloadUrl(row.id, side);
     await copyText(url);
     ElMessage.success(t('raw.linkCopied'));
   } catch (e) {
@@ -175,8 +189,10 @@ async function copyShortLink(): Promise<void> {
       <div v-else-if="error" class="mono muted loading">{{ error }}</div>
 
       <template v-else>
+        <!-- 请求侧空体：GET 请求没有请求体，给出明确说明 -->
+        <div v-if="reqEmpty" class="mono muted loading">{{ t('raw.reqEmpty') }}</div>
         <!-- 图片：直接预览 -->
-        <div v-if="isImage" class="img-wrap">
+        <div v-else-if="isImage" class="img-wrap">
           <img v-if="imageSrc" :src="imageSrc" :alt="t('raw.title')" />
           <div v-else class="mono muted">{{ t('raw.noPreview') }}</div>
         </div>

@@ -3,6 +3,7 @@ import { UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
 import type { TrafficLog } from '@prisma/client';
 import { TrafficService, type TrafficFilter } from '../traffic/traffic.service';
+import { RuleStatsService } from '../rules/rule-stats.service';
 import { CrawlerService, type CrawlerContext, type CrawlerEvaluation } from '../traffic/crawler.service';
 import { DeviceIdentityService } from '../traffic/device-identity.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -12,6 +13,8 @@ import { lookupGeo } from '../common/ip-geo';
 import { auditMeta } from '../common/audit-context';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import {
+  ClearAllStatsInput,
+  ClearAllStatsResultModel,
   ClearResultModel,
   ClearTrafficInput,
   DeviceIdentityModel,
@@ -123,6 +126,7 @@ export class TrafficResolver {
     private readonly deviceIdentityService: DeviceIdentityService,
     private readonly rawToken: RawDownloadTokenService,
     private readonly deviceLookup: DeviceLookupService,
+    private readonly ruleStats: RuleStatsService,
   ) {}
 
   /** 命中规则名：按 id 解析，规则已删除时回落为 id 本身 */
@@ -336,6 +340,30 @@ export class TrafficResolver {
       },
     });
     return result;
+  }
+
+  /** 清空全部统计数据（quickfix）：运行时表必清，敏感清单/审计/标记按可选开关；审计 stats.clearAll */
+  @Mutation(() => ClearAllStatsResultModel)
+  async clearAllStats(
+    @Args('input', { type: () => ClearAllStatsInput }) input: ClearAllStatsInput,
+    @Context() ctx?: ResolverContext,
+  ): Promise<ClearAllStatsResultModel> {
+    const options = {
+      bannedIps: input.bannedIps === true,
+      bannedDevices: input.bannedDevices === true,
+      auditLogs: input.auditLogs === true,
+      crawlerMarks: input.crawlerMarks === true,
+    };
+    // 先丢弃内存增量（不落库），再清表 + 归零计数，避免 flush 把旧增量写回
+    const droppedRules = this.ruleStats.resetAll();
+    const detail = await this.trafficService.clearAllStats(options);
+    detail.ruleStatsMemoryDropped = droppedRules;
+    await this.audit.record({
+      action: 'stats.clearAll',
+      ...auditMeta(ctx),
+      detail: { ...detail, options },
+    });
+    return { detail: JSON.stringify(detail) };
   }
 
   /** 按筛选条件导出响应 JSON（敏感头 <redacted> 占位），审计 traffic.exportResponses */

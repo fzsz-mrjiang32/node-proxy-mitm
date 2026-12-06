@@ -69,6 +69,13 @@ const hostHtmlOpen = ref(false);
 const activeTab = ref<'overview' | 'client' | 'origin'>('overview');
 /** F10.28 原文查看弹窗 */
 const rawOpen = ref(false);
+/** 原文查看/下载侧向：req=请求体 resp=响应体（quickfix） */
+const rawSide = ref<'req' | 'resp'>('resp');
+
+function openRaw(key: BlockKey): void {
+  rawSide.value = key === 'reqBody' ? 'req' : 'resp';
+  rawOpen.value = true;
+}
 
 const router = useRouter();
 
@@ -273,12 +280,13 @@ const replayDraft = computed(() => ({
   body: drafts.client.reqBody,
 }));
 
-function downloadRaw(): void {
+function downloadRaw(key?: BlockKey): void {
   if (!props.row) return;
+  const side: 'req' | 'resp' = (key ?? rawSide.value) === 'req' ? 'req' : 'resp';
   // F10.28：裸 URL 直下废除——改为前端认证通道 Blob 直下
   void (async () => {
     try {
-      const { blob, filename } = await fetchRawBlob(props.row!.id);
+      const { blob, filename } = await fetchRawBlob(props.row!.id, side);
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -342,7 +350,22 @@ function pairsFor(hop: HopKey, key: BlockKey): HeaderPair[] {
 }
 
 function blockSize(key: BlockKey): string {
-  return sizeText(key === 'reqHeaders' || key === 'reqBody' ? props.row?.reqSize : props.row?.respSize);
+  const row = props.row;
+  if (!row) return sizeText(null);
+  // 头大小 = 原始头块字节近似（"k: v\r\n" 逐行累加，未存储故本地计算）
+  if (key === 'reqHeaders') return sizeText(headerBytes(reqHeaders.value));
+  if (key === 'respHeaders') return sizeText(headerBytes(respHeaders.value));
+  if (key === 'reqBody') return sizeText(row.reqSize ?? byteLen(row.reqBody));
+  return sizeText(row.respSize);
+}
+
+/** 头块字节近似：每行 "k: v\r\n" */
+function headerBytes(pairs: { key: string; value: string }[]): number {
+  return pairs.reduce((n, p) => n + p.key.length + 2 + p.value.length + 2, 0);
+}
+
+function byteLen(s: string | null | undefined): number {
+  return s ? new TextEncoder().encode(s).length : 0;
 }
 
 function blockContentType(key: BlockKey): string {
@@ -541,8 +564,8 @@ const upstreamHost = computed(() => {
               <div class="mono muted edit-hint">{{ t('detail.editHint') }}</div>
               <div class="body-actions">
                 <button class="btn btn--sm" type="button" @click="openReplayDraft">{{ t('detail.useDraftReplay') }}</button>
-                <button class="btn btn--sm" type="button" @click="rawOpen = true">{{ t('raw.view') }}</button>
-                <button class="btn btn--sm" type="button" @click="downloadRaw">{{ t('raw.download') }}</button>
+                <button class="btn btn--sm" type="button" @click="openRaw(block.key)">{{ t('raw.view') }}</button>
+                <button class="btn btn--sm" type="button" @click="downloadRaw(block.key)">{{ t('raw.download') }}</button>
               </div>
             </template>
           </div>
@@ -582,7 +605,7 @@ const upstreamHost = computed(() => {
     </div>
 
     <ReplayPanel v-model="replayOpen" :row="row" :draft="replayDraft" />
-    <RawBodyViewer v-model="rawOpen" :row="row" />
+    <RawBodyViewer v-model="rawOpen" :row="row" :side="rawSide" />
     <HostHtmlDialog v-model="hostHtmlOpen" />
 
     <!-- 请求对比：当前请求 vs 同路径历史（复用 trafficNear） -->

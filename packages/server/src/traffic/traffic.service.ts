@@ -612,8 +612,19 @@ export class TrafficService implements OnModuleInit {
     return rows.map((r) => r.userName).filter((n): n is string => typeof n === 'string' && n.length > 0);
   }
 
-  async rawBody(id: string): Promise<{ buf: Buffer; contentType: string; binary: boolean; filename: string }> {
+  /** side=req 返回原始请求体（GET 通常为空），side=resp（默认）返回原始响应体 */
+  async rawBody(id: string, side: 'req' | 'resp' = 'resp'): Promise<{ buf: Buffer; contentType: string; binary: boolean; filename: string }> {
     const row = await this.findById(id);
+    if (side === 'req') {
+      const reqText = row.reqBody ?? '';
+      const buf = Buffer.from(reqText, 'utf8');
+      return {
+        buf,
+        contentType: row.reqContentType ?? 'text/plain; charset=utf-8',
+        binary: false,
+        filename: `traffic-req-${row.id}.txt`,
+      };
+    }
     const binary = row.bodyIsBinary;
     const buf = decodeStoredBody(row.respBody, binary);
     const ext = binary ? 'bin' : 'txt';
@@ -761,6 +772,31 @@ export class TrafficService implements OnModuleInit {
     const result = await this.prisma.trafficLog.deleteMany({ where });
     await this.reclaimDisk(result.count);
     return { count: result.count, mode };
+  }
+
+  /**
+   * 清空全部统计数据（stats.clearAll quickfix）：逐表 deleteMany 并返回行数明细。
+   * 白名单表才允许清；Rule/RuleGroup/Site/AppConfig 等配置数据绝不动。
+   * 规则匹配/执行计数归零 + 内存增量丢弃由 resolver 协同 RuleStatsService.resetAll()。
+   */
+  async clearAllStats(options: { bannedIps: boolean; bannedDevices: boolean; auditLogs: boolean; crawlerMarks: boolean }): Promise<Record<string, number>> {
+    const detail: Record<string, number> = {};
+    // 固定清空的运行时/统计表
+    detail.sessions = await this.prisma.session.deleteMany().then((r) => r.count);
+    detail.trafficLogs = await this.prisma.trafficLog.deleteMany().then((r) => r.count);
+    await this.reclaimDisk(detail.trafficLogs);
+    detail.deviceIdentities = await this.prisma.deviceIdentity.deleteMany().then((r) => r.count);
+    detail.ipMeta = await this.prisma.ipMeta.deleteMany().then((r) => r.count);
+    detail.authAttempts = await this.prisma.authAttempt.deleteMany().then((r) => r.count);
+    // 可选（默认不清）：封禁名单 / 审计留痕 / 爬虫路径标记
+    if (options.bannedIps) detail.bannedIps = await this.prisma.bannedIp.deleteMany().then((r) => r.count);
+    if (options.bannedDevices) detail.bannedDevices = await this.prisma.bannedDevice.deleteMany().then((r) => r.count);
+    if (options.auditLogs) detail.auditLogs = await this.prisma.auditLog.deleteMany().then((r) => r.count);
+    if (options.crawlerMarks) detail.crawlerPathMarks = await this.prisma.crawlerPathMark.deleteMany().then((r) => r.count);
+    // 规则匹配/执行双口径计数归零
+    const rules = await this.prisma.rule.updateMany({ data: { matchCount: 0, execCount: 0, lastMatchAt: null } });
+    detail.ruleCountersReset = rules.count;
+    return detail;
   }
 
   /**

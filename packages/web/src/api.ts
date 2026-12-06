@@ -1107,8 +1107,8 @@ export async function markRawViewed(id: string): Promise<void> {
 }
 
 /** 原文 Blob 直下（携带控制台凭据；文本/小文件首选，F10.28） */
-export async function downloadRaw(id: string): Promise<{ blob: Blob; filename: string; contentType: string }> {
-  const res = await authFetch(`/raw/${encodeURIComponent(id)}`);
+export async function downloadRaw(id: string, side: 'req' | 'resp' = 'resp'): Promise<{ blob: Blob; filename: string; contentType: string }> {
+  const res = await authFetch(`/raw/${encodeURIComponent(id)}?side=${side}`);
   if (!res.ok) throw new ApiError(`HTTP ${res.status}`, res.status);
   const disposition = res.headers.get('content-disposition') ?? '';
   const m = /filename="([^"]+)"/.exec(disposition);
@@ -1120,9 +1120,22 @@ export async function downloadRaw(id: string): Promise<{ blob: Blob; filename: s
 }
 
 /** 生成一次性下载短链（供「复制链接」；60s 有效、单次使用，裸 URL 已废除） */
-export async function rawDownloadUrl(id: string): Promise<string> {
+export async function rawDownloadUrl(id: string, side: 'req' | 'resp' = 'resp'): Promise<string> {
   const token = await createRawDownloadToken(id);
-  return `${location.origin}${withBase(`/raw/${encodeURIComponent(id)}?token=${encodeURIComponent(token)}`)}`;
+  return `${location.origin}${withBase(`/raw/${encodeURIComponent(id)}?side=${side}&token=${encodeURIComponent(token)}`)}`;
+}
+
+/** 清空全部统计数据（quickfix）：运行时表必清，可选项见 ClearAllStatsInput */
+export async function clearAllStats(options: { bannedIps?: boolean; bannedDevices?: boolean; auditLogs?: boolean; crawlerMarks?: boolean }): Promise<Record<string, number | string>> {
+  const data = await gql<{ clearAllStats: { detail: string } }>(
+    `mutation ClearAllStats($input: ClearAllStatsInput!) { clearAllStats(input: $input) { detail } }`,
+    { input: options },
+  );
+  try {
+    return JSON.parse(data.clearAllStats.detail) as Record<string, number | string>;
+  } catch {
+    return { detail: data.clearAllStats.detail };
+  }
 }
 
 /** deviceId 反查绑定用户（仅 query 类接口，严禁登录；F10.27/F12.3 协议分发） */

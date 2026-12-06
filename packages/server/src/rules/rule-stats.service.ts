@@ -126,4 +126,14 @@ export class RuleStatsService implements OnApplicationBootstrap, OnModuleDestroy
     }
     await this.flush().catch(() => undefined);
   }
+
+  /**
+   * 清空全部统计（stats.clearAll）：丢弃内存增量（不落库），由调用方负责把
+   * Rule 表 matchCount/execCount/lastMatchAt 归零。返回被丢弃的规则数。
+   */
+  resetAll(): number {
+    const n = this.deltas.size;
+    this.deltas.clear();
+    return n;
+  }
 }
