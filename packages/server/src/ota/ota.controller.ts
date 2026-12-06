@@ -214,12 +214,25 @@ export class OtaController {
       stdio: 'ignore',
       env: { ...process.env, OTA_PROJECT_SHA256: projectSha, OTA_EXPECTED_VERSION: manifest.version },
     });
+    // spawn 失败（如 bash 缺失/权限问题）不再静默：记录到应用日志便于排障
+    child.on('error', (err) => {
+      this.logger.error(`OTA 包装脚本拉起失败: ${String(err)}`);
+    });
     child.unref();
 
-    // 清理旧产物（保留最近 3 个）
+    // 清理旧产物（保留最近 3 个）。
+    // ⚠️ 竞态修复：必须排除本次的 script/wrapper（'run-' 字典序排在 'update-' 之前，
+    // 旧实现会把它当"最旧"unlink，导致 bash 尚未读完脚本文件即被删除 → OTA 静默失败）；
+    // 同时只清理 1 小时前的文件，杜绝误删刚落盘的产物。
+    const ONE_HOUR_MS = 60 * 60 * 1000;
     try {
+      const now = Date.now();
       const old = readdirSync(otaDir)
         .filter((f) => /^(update|run)-\d+\.sh$/.test(f))
+        .filter((f) => {
+          const ts = Number(f.replace(/^(update|run)-/, '').replace(/\.sh$/, ''));
+          return Number.isFinite(ts) && now - ts > ONE_HOUR_MS && ts !== stamp;
+        })
         .sort()
         .slice(0, -3);
       for (const f of old) unlinkSync(path.join(otaDir, f));
