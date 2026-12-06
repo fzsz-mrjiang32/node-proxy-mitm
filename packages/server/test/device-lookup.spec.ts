@@ -16,6 +16,8 @@ const BASE_CFG = {
   deviceLookupEnabled: true,
   deviceLookupUrl: 'https://ygk-out.example.com/api/query',
   deviceLookupParamTemplate: 'deviceId={deviceId}',
+  // F12.3 协议分发：本 spec 专测既有 generic 模板逻辑；ygk 协议真对接见 ygk-lookup.spec.ts
+  deviceLookupProtocol: 'generic',
   deviceLookupUserFields: '',
 };
 

@@ -1016,7 +1016,6 @@ export default {
     empty: 'No traffic in this range',
     total: '{n} IPs',
     hint: 'Bans take effect immediately (enable the security.ipban plugin); "bound" IPs carried an identifiable account before.',
-    accountKeyTip: 'accountKey: {key}',
     boundTag: 'Bound',
     local: 'Local',
     localBanBlocked: 'This IP belongs to the machine accessing the console; banning it would lock you out',
@@ -1440,7 +1439,7 @@ export default {
     trustedHint: 'Comma-separated IPs or CIDRs; exempted from WAF black/whitelist together with admin session IPs and local addresses.',
     trustedPh: '192.168.1.10, 10.0.0.0/8',
   },
-  // T07.6: device user lookup by deviceId (F10.27, query only, no login)
+  // T07.6: device user lookup by deviceId (F10.27, query only, no login; F12.3 protocol dispatch)
   deviceLookup: {
     title: 'deviceId lookup',
     placeholder: 'Enter a deviceId to look up bound users',
@@ -1452,6 +1451,10 @@ export default {
     noUsers: 'API succeeded but no bound users found',
     writeIn: 'Write in ({n} users)',
     writeDone: 'Wrote {n} bound users',
+    delete: 'Delete record',
+    deleteConfirm: 'Delete the device identity record for deviceId {id}? This removes its bound users and IP history and cannot be undone.',
+    deleteDone: 'Device identity record deleted',
+    deleteMissing: 'No device identity record found for this deviceId',
   },
   // T07.6: raw body view & download (F10.28)
   raw: {

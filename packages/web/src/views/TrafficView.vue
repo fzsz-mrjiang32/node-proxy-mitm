@@ -9,6 +9,7 @@ import { banIp, fetchTrafficPage, fetchTrafficUserOptions, gql, unbanIp } from '
 import { t } from '../i18n';
 import { useIsMobile } from '../composables/useMedia';
 import { formatMs, formatTime } from '../utils/time';
+import { truncateIdentity } from '../utils/identity-display';
 import { sizeText } from '../utils/traffic-display';
 import { parseRuleTrace } from '../utils/rule-trace';
 import type { TrafficFilter, TrafficRow } from '../types';
@@ -215,6 +216,11 @@ function deviceChips(row: TrafficRow): string[] {
 function applyDeviceChip(id: string): void {
   filters.deviceId = id;
   void load(true);
+}
+
+/** F12.1/F12.2：用户列渲染过滤（存量加密串长串不展示）+ 超长截断 */
+function displayUserName(row: TrafficRow): string {
+  return truncateIdentity(row.userName);
 }
 
 const isMobile = useIsMobile();
@@ -683,7 +689,8 @@ onUnmounted(() => {
         </el-table-column>
         <el-table-column :label="t('traffic.user')" min-width="88">
           <template #default="{ row }">
-            <span :class="{ muted: !row.userName }">{{ row.userName || t('common.none') }}</span>
+            <!-- F12.1：渲染过滤——存量加密串长串不展示 -->
+            <span :class="{ muted: !displayUserName(row) }">{{ displayUserName(row) || t('common.none') }}</span>
             <button
               v-for="id in deviceChips(row)"
               :key="id"

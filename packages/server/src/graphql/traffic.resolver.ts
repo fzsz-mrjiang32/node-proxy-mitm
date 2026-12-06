@@ -421,7 +421,12 @@ export class TrafficResolver {
   ): Promise<DeviceIdentityModel | null> {
     const result = await this.deviceLookup.bindUsers(
       deviceId,
-      users.map((u) => ({ userName: u.userName ?? null, accountKey: u.accountKey ?? null })),
+      users.map((u) => ({
+        userName: u.userName ?? null,
+        accountKey: u.accountKey ?? null,
+        name: u.name ?? null,
+        organName: u.organName ?? null,
+      })),
     );
     await this.audit.record({
       action: 'device.bindUsers',
@@ -442,5 +447,24 @@ export class TrafficResolver {
       users: toJsonText(row.users),
       lastGeo: row.lastGeo,
     };
+  }
+
+  /**
+   * 删除设备身份行（F12.4）：删 DeviceIdentity 行 + 审计 device.delete。
+   * 不存在返回 false（审计仍记录 ok:false）；失败上抛由 GraphQL 错误通道处理。
+   */
+  @Mutation(() => Boolean)
+  async deleteDeviceIdentity(
+    @Args('deviceId', { type: () => String }) deviceId: string,
+    @Context() ctx?: ResolverContext,
+  ): Promise<boolean> {
+    const ok = await this.deviceIdentityService.remove(deviceId);
+    await this.audit.record({
+      action: 'device.delete',
+      ...auditMeta(ctx),
+      target: deviceId,
+      detail: { deviceId, ok },
+    });
+    return ok;
   }
 }

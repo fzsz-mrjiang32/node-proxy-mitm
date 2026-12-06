@@ -3,10 +3,11 @@ import { computed, onMounted, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Refresh, Search } from '@element-plus/icons-vue';
 import PageHeader from '../components/PageHeader.vue';
-import { banIp, banIps, gqlBatch, lookupDeviceUsers, bindDeviceIdentityUsers, tagIps, unbanIp, unbanIps, whitelistIps } from '../api';
+import { banIp, banIps, deleteDeviceIdentity, gqlBatch, lookupDeviceUsers, bindDeviceIdentityUsers, tagIps, unbanIp, unbanIps, whitelistIps } from '../api';
 import { t } from '../i18n';
 import { useMediaQuery } from '../composables/useMedia';
 import { formatRelative, formatTime } from '../utils/time';
+import { truncateIdentity } from '../utils/identity-display';
 import type { DeviceLookupResult, IpIdentityRange, IpIdentityRow } from '../types';
 
 /** 表格在 <768px 时退化为卡片列表（比 900px 的侧栏断点更窄，平板仍用表格） */
@@ -98,6 +99,24 @@ function isLocal(ip: string): boolean {
 
 function isBound(row: IpIdentityRow): boolean {
   return Boolean(row.userName) || Boolean(row.accountKey);
+}
+
+/**
+ * F12.2：UID（accountKey）为主键——渲染过滤（存量加密串不展示）+ 超长截断。
+ * 存量条目 accountKey 可能是 userName（旧口径，不回写），此时回退展示该值。
+ */
+function uidOf(row: IpIdentityRow): string {
+  return truncateIdentity(row.accountKey) || truncateIdentity(row.userName) || '';
+}
+
+/** F12.2：userName 副行（同样过渲染过滤） */
+function nameOf(row: IpIdentityRow): string {
+  return truncateIdentity(row.userName) || '';
+}
+
+/** F12.2：绑定用户单项的主键文本（UID 优先，渲染过滤同上） */
+function userPrimary(u: { userName?: string | null; accountKey?: string | null }): string {
+  return truncateIdentity(u.accountKey) || truncateIdentity(u.userName) || '';
 }
 
 /**
@@ -326,6 +345,43 @@ async function writeLookupUsers(): Promise<void> {
   }
 }
 
+/* ---------------------------- F12.4：删除设备身份记录 ---------------------------- */
+const deletingIdentity = ref(false);
+
+/** 删除 deviceId 对应的 DeviceIdentity 行（二次确认），成功后刷新列表 */
+async function deleteIdentityRecord(): Promise<void> {
+  const id = lookupDeviceId.value.trim();
+  if (!id) {
+    ElMessage.warning(t('deviceLookup.inputRequired'));
+    return;
+  }
+  try {
+    await ElMessageBox.confirm(t('deviceLookup.deleteConfirm', { id }), t('deviceLookup.delete'), {
+      type: 'warning',
+      confirmButtonText: t('deviceLookup.delete'),
+      cancelButtonText: t('common.cancel'),
+    });
+  } catch {
+    return;
+  }
+  deletingIdentity.value = true;
+  try {
+    const ok = await deleteDeviceIdentity(id);
+    if (ok) {
+      ElMessage.success(t('deviceLookup.deleteDone'));
+      lookupResult.value = null;
+      lookupDeviceId.value = '';
+      await load();
+    } else {
+      ElMessage.warning(t('deviceLookup.deleteMissing'));
+    }
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  } finally {
+    deletingIdentity.value = false;
+  }
+}
+
 onMounted(load);
 </script>
 
@@ -418,11 +474,23 @@ onMounted(load);
           <el-icon v-if="!lookupBusy" :size="13" class="btn-ico"><Search /></el-icon>
           {{ t('deviceLookup.query') }}
         </el-button>
+        <!-- F12.4：删除该 deviceId 的设备身份记录（二次确认） -->
+        <el-button
+          type="danger"
+          plain
+          :loading="deletingIdentity"
+          :disabled="!deviceLookupEnabled || !lookupDeviceId.trim()"
+          @click="deleteIdentityRecord"
+        >
+          {{ t('deviceLookup.delete') }}
+        </el-button>
       </div>
       <div v-if="lookupResult" class="lookup-result">
         <template v-if="lookupResult.ok && lookupResult.users.length > 0">
-          <span v-for="(u, i) in lookupResult.users" :key="userKey(u, i)" class="chip-chip mono">
-            {{ u.userName || u.accountKey }}
+          <!-- F12.2：UID 为主（mono 置顶），userName/name 为副行 -->
+          <span v-for="(u, i) in lookupResult.users" :key="userKey(u, i)" class="chip-chip">
+            <span class="chip-uid mono">{{ u.accountKey || u.userName }}</span>
+            <span v-if="u.userName && u.accountKey" class="chip-name">{{ u.userName }}</span>
           </span>
           <span class="grow"></span>
           <el-button type="success" :loading="lookupWriting" @click="writeLookupUsers">
@@ -476,7 +544,11 @@ onMounted(load);
           <span v-if="row.tag" class="tag-chip mono">{{ row.tag }}</span>
         </div>
         <div class="cr-identity">
-          <el-tag v-if="row.userName" type="success" size="small">{{ row.userName }}</el-tag>
+          <!-- F12.2：UID 为主键（mono 置顶），userName 为副行 -->
+          <template v-if="uidOf(row)">
+            <el-tag type="success" size="small" class="mono">{{ uidOf(row) }}</el-tag>
+            <span v-if="nameOf(row)" class="sub-name">{{ nameOf(row) }}</span>
+          </template>
           <!-- F10.9：同 IP 多用户绑定的其余用户 -->
           <el-tag
             v-for="u in extraUsers(row)"
@@ -484,9 +556,9 @@ onMounted(load);
             type="info"
             size="small"
             effect="plain"
-          >{{ u.userName || u.accountKey }}</el-tag>
-          <span v-if="!row.userName && !extraUsers(row).length" class="muted">{{ t('ipIdentity.unknown') }}</span>
-          <span v-if="row.accountKey" class="mono muted small">{{ row.accountKey }}</span>
+            class="mono"
+          >{{ userPrimary(u) }}</el-tag>
+          <span v-if="!uidOf(row) && !extraUsers(row).length" class="muted">{{ t('ipIdentity.unknown') }}</span>
         </div>
         <div class="cr-foot">
           <span class="muted small">{{ row.geo || t('common.none') }}</span>
@@ -550,34 +622,27 @@ onMounted(load);
           </template>
         </el-table-column>
 
-        <el-table-column :label="t('ipIdentity.identity')" min-width="170">
+        <el-table-column :label="t('ipIdentity.identity')" min-width="190">
           <template #default="{ row }">
-            <el-tooltip
-              v-if="row.userName"
-              :content="row.accountKey ? t('ipIdentity.accountKeyTip', { key: row.accountKey }) : t('ipIdentity.boundTag')"
-              placement="top"
-            >
-              <el-tag type="success" size="small">{{ row.userName }}</el-tag>
-            </el-tooltip>
+            <!-- F12.2：UID 为主键（mono 置顶），userName 为副行；渲染过滤防存量长串 -->
+            <div v-if="uidOf(row)" class="identity-cell">
+              <el-tooltip :content="row.accountKey || uidOf(row)" placement="top" :disabled="(row.accountKey ?? '').length <= 48">
+                <el-tag type="success" size="small" class="mono uid-tag">{{ uidOf(row) }}</el-tag>
+              </el-tooltip>
+              <span v-if="nameOf(row)" class="sub-name">{{ nameOf(row) }}</span>
+            </div>
             <!-- F10.9：同 IP 多用户绑定（userName 字段是最近绑定的那个，其余在此展示） -->
             <template v-if="extraUsers(row).length">
               <el-tooltip
                 v-for="u in extraUsers(row)"
                 :key="`d-${u.accountKey ?? ''}-${u.userName ?? ''}`"
-                :content="formatTime(u.lastSeen)"
+                :content="u.userName ? `${u.userName} · ${formatTime(u.lastSeen)}` : formatTime(u.lastSeen)"
                 placement="top"
               >
-                <el-tag type="info" size="small" effect="plain" class="table-tag">{{ u.userName || u.accountKey }}</el-tag>
+                <el-tag type="info" size="small" effect="plain" class="table-tag mono">{{ userPrimary(u) }}</el-tag>
               </el-tooltip>
             </template>
-            <el-tooltip
-              v-else-if="row.accountKey"
-              :content="t('ipIdentity.accountKeyTip', { key: row.accountKey })"
-              placement="top"
-            >
-              <span class="unknown-tag">{{ t('ipIdentity.unknown') }}</span>
-            </el-tooltip>
-            <span v-else class="unknown-tag">{{ t('ipIdentity.unknown') }}</span>
+            <span v-if="!uidOf(row) && !extraUsers(row).length" class="unknown-tag">{{ t('ipIdentity.unknown') }}</span>
             <el-tag v-if="row.whitelisted" type="warning" size="small" class="table-tag">
               {{ t('ipBatch.whitelisted') }}
             </el-tag>
@@ -749,12 +814,54 @@ onMounted(load);
   border-top: 1px dashed var(--line);
 }
 .chip-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
   padding: 3px 9px;
   border: 1px solid var(--line);
   border-radius: 999px;
   background: var(--field);
   font-size: 11.5px;
   color: var(--ink-2);
+}
+/* F12.2：UID 为主（mono），userName 为副行 */
+.chip-uid {
+  font-weight: 600;
+  color: var(--ink);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chip-name {
+  color: var(--muted);
+  font-size: 10.5px;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* F12.2：身份单元格 UID 主行 + userName 副行 */
+.identity-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.uid-tag {
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sub-name {
+  font-size: 10.5px;
+  color: var(--muted);
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .lookup-result .grow {
   flex: 1;

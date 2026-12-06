@@ -737,6 +737,8 @@ export interface ConfigModel {
   deviceLookupUrl: string;
   /** 参数模板：{deviceId} 占位符替换 */
   deviceLookupParamTemplate: string;
+  /** 反查协议（F12.3）：'ygk'=协议真对接（默认）；'generic'=既有模板逻辑 */
+  deviceLookupProtocol: string;
   /** 响应字段映射 JSON 文本 */
   deviceLookupUserFields: string;
   /** F11.3：文件管理上传单文件上限（字节；1MB–80MB，设置-安全 可调） */
@@ -780,12 +782,14 @@ export interface WafImportResult {
 export interface DeviceLookupResult {
   ok: boolean;
   message?: string | null;
-  users: Array<{ userName?: string | null; accountKey?: string | null }>;
+  users: Array<{ userName?: string | null; accountKey?: string | null; name?: string | null; organName?: string | null }>;
 }
 
 export interface DeviceUserInput {
   userName?: string | null;
   accountKey?: string | null;
+  name?: string | null;
+  organName?: string | null;
 }
 
 /** 配置差异预览中的单字段（敏感值只给类别，不泄露明文） */

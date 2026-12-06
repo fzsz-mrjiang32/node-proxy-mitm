@@ -14,6 +14,7 @@ import {
 import { t } from '../i18n';
 import { useIsMobile } from '../composables/useMedia';
 import { formatTime } from '../utils/time';
+import { safeIdentity, truncateIdentity } from '../utils/identity-display';
 import {
   geoText,
   languageOf,
@@ -359,9 +360,12 @@ const identity = computed(() => {
   const row = props.row;
   if (!row) return t('detail.noIdentity');
   const parts: string[] = [];
-  if (row.userName) parts.push(row.userName);
-  if (row.accountKey && row.accountKey !== row.deviceKey) parts.push(`uid ${row.accountKey}`);
-  if (row.deviceKey) parts.push(`${t('detail.device')} ${row.deviceKey}`);
+  // F12.2：UID（accountKey）为主键先展示；渲染过滤防存量加密串长串
+  const uid = safeIdentity(row.accountKey);
+  if (uid) parts.push(`uid ${truncateIdentity(uid, 64)}`);
+  const name = safeIdentity(row.userName);
+  if (name) parts.push(truncateIdentity(name, 64));
+  if (row.deviceKey) parts.push(`${t('detail.device')} ${truncateIdentity(row.deviceKey, 64)}`);
   if (row.tokenHash) parts.push(`token ${row.tokenHash.slice(0, 8)}`);
   return parts.length ? parts.join(' · ') : t('detail.noIdentity');
 });

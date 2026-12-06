@@ -13,6 +13,7 @@ import { t } from '../i18n';
 import { useIsMobile } from '../composables/useMedia';
 import { useQueryTab } from '../composables/useQueryTab';
 import { formatRelative, formatTime } from '../utils/time';
+import { truncateIdentity } from '../utils/identity-display';
 import type { BatchResult, ExportResult, KickResult, SessionRow, UserGroup } from '../types';
 
 const rows = ref<SessionRow[]>([]);
@@ -56,6 +57,11 @@ async function load(): Promise<void> {
 
 function account(row: SessionRow): string {
   return row.userName || row.accountKey || t('common.none');
+}
+
+/** F12.2：UID（accountKey）为主键——安全清洗 + 截断；userName 为副行展示 */
+function uidText(row: SessionRow): string {
+  return truncateIdentity(row.accountKey) || truncateIdentity(row.userName) || t('common.none');
 }
 
 function statusText(row: SessionRow): string {
@@ -387,8 +393,11 @@ onMounted(load);
         <el-table-column :label="t('sessions.account')" min-width="150">
           <template #default="{ row }">
             <div class="acc">
-              <span class="acc-name ellipsis">{{ account(row) }}</span>
-              <span v-if="row.userName && row.accountKey" class="mono muted acc-sub">{{ row.accountKey }}</span>
+              <!-- F12.2：UID 为主（mono 置顶），userName 为副行 -->
+              <el-tooltip :content="row.accountKey || ''" placement="top" :disabled="(row.accountKey ?? '').length <= 48">
+                <span class="acc-name mono ellipsis">{{ uidText(row) }}</span>
+              </el-tooltip>
+              <span v-if="row.userName && row.accountKey" class="acc-sub ellipsis">{{ row.userName }}</span>
             </div>
           </template>
         </el-table-column>
@@ -457,8 +466,15 @@ onMounted(load);
           <label class="s-check" @click.stop>
             <input type="checkbox" :checked="isRowSelected(row)" @change="toggleSelectRow(row)" />
           </label>
-          <span class="s-account ellipsis">{{ account(row) }}</span>
+          <!-- F12.2：UID 为主键（mono），userName 副行 -->
+          <el-tooltip :content="row.accountKey || ''" placement="top" :disabled="(row.accountKey ?? '').length <= 48">
+            <span class="s-account mono ellipsis">{{ uidText(row) }}</span>
+          </el-tooltip>
           <span class="pill" :class="statusClass(row)">{{ statusText(row) }}</span>
+        </div>
+        <div v-if="row.userName && row.accountKey" class="s-kv">
+          <span class="label">{{ t('credentials.userName') }}</span>
+          <span class="ellipsis">{{ row.userName }}</span>
         </div>
         <div class="s-kv">
           <span class="label">{{ t('sessions.deviceKey') }}</span>
@@ -539,6 +555,7 @@ onMounted(load);
 .acc-sub {
   font-size: 10.5px;
   margin-top: 2px;
+  color: var(--muted);
 }
 .key-btn {
   max-width: 100%;

@@ -51,6 +51,7 @@ function toConfigModel(c: AppConfigView): ConfigModel {
     deviceLookupEnabled: c.deviceLookupEnabled,
     deviceLookupUrl: c.deviceLookupUrl,
     deviceLookupParamTemplate: c.deviceLookupParamTemplate,
+    deviceLookupProtocol: c.deviceLookupProtocol,
     deviceLookupUserFields: c.deviceLookupUserFields,
     maxUploadBytes: c.maxUploadBytes,
   };
@@ -92,6 +93,7 @@ export class ConfigResolver {
         deviceLookupEnabled: input.deviceLookupEnabled,
         deviceLookupUrl: input.deviceLookupUrl,
         deviceLookupParamTemplate: input.deviceLookupParamTemplate,
+        deviceLookupProtocol: input.deviceLookupProtocol,
         deviceLookupUserFields: input.deviceLookupUserFields,
         maxUploadBytes: input.maxUploadBytes,
       });

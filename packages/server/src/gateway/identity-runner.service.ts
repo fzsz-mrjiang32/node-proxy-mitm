@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import type { IdentityModule } from '@prisma/client';
 import { IdentityService, type Identity } from '../traffic/identity.service';
 import { fromJsonText } from '../common/json-field';
+import { sanitizeIdentityValue } from '../common/identity-sanitize';
 
 export interface IdentityContext {
   headers: Record<string, unknown>;
@@ -52,8 +53,13 @@ function pickUserName(d: Record<string, unknown>): string | null {
  * 会话展示名：登录账号（userName，机器码式）+ 真实姓名（name / realName）。
  * boeyu 协议里 userName 是 FZ4779118240 这类设备账号，真人姓名在 name 字段，
  * 只显示账号时运维对不上人，所以合并成 `FZ4779118240（王玉玲）`；两者取其一存在即可。
+ * F12.1：结果过加密串清洗，RSA deviceKey 密文不允许冒充用户名。
  */
 function displayUserName(d: Record<string, unknown>): string | null {
+  return sanitizeIdentityValue(composeDisplayUserName(d));
+}
+
+function composeDisplayUserName(d: Record<string, unknown>): string | null {
   const account = pickUserName(d);
   const realName = pickFromList(d, ['name', 'realName']);
   if (account && realName && account !== realName) return `${account}（${realName}）`;
@@ -106,8 +112,9 @@ export class IdentityRunnerService {
         return {
           deviceKey,
           token,
+          // F12.1 规则①：deviceKey 不是身份记录——密文串兜底 accountKey 时丢弃
           direct: userName
-            ? { userName, accountKey: deviceKey ?? userName, deviceKey, lastSeenAt: Date.now() }
+            ? { userName, accountKey: sanitizeIdentityValue(deviceKey) ?? userName, deviceKey, lastSeenAt: Date.now() }
             : null,
         };
       }
@@ -129,8 +136,9 @@ export class IdentityRunnerService {
         return {
           deviceKey,
           token,
+          // F12.1 规则①：deviceKey 不是身份记录——密文串兜底 accountKey 时丢弃
           direct: userName
-            ? { userName, accountKey: deviceKey ?? userName, deviceKey, lastSeenAt: Date.now() }
+            ? { userName, accountKey: sanitizeIdentityValue(deviceKey) ?? userName, deviceKey, lastSeenAt: Date.now() }
             : null,
         };
       }
@@ -163,7 +171,8 @@ export class IdentityRunnerService {
       const userName = displayUserName(d);
       const deviceKey = pickFromList(d, ['device_key', 'deviceKey', 'deviceId']) ?? opts.deviceKey;
       // userId / uid 与 userName 是两条独立线索：有的响应只给 uid，用户名必须留空
-      const accountKey = pickFromList(d, ['userId', 'user_id', 'uid', 'accountKey', 'id']) ?? null;
+      // F12.1：身份值统一过加密串清洗，RSA deviceKey 密文不允许落成 accountKey
+      const accountKey = sanitizeIdentityValue(pickFromList(d, ['userId', 'user_id', 'uid', 'accountKey', 'id']));
       if (userName || accountKey) {
         this.identity.remember({ token, userName: userName ?? null, accountKey, deviceKey });
         return { userName: userName ?? null, accountKey, deviceKey, lastSeenAt: Date.now() };
@@ -174,7 +183,7 @@ export class IdentityRunnerService {
     if (opts.isStrategy && opts.token) {
       const userName = displayUserName(d);
       const deviceKey = pickFromList(d, ['device_key', 'deviceKey', 'deviceId']) ?? opts.deviceKey;
-      const accountKey = pickFromList(d, ['userId', 'user_id', 'uid', 'accountKey', 'id']) ?? null;
+      const accountKey = sanitizeIdentityValue(pickFromList(d, ['userId', 'user_id', 'uid', 'accountKey', 'id']));
       if (userName || accountKey) {
         this.identity.remember({ token: opts.token, userName: userName ?? null, accountKey, deviceKey });
         return { userName: userName ?? null, accountKey, deviceKey, lastSeenAt: Date.now() };
@@ -189,7 +198,11 @@ export class IdentityRunnerService {
     if (json.status !== 200) return null;
     const d = (json.data ?? {}) as Record<string, unknown>;
     return {
-      accountKey: pickFromList(d, ['userId', 'user_id', 'uid', 'accountKey', 'id']) ?? hint.deviceKey ?? 'unknown',
+      // F12.1：uid 优先且过加密串清洗；密文 deviceKey 不允许冒充 accountKey
+      accountKey:
+        sanitizeIdentityValue(pickFromList(d, ['userId', 'user_id', 'uid', 'accountKey', 'id'])) ??
+        sanitizeIdentityValue(hint.deviceKey) ??
+        'unknown',
       userName: displayUserName(d),
       deviceKey: pickFromList(d, ['device_key', 'deviceKey', 'deviceId']) ?? hint.deviceKey,
       token: hint.token,

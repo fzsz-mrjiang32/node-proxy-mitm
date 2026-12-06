@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { createHash } from 'node:crypto';
+import { isDeviceKeyField, isEncryptedBlob, sanitizeIdentityValue, sanitizeTokenValue } from '../common/identity-sanitize';
 
 /**
  * 一次请求关联到的用户身份。
@@ -85,9 +86,11 @@ export class IdentityService {
       (tokenHash ? this.byToken.get(tokenHash) : undefined) ??
       null;
 
+    // F12.1：userName / accountKey 落映射前先清洗——
+    // RSA 加密 deviceKey 长串一律丢弃（保留 seed 里的已知值），绝不污染身份展示。
     const merged: Identity = {
-      userName: clean(input.userName) ?? seed?.userName ?? null,
-      accountKey: clean(input.accountKey) ?? seed?.accountKey ?? null,
+      userName: sanitizeIdentityValue(input.userName) ?? seed?.userName ?? null,
+      accountKey: sanitizeIdentityValue(input.accountKey) ?? seed?.accountKey ?? null,
       deviceKey: deviceKey ?? seed?.deviceKey ?? null,
       lastSeenAt: Date.now(),
     };
@@ -121,8 +124,15 @@ export class IdentityService {
    * 从请求里提取 token。
    * 优先级：authorization(去 Bearer) → token 头 → x-token 头 → x-access-token 头
    *        → query.token → 请求体（form-urlencoded 的 token=xxx 或 JSON 的 token 字段）
+   *
+   * F12.1：返回前过一遍加密串清洗（严格口径：>96 纯 base64 丢弃；
+   * JWT 带 . / - / _ 不受影响）——RSA 加密 deviceKey 串不允许冒充 token。
    */
   extractToken(req: IdentityRequestLike): string | null {
+    return sanitizeTokenValue(this.extractTokenRaw(req));
+  }
+
+  private extractTokenRaw(req: IdentityRequestLike): string | null {
     const headers = normalizeHeaders(req.headers);
 
     // 1. authorization: Bearer xxx
@@ -160,6 +170,9 @@ export class IdentityService {
    *   header device-key / x-device-key / devicekey
    *   → query device_key / deviceKey
    *   → body（form-urlencoded 的 device_key=，或 JSON 顶层的 device_key / deviceKey）
+   *
+   * 注意：这里提取的是"设备线索"（封禁判定 / 会话关联用），不是身份记录；
+   * RSA 加密长串由身份记录层（remember / sanitizeIdentityValue）拦截。
    */
   extractDeviceKey(req: IdentityRequestLike): string | null {
     const headers = normalizeHeaders(req.headers);
@@ -188,12 +201,17 @@ export class IdentityService {
    * 为什么单独抽一个：博喻部分接口（如 updateDeviceBattery）只带 uid 与 device_key，
    * 没有 userName。这类请求要能记到「谁」，但用户名必须留空——
    * 不能像以前那样把 deviceKey 冒充成 uid，那是两回事。
+   *
+   * F12.1 两层过滤：
+   * - 字段名含 deviceKey/device_key 的一律跳过（不作为身份记录）；
+   * - 值命中加密串启发式（>96 纯 base64 / 60+ 密文特征）直接丢弃。
    */
   extractUserKey(req: IdentityRequestLike): string | null {
     const headers = normalizeHeaders(req.headers);
     for (const name of USER_KEY_HEADERS) {
+      if (isDeviceKeyField(name)) continue;
       const v = headerValue(headers, name);
-      if (v && isPlausibleKey(v)) return v;
+      if (v && isPlausibleKey(v) && !isEncryptedBlob(v)) return v;
     }
 
     const fromQuery = userKeyFromQuery(req.query);
@@ -381,8 +399,9 @@ function userKeyFromQuery(query: unknown): string | null {
   if (!query) return null;
   const pick = (get: (name: string) => string | null): string | null => {
     for (const name of USER_KEY_NAMES) {
+      if (isDeviceKeyField(name)) continue;
       const v = get(name);
-      if (v && isPlausibleKey(v)) return v;
+      if (v && isPlausibleKey(v) && !isEncryptedBlob(v)) return v;
     }
     return null;
   };
@@ -412,8 +431,9 @@ function userKeyFromJson(text: string): string | null {
     if (!parsed || typeof parsed !== 'object') return null;
     const obj = parsed as Record<string, unknown>;
     for (const name of USER_KEY_NAMES) {
+      if (isDeviceKeyField(name)) continue;
       const v = obj[name];
-      if (typeof v === 'string' && v.trim() && isPlausibleKey(v.trim())) return v.trim();
+      if (typeof v === 'string' && v.trim() && isPlausibleKey(v.trim()) && !isEncryptedBlob(v.trim())) return v.trim();
       if (typeof v === 'number') return String(v);
     }
     return null;
@@ -429,8 +449,8 @@ function userKeyFromForm(text: string): string | null {
   if (!raw) return null;
   try {
     const decoded = decodeURIComponent(raw);
-    return isPlausibleKey(decoded) ? decoded : null;
+    return isPlausibleKey(decoded) && !isEncryptedBlob(decoded) ? decoded : null;
   } catch {
-    return isPlausibleKey(raw) ? raw : null;
+    return isPlausibleKey(raw) && !isEncryptedBlob(raw) ? raw : null;
   }
 }

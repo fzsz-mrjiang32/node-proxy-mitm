@@ -111,6 +111,18 @@ export class DeviceIdentityService {
     });
   }
 
+  /**
+   * 删除设备身份行（F12.4）：audit 由 GraphQL resolver 层写（device.delete）。
+   * 不存在返回 false；失败抛给调用方转 ok:false（不在转发热路径上）。
+   */
+  async remove(deviceId: string): Promise<boolean> {
+    const key = String(deviceId ?? '').trim();
+    if (!key) return false;
+    const result = await this.prisma.deviceIdentity.deleteMany({ where: { deviceId: key } });
+    if (result.count > 0) this.logger.log(`DeviceIdentity 已删除: ${key}`);
+    return result.count > 0;
+  }
+
   /** 按设备号取单条身份（弹层展示用） */
   async byDeviceId(deviceId: string): Promise<{
     deviceId: string;

@@ -1012,7 +1012,6 @@ export default {
     empty: '该时间范围内还没有流量',
     total: '共 {n} 个 IP',
     hint: '封禁立即生效（需启用 security.ipban 插件）；标记「已绑定」的 IP 曾携带过可识别的账号身份。',
-    accountKeyTip: 'accountKey: {key}',
     boundTag: '已绑定',
     local: '本机',
     localBanBlocked: '这是访问控制台的机器的 IP，封禁后你会被挡在控制台外，已禁用',
@@ -1436,7 +1435,7 @@ export default {
     trustedHint: '逗号分隔 IP 或 CIDR；与管理端会话 IP、本机地址一起豁免 WAF 黑白名单。',
     trustedPh: '192.168.1.10, 10.0.0.0/8',
   },
-  // T07.6：deviceId 反查绑定用户（F10.27，仅查询接口严禁登录）
+  // T07.6：deviceId 反查绑定用户（F10.27，仅查询接口严禁登录；F12.3 协议分发）
   deviceLookup: {
     title: 'deviceId 反查',
     placeholder: '输入 deviceId 反查绑定用户',
@@ -1448,6 +1447,10 @@ export default {
     noUsers: '接口返回成功但未查询到绑定用户',
     writeIn: '一键写入（{n} 个用户）',
     writeDone: '已写入 {n} 个绑定用户',
+    delete: '删除记录',
+    deleteConfirm: '确认删除 deviceId {id} 的设备身份记录？该操作会移除其绑定用户与 IP 记录，且不可恢复。',
+    deleteDone: '设备身份记录已删除',
+    deleteMissing: '该 deviceId 没有可删除的设备身份记录',
   },
   // T07.6：原文查看与下载（F10.28）
   raw: {

@@ -28,6 +28,7 @@ import { buildRuleTrace, type RuleTraceEntry } from '../rules/rule-trace';
 import { RuleStatsService } from '../rules/rule-stats.service';
 import { DeviceIdentityService } from '../traffic/device-identity.service';
 import { extractDeviceIds } from '../traffic/device-identity';
+import { sanitizeIdentityValue } from '../common/identity-sanitize';
 import { readInboundTlsMs } from '../gateway/inbound-tls';
 import { requestUpstream } from './upstream-client';
 import { detectExploitProbe } from './exploit-guard';
@@ -495,7 +496,8 @@ export function createProxyMiddleware(app: INestApplication) {
           timingInboundTlsMs,
           wafHit,
           userName: null,
-          accountKey: hint.deviceKey,
+          // F12.1：deviceKey 不是身份记录，加密长串不允许落成 accountKey
+          accountKey: sanitizeIdentityValue(hint.deviceKey),
           tokenHash: null,
           kind,
           siteId: resolvedSite?.id ?? null,

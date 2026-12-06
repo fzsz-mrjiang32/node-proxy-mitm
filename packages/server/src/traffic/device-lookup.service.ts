@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { AppConfigService } from '../config/app-config.service';
 import { fromJsonText, toJsonText } from '../common/json-field';
+import { DEFAULT_YGK_LOOKUP_URL, ygkLookupUserByDeviceKey, type YgkFetchLike } from './ygk-lookup.client';
 
 /** 单次反查超时（ms）：只发起一次请求，不重试 */
 const LOOKUP_TIMEOUT_MS = 5_000;
@@ -22,10 +23,30 @@ const LOGIN_ENDPOINT_PATTERNS: readonly RegExp[] = [
   /\/register/i,
 ];
 
+/** 反查协议分发（F12.3）：'ygk'=协议真对接（默认）；'generic'=既有模板逻辑（保留） */
+export type DeviceLookupProtocol = 'ygk' | 'generic';
+
+export function normalizeLookupProtocol(raw: unknown): DeviceLookupProtocol {
+  return String(raw ?? '').trim().toLowerCase() === 'generic' ? 'generic' : 'ygk';
+}
+
+/** URL 是否命中登录端点黑名单（返回命中的 pattern source，未命中返回 null） */
+export function matchLoginEndpointPattern(text: string): string | null {
+  for (const re of LOGIN_ENDPOINT_PATTERNS) {
+    if (re.test(text)) return re.source;
+  }
+  return null;
+}
+
 /** 反查绑定用户单项（预览 / 写入共用；userName 与 accountKey 至少一项有值） */
 export interface DeviceLookupUser {
   userName?: string | null;
+  /** 用户唯一 ID（ygk 协议 = data.uid，uid 为主键） */
   accountKey?: string | null;
+  /** 真实姓名（ygk data.name，展示字段） */
+  name?: string | null;
+  /** 组织/班级名（ygk data.organName，展示字段） */
+  organName?: string | null;
 }
 
 export interface DeviceLookupResult {
@@ -121,7 +142,9 @@ export class DeviceLookupService {
   }
 
   /**
-   * 反查入口：查询 + 解析出绑定用户预览。
+   * 反查入口：按 AppConfig.deviceLookupProtocol 分发（F12.3）。
+   * - 'ygk'（默认）：ygk-out 协议真对接（RSA 加密三字段 POST）；
+   * - 'generic'：既有模板逻辑（GET/JSON 模板 + 字段映射），保留不破坏。
    * 任何失败都返回 {ok:false,...}，不 throw（不在代理热路径上，天然不影响转发）。
    */
   async lookup(deviceId: string, fetchImpl: FetchLike = fetch): Promise<DeviceLookupResult> {
@@ -135,6 +158,10 @@ export class DeviceLookupService {
       return { ...empty, message: `读取配置失败: ${String(e)}` };
     }
     if (!cfg.deviceLookupEnabled) return { ...empty, message: '反查接口未启用' };
+
+    if (normalizeLookupProtocol(cfg.deviceLookupProtocol) === 'ygk') {
+      return this.lookupViaYgk(key, cfg, fetchImpl as YgkFetchLike);
+    }
 
     let req: { url: string; method: 'GET' | 'POST'; headers: Record<string, string>; body: string | null };
     try {
@@ -170,6 +197,55 @@ export class DeviceLookupService {
       return { ok: true, message: '接口未返回绑定用户', users: [] };
     }
     return { ok: true, message: null, users };
+  }
+
+  /**
+   * ygk 协议反查（F12.3）：端点缺省回退 DEFAULT_YGK_LOOKUP_URL；
+   * 登录黑名单照查（铁律，/token/i 是对 URL 检查，queryUserByDeviceKey 不命中）。
+   */
+  async lookupViaYgk(
+    deviceId: string,
+    cfg: { deviceLookupUrl?: string },
+    fetchImpl: YgkFetchLike,
+  ): Promise<DeviceLookupResult> {
+    const empty: DeviceLookupResult = { ok: false, message: null, users: [] };
+    const endpoint = String(cfg.deviceLookupUrl ?? '').trim() || DEFAULT_YGK_LOOKUP_URL;
+    try {
+      this.assertYgkEndpoint(endpoint);
+    } catch (e) {
+      return { ...empty, message: String(e instanceof Error ? e.message : e) };
+    }
+    const outcome = await ygkLookupUserByDeviceKey({ deviceId, endpoint, fetchImpl });
+    this.lastRequestLog = { url: outcome.request.url, method: outcome.request.method, body: outcome.request.body };
+    if (!outcome.ok) return { ok: false, message: outcome.message, users: [] };
+    // uid 为主键（accountKey），userName/name/organName 为展示字段；token 已在解析层丢弃
+    return {
+      ok: true,
+      message: null,
+      users: outcome.users.map((u) => ({
+        accountKey: u.accountKey,
+        userName: u.userName,
+        name: u.name,
+        organName: u.organName,
+      })),
+    };
+  }
+
+  /** 校验反查端点：合法 http(s) URL + 登录端点黑名单（ygk/generic 共用铁律） */
+  private assertYgkEndpoint(endpoint: string): void {
+    let url: URL;
+    try {
+      url = new URL(endpoint);
+    } catch {
+      throw new Error('反查接口地址不是合法 URL');
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      throw new Error('反查接口只支持 http / https');
+    }
+    const hit = matchLoginEndpointPattern(url.href);
+    if (hit) {
+      throw new Error(`反查接口命中登录端点黑名单（${hit}），已拒绝：仅允许 query 类接口`);
+    }
   }
 
   /** 按 mapping（或约定默认路径）解析用户数组 */
@@ -227,7 +303,15 @@ export class DeviceLookupService {
   ): Promise<{ ok: boolean; message: string | null; deviceId: string | null }> {
     const key = String(deviceId ?? '').trim();
     if (!key) return { ok: false, message: 'deviceId 不能为空', deviceId: null };
-    const incoming = (users ?? []).filter((u) => u && (u.userName || u.accountKey)).slice(0, 20);
+    const incoming = (users ?? [])
+      .filter((u) => u && (u.userName || u.accountKey))
+      .map((u) => ({
+        userName: u.userName ?? null,
+        accountKey: u.accountKey ?? null,
+        name: u.name ?? null,
+        organName: u.organName ?? null,
+      }))
+      .slice(0, 20);
     if (incoming.length === 0) return { ok: false, message: '没有可写入的绑定用户', deviceId: null };
     try {
       const existing = await this.prisma.deviceIdentity.findUnique({ where: { deviceId: key } });
@@ -238,12 +322,12 @@ export class DeviceLookupService {
             deviceId: key,
             hitCount: 0,
             ips: toJsonText([]),
-            users: toJsonText(incoming.map((u) => ({ ...u, source: 'lookup', firstAt: now, lastAt: now }))),
+            users: toJsonText(incoming.map((u) => ({ ...u, deviceKey: null, source: 'lookup', firstAt: now, lastAt: now }))),
           },
         });
         return { ok: true, message: null, deviceId: key };
       }
-      const current = fromJsonText<Array<{ accountKey?: string | null; userName?: string | null; deviceKey?: string | null; firstAt?: string; lastAt?: string; source?: string }>>(
+      const current = fromJsonText<Array<{ accountKey?: string | null; userName?: string | null; deviceKey?: string | null; name?: string | null; organName?: string | null; firstAt?: string; lastAt?: string; source?: string }>>(
         existing.users,
         [],
       );
@@ -254,10 +338,12 @@ export class DeviceLookupService {
           merged[idx] = {
             ...merged[idx],
             userName: u.userName ?? merged[idx].userName ?? null,
+            name: u.name ?? merged[idx].name ?? null,
+            organName: u.organName ?? merged[idx].organName ?? null,
             lastAt: now,
           };
         } else {
-          merged.push({ accountKey: u.accountKey ?? null, userName: u.userName ?? null, deviceKey: null, firstAt: now, lastAt: now, source: 'lookup' });
+          merged.push({ accountKey: u.accountKey ?? null, userName: u.userName ?? null, deviceKey: null, name: u.name ?? null, organName: u.organName ?? null, firstAt: now, lastAt: now, source: 'lookup' });
         }
       }
       // 按 lastAt 新→旧排序 + 上限 20 FIFO（与 DeviceIdentityService.mergeUsers 同口径）

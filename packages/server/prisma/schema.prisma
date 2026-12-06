@@ -457,6 +457,8 @@ model AppConfig {
   deviceLookupUrl     String   @default("")
   /// 参数模板：GET 拼 query（? 后片段）/ POST 作 JSON body 模板，{deviceId} 占位符替换
   deviceLookupParamTemplate String @default("deviceId={deviceId}")
+  /// 反查协议（F12.3）：'ygk'=ygk-out 协议真对接（默认）；'generic'=既有模板逻辑
+  deviceLookupProtocol      String @default("ygk")
   /// 响应字段映射 JSON：{"usersPath":"data.list","userName":"name","accountKey":"account"}；空=约定默认路径
   deviceLookupUserFields    String @default("")
   /// 文件管理上传单文件上限（F11.3，字节；默认 2MB，可在设置-安全 调整，1MB–80MB）

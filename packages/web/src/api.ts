@@ -712,7 +712,7 @@ export async function createTrafficInterceptRule(row: TrafficRow): Promise<Rule>
 const CONFIG_FIELDS = `upstreamBase loginExpiredStatus loginExpiredMessage consolePath consoleEnabled
   consolePort defaultProxy theme minErrorSamples bannedDefaultMethod otaBaseUrl otaShareCode
   otaFullUrl cookieSecure corsOrigins trustedProxies maskSensitiveBody
-  wafTrustedIps deviceLookupEnabled deviceLookupUrl deviceLookupParamTemplate deviceLookupUserFields
+  wafTrustedIps deviceLookupEnabled deviceLookupUrl deviceLookupParamTemplate deviceLookupProtocol deviceLookupUserFields
   maxUploadBytes`;
 const CONFIG_DIFF_FIELDS = 'version exportedAt changes { field current incoming changed }';
 const RULE_GROUP_FIELDS = 'id name description color defaultParams priority matchCountSum execCountSum createdAt';
@@ -1125,10 +1125,10 @@ export async function rawDownloadUrl(id: string): Promise<string> {
   return `${location.origin}${withBase(`/raw/${encodeURIComponent(id)}?token=${encodeURIComponent(token)}`)}`;
 }
 
-/** deviceId 反查绑定用户（仅 query 类接口，严禁登录；F10.27） */
+/** deviceId 反查绑定用户（仅 query 类接口，严禁登录；F10.27/F12.3 协议分发） */
 export async function lookupDeviceUsers(deviceId: string): Promise<DeviceLookupResult> {
   const data = await gql<{ lookupDeviceUsers: DeviceLookupResult }>(
-    `mutation LookupDeviceUsers($deviceId: String!) { lookupDeviceUsers(deviceId: $deviceId) { ok message users { userName accountKey } } }`,
+    `mutation LookupDeviceUsers($deviceId: String!) { lookupDeviceUsers(deviceId: $deviceId) { ok message users { userName accountKey name organName } } }`,
     { deviceId },
   );
   return data.lookupDeviceUsers;
@@ -1148,4 +1148,13 @@ export async function bindDeviceIdentityUsers(
     { deviceId, users },
   );
   return data.bindDeviceIdentityUsers;
+}
+
+/** 删除设备身份记录（F12.4）：删 DeviceIdentity 行 + 审计 device.delete；不存在返回 false */
+export async function deleteDeviceIdentity(deviceId: string): Promise<boolean> {
+  const data = await gql<{ deleteDeviceIdentity: boolean }>(
+    `mutation DeleteDeviceIdentity($deviceId: String!) { deleteDeviceIdentity(deviceId: $deviceId) }`,
+    { deviceId },
+  );
+  return data.deleteDeviceIdentity;
 }

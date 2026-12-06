@@ -63,6 +63,8 @@ export interface AppConfigView {
   deviceLookupUrl: string;
   /** 参数模板：GET 拼 query / POST 作 JSON body 模板，{deviceId} 占位符替换 */
   deviceLookupParamTemplate: string;
+  /** 反查协议（F12.3）：'ygk'=ygk-out 协议真对接（默认）；'generic'=既有模板逻辑 */
+  deviceLookupProtocol: string;
   /** 响应字段映射 JSON 文本；空串=约定默认路径 */
   deviceLookupUserFields: string;
   /** 文件管理上传单文件上限（F11.3，字节；默认 2MB，设置-安全 可调 1MB–80MB） */
@@ -228,6 +230,13 @@ export function normalizeDeviceLookupParamTemplate(raw: string | undefined | nul
 }
 
 /**
+ * 规范化反查协议（F12.3）：只认 'generic' | 'ygk'，其余（含空串）一律回退 'ygk'（默认）。
+ */
+export function normalizeDeviceLookupProtocol(raw: string | undefined | null): string {
+  return String(raw ?? '').trim().toLowerCase() === 'generic' ? 'generic' : 'ygk';
+}
+
+/**
  * 规范化反查响应字段映射（F10.27）：必须是 JSON 对象文本或空串。
  * 约定键：usersPath / userName / accountKey；多余键忽略。
  */
@@ -298,6 +307,7 @@ export class AppConfigService implements OnModuleInit {
       deviceLookupEnabled: false,
       deviceLookupUrl: '',
       deviceLookupParamTemplate: 'deviceId={deviceId}',
+      deviceLookupProtocol: normalizeDeviceLookupProtocol(process.env.DEVICE_LOOKUP_PROTOCOL ?? ''),
       deviceLookupUserFields: '',
       // 上传大小上限（F11.3）：env 仅作首次建库初值，之后以库为准（设置页可改）
       maxUploadBytes: normalizeMaxUploadBytes(process.env.MAX_UPLOAD_BYTES ?? ''),
@@ -331,6 +341,7 @@ export class AppConfigService implements OnModuleInit {
           deviceLookupEnabled: env.deviceLookupEnabled,
           deviceLookupUrl: env.deviceLookupUrl,
           deviceLookupParamTemplate: env.deviceLookupParamTemplate,
+          deviceLookupProtocol: env.deviceLookupProtocol,
           deviceLookupUserFields: env.deviceLookupUserFields,
           maxUploadBytes: env.maxUploadBytes,
         },
@@ -367,6 +378,7 @@ export class AppConfigService implements OnModuleInit {
           deviceLookupEnabled: row.deviceLookupEnabled ?? env.deviceLookupEnabled,
           deviceLookupUrl: row.deviceLookupUrl ?? env.deviceLookupUrl,
           deviceLookupParamTemplate: row.deviceLookupParamTemplate ?? env.deviceLookupParamTemplate,
+          deviceLookupProtocol: normalizeDeviceLookupProtocol(row.deviceLookupProtocol ?? env.deviceLookupProtocol),
           deviceLookupUserFields: row.deviceLookupUserFields ?? env.deviceLookupUserFields,
           maxUploadBytes: row.maxUploadBytes ?? env.maxUploadBytes,
         }
@@ -416,6 +428,10 @@ export class AppConfigService implements OnModuleInit {
         patch.deviceLookupParamTemplate === undefined
           ? current.deviceLookupParamTemplate
           : normalizeDeviceLookupParamTemplate(patch.deviceLookupParamTemplate),
+      deviceLookupProtocol:
+        patch.deviceLookupProtocol === undefined
+          ? current.deviceLookupProtocol
+          : normalizeDeviceLookupProtocol(patch.deviceLookupProtocol),
       deviceLookupUserFields:
         patch.deviceLookupUserFields === undefined
           ? current.deviceLookupUserFields
@@ -446,6 +462,7 @@ export class AppConfigService implements OnModuleInit {
         deviceLookupEnabled: next.deviceLookupEnabled,
         deviceLookupUrl: next.deviceLookupUrl,
         deviceLookupParamTemplate: next.deviceLookupParamTemplate,
+        deviceLookupProtocol: next.deviceLookupProtocol,
         deviceLookupUserFields: next.deviceLookupUserFields,
         maxUploadBytes: next.maxUploadBytes,
       },

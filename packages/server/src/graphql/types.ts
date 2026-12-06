@@ -240,6 +240,8 @@ export class ConfigModel {
   @Field() deviceLookupUrl!: string;
   /** 参数模板：{deviceId} 占位符替换 */
   @Field() deviceLookupParamTemplate!: string;
+  /** 反查协议（F12.3）：'ygk'=协议真对接（默认）；'generic'=既有模板逻辑 */
+  @Field() deviceLookupProtocol!: string;
   /** 响应字段映射 JSON 文本；空串=约定默认路径 */
   @Field() deviceLookupUserFields!: string;
   /** 文件管理上传单文件上限（F11.3，字节；1MB–80MB，设置-安全 可调） */
@@ -586,6 +588,8 @@ export class UpdateConfigInput {
   @Field(() => String, { nullable: true }) deviceLookupUrl?: string;
   /** 参数模板：{deviceId} 占位符替换 */
   @Field(() => String, { nullable: true }) deviceLookupParamTemplate?: string;
+  /** 反查协议（F12.3）：'ygk' | 'generic'；其余值回退 'ygk' */
+  @Field(() => String, { nullable: true }) deviceLookupProtocol?: string;
   /** 响应字段映射 JSON 文本；空串=约定默认路径 */
   @Field(() => String, { nullable: true }) deviceLookupUserFields?: string;
   /** 文件管理上传单文件上限（F11.3，字节；1MB–80MB） */
@@ -743,13 +747,20 @@ export class WafImportResultModel {
 @ObjectType('DeviceUser')
 export class DeviceUserModel {
   @Field(() => String, { nullable: true }) userName?: string | null;
+  /** 用户唯一 ID（ygk 协议 = data.uid，uid 为主键） */
   @Field(() => String, { nullable: true }) accountKey?: string | null;
+  /** 真实姓名（ygk data.name，展示字段） */
+  @Field(() => String, { nullable: true }) name?: string | null;
+  /** 组织/班级名（ygk data.organName，展示字段） */
+  @Field(() => String, { nullable: true }) organName?: string | null;
 }
 
 @InputType('DeviceUserInput')
 export class DeviceUserInput {
   @Field(() => String, { nullable: true }) userName?: string;
   @Field(() => String, { nullable: true }) accountKey?: string;
+  @Field(() => String, { nullable: true }) name?: string;
+  @Field(() => String, { nullable: true }) organName?: string;
 }
 
 /** deviceId 反查结果（失败 ok=false 不 throw；仅 query 类请求，严禁登录，F10.27） */

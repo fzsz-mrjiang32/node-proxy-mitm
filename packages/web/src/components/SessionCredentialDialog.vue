@@ -1,16 +1,18 @@
 <script setup lang="ts">
 /**
- * 会话凭据弹窗（Q3）。
+ * 会话凭据弹窗（Q3 + F12.2）。
  *
- * 只展示「会话识别信息」：设备 ID、用户 ID（accountKey）、userName、userGroupId 等。
- * 明文 token 从未落库，这里如实展示「不可查看」——不提供任何伪装成凭据的假数据。
+ * 只展示「会话识别信息」：UID（accountKey，主键，置顶 mono）、userName（副行）、
+ * 设备 ID、userGroupId 等。明文 token 从未落库，这里如实展示「不可查看」。
+ * F12.1：渲染前套用加密串启发式过滤（存量污染长串不展示），超长值截断 + tooltip。
  */
 import { computed } from 'vue';
-import { ElMessage } from 'element-plus';
+import { ElMessage, ElTooltip } from 'element-plus';
 import { copyText } from '../api';
 import CopyIcon from './CopyIcon.vue';
 import { t } from '../i18n';
 import { formatTime } from '../utils/time';
+import { truncateIdentity } from '../utils/identity-display';
 import type { SessionRow } from '../types';
 
 const props = defineProps<{
@@ -27,18 +29,23 @@ interface CredentialField {
   label: string;
   value: string;
   mono: boolean;
+  /** UID 主键行：置顶 + mono 强调 */
+  primary?: boolean;
 }
+
+const NONE = () => t('common.none');
 
 const fields = computed<CredentialField[]>(() => {
   const s = props.session;
   if (!s) return [];
+  // F12.2：UID（accountKey）为主键置顶；userName 为副行展示
   return [
+    { key: 'userId', label: t('credentials.userId'), value: truncateIdentity(s.accountKey) || NONE(), mono: true, primary: true },
+    { key: 'userName', label: t('credentials.userName'), value: truncateIdentity(s.userName) || NONE(), mono: false },
     { key: 'sessionId', label: t('credentials.sessionId'), value: s.id, mono: true },
-    { key: 'userId', label: t('credentials.userId'), value: s.accountKey || t('common.none'), mono: true },
-    { key: 'userName', label: t('credentials.userName'), value: s.userName || t('common.none'), mono: false },
-    { key: 'deviceKey', label: t('credentials.deviceKey'), value: s.deviceKey || t('common.none'), mono: true },
-    { key: 'userGroupId', label: t('credentials.userGroupId'), value: s.userGroupId || t('common.none'), mono: true },
-    { key: 'source', label: t('credentials.source'), value: s.source || t('common.none'), mono: false },
+    { key: 'deviceKey', label: t('credentials.deviceKey'), value: truncateIdentity(s.deviceKey) || NONE(), mono: true },
+    { key: 'userGroupId', label: t('credentials.userGroupId'), value: s.userGroupId || NONE(), mono: true },
+    { key: 'source', label: t('credentials.source'), value: s.source || NONE(), mono: false },
     { key: 'lastSeenAt', label: t('credentials.lastSeenAt'), value: formatTime(s.lastSeenAt), mono: false },
     { key: 'token', label: t('credentials.token'), value: t('credentials.tokenUnavailable'), mono: false },
   ];
@@ -66,11 +73,14 @@ async function copyAll(): Promise<void> {
     <p class="desc">{{ t('credentials.desc') }}</p>
 
     <div v-if="session" class="cred-list">
-      <div v-for="field in fields" :key="field.key" class="cred-row">
+      <div v-for="field in fields" :key="field.key" class="cred-row" :class="{ 'cred-row--primary': field.primary }">
         <span class="cred-label">{{ field.label }}</span>
-        <span class="cred-value" :class="{ mono: field.mono, muted: field.value === t('common.none') }">
-          {{ field.value }}
-        </span>
+        <!-- F12.1：超长值截断展示，全文走 tooltip（存量加密串已被过滤，不会出现长串） -->
+        <el-tooltip :content="field.value" placement="top" :disabled="field.value.length <= 48">
+          <span class="cred-value" :class="{ mono: field.mono, muted: field.value === t('common.none') }">
+            {{ field.value }}
+          </span>
+        </el-tooltip>
         <!-- F10.2：复制按钮图标化（aria/title 保留「复制」文案） -->
         <CopyIcon :value="field.value" :label="t('credentials.copy')" />
       </div>
@@ -108,6 +118,11 @@ async function copyAll(): Promise<void> {
 }
 .cred-row:last-child {
   border-bottom: 0;
+}
+/* F12.2：UID 主键行轻微强调（置顶 + 左侧 accent 线） */
+.cred-row--primary {
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .cred-label {
   font-size: 11.5px;
