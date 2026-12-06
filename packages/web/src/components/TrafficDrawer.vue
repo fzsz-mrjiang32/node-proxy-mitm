@@ -9,12 +9,13 @@ import {
   downloadRaw as fetchRawBlob,
   fetchTrafficDetail,
   fetchTrafficNear,
+  retryDeviceLookup,
   unbanIp,
 } from '../api';
 import { t } from '../i18n';
 import { useIsMobile } from '../composables/useMedia';
 import { formatTime } from '../utils/time';
-import { safeIdentity, truncateIdentity } from '../utils/identity-display';
+import { isPendingDeviceIdentity, safeIdentity, truncateIdentity } from '../utils/identity-display';
 import {
   geoText,
   languageOf,
@@ -393,6 +394,35 @@ const identity = computed(() => {
   return parts.length ? parts.join(' · ') : t('detail.noIdentity');
 });
 
+/** v0.9.6：未反查到真人的 16 位 hex 设备号，提供后台重试入口 */
+const pendingDeviceId = computed<string | null>(() => {
+  const row = props.row;
+  if (!row) return null;
+  const did = safeIdentity(row.userName) ?? safeIdentity(row.deviceKey) ?? null;
+  return isPendingDeviceIdentity(did) ? did : null;
+});
+const lookupRetrying = ref(false);
+
+async function retryLookup(): Promise<void> {
+  const did = pendingDeviceId.value;
+  if (!did || lookupRetrying.value) return;
+  lookupRetrying.value = true;
+  try {
+    const result = await retryDeviceLookup(did);
+    if (result.ok) {
+      ElMessage.success(t('detail.lookupDone', { n: result.matched }));
+      const fresh = await fetchTrafficDetail(props.row!.id);
+      emit('select', fresh);
+    } else {
+      ElMessage.warning(t('detail.lookupFailed'));
+    }
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  } finally {
+    lookupRetrying.value = false;
+  }
+}
+
 const statusClass = computed(() => {
   const status = props.row?.status ?? 0;
   if (status === 999) return 'pill--warn';
@@ -499,6 +529,16 @@ const upstreamHost = computed(() => {
           <div class="conn-cell">
             <span class="label">{{ t('detail.identity') }}</span>
             <span class="mono">{{ identity }}</span>
+            <button
+              v-if="pendingDeviceId"
+              class="crawler-link"
+              type="button"
+              :disabled="lookupRetrying"
+              @click="retryLookup"
+            >
+              <LucideIcon name="refresh-cw" :size="12" />
+              {{ t('detail.retryLookup') }}
+            </button>
           </div>
           <div class="conn-cell conn-cell--wide">
             <span class="label">{{ t('detail.requestLine') }}</span>

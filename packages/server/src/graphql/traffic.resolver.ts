@@ -21,12 +21,14 @@ import {
   DeviceLookupResultModel,
   DeviceUserInput,
   ExportResultModel,
+  IdentityMergeResultModel,
   TrafficFilterInput,
   TrafficLogModel,
   TrafficPageModel,
 } from './types';
 import { RawDownloadTokenService } from '../traffic/raw-download-token.service';
 import { DeviceLookupService } from '../traffic/device-lookup.service';
+import { IdentityMergeService } from '../traffic/identity-merge.service';
 
 type ResolverContext = { req?: Request };
 
@@ -132,6 +134,7 @@ export class TrafficResolver {
     private readonly rawToken: RawDownloadTokenService,
     private readonly deviceLookup: DeviceLookupService,
     private readonly ruleStats: RuleStatsService,
+    private readonly identityMerge: IdentityMergeService,
   ) {}
 
   /** 命中规则名：按 id 解析，规则已删除时回落为 id 本身 */
@@ -441,6 +444,32 @@ export class TrafficResolver {
       ...auditMeta(ctx),
       target: deviceId,
       detail: { deviceId, ok: result.ok, count: result.users.length, message: result.message },
+    });
+    return result;
+  }
+
+  /**
+   * v0.9.6：重试 deviceId 反查真人并批量归集历史（后台补录入口）。
+   * 仅 query 类接口；失败 ok:false 不 throw；审计复用 deviceLookup.query。
+   */
+  @Mutation(() => IdentityMergeResultModel)
+  async retryDeviceLookup(
+    @Args('deviceId', { type: () => String }) deviceId: string,
+    @Context() ctx?: ResolverContext,
+  ): Promise<IdentityMergeResultModel> {
+    const result = await this.identityMerge.resolveAndMerge(deviceId);
+    await this.audit.record({
+      action: 'deviceLookup.query',
+      ...auditMeta(ctx),
+      target: result.deviceId,
+      detail: {
+        deviceId: result.deviceId,
+        ok: result.ok,
+        matched: result.matched,
+        accountKey: result.accountKey,
+        message: result.message,
+        source: 'auto_retry',
+      },
     });
     return result;
   }

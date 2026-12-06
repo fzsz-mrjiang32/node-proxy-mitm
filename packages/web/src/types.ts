@@ -687,11 +687,30 @@ export interface CrawlerDimensionHit {
   evidence: string;
 }
 
-/** 爬虫三维度命中明细（crawlerHits 的 JSON 结构） */
+/** 请求侧三维明细（原 v0.8 三维归并进 request；字段可缺失，前端按兼容镜像回退） */
+export interface CrawlerRequestHits {
+  path?: CrawlerDimensionHit;
+  header?: CrawlerDimensionHit;
+  cors?: CrawlerDimensionHit;
+}
+
+/**
+ * 爬虫七维命中明细（crawlerHits 的 JSON 结构）。
+ * response(40)/body(15)/request(20)/ua(10)/behavior(8)/ipRange(4)/geo(3) 合计 100。
+ * 顶层 path/header/cors 为 v0.8 兼容镜像（旧数据只有三维时回退用）。
+ */
 export interface CrawlerHits {
-  path: CrawlerDimensionHit;
-  header: CrawlerDimensionHit;
-  cors: CrawlerDimensionHit;
+  response?: CrawlerDimensionHit;
+  body?: CrawlerDimensionHit;
+  request?: CrawlerRequestHits;
+  ua?: CrawlerDimensionHit;
+  behavior?: CrawlerDimensionHit;
+  ipRange?: CrawlerDimensionHit;
+  geo?: CrawlerDimensionHit;
+  /** v0.8 兼容镜像 = request.* */
+  path?: CrawlerDimensionHit;
+  header?: CrawlerDimensionHit;
+  cors?: CrawlerDimensionHit;
 }
 
 /** 爬虫等级（后端 label 对外是 String，前端收窄为三档） */
@@ -793,6 +812,17 @@ export interface DeviceLookupResult {
   ok: boolean;
   message?: string | null;
   users: Array<{ userName?: string | null; accountKey?: string | null; name?: string | null; organName?: string | null }>;
+}
+
+/** v0.9.6：deviceId 反查真人 + 历史批量归集结果 */
+export interface IdentityMergeResult {
+  ok: boolean;
+  message?: string | null;
+  deviceId: string;
+  accountKey?: string | null;
+  userName?: string | null;
+  encryptedToken?: string | null;
+  matched: number;
 }
 
 export interface DeviceUserInput {

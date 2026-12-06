@@ -19,6 +19,13 @@ export const DEVICE_ID_KEY_PATTERNS: readonly string[] = [
   'deviceid',
   'device_id',
   'device-id',
+  // v0.9.6：客户端 APK（com.boeyu.honor.launcher）实际字段
+  'boeyudeviceid',
+  'boeyu_device_id',
+  'boeyusharedeviceid',
+  'boeyu_share_device_id',
+  'sharedeviceid',
+  'share_device_id',
 ];
 
 /** 值字符白名单：防把整段 JSON 串当 deviceId */
@@ -35,13 +42,18 @@ const MAX_JSON_DEPTH = 2;
 export function isDeviceIdKey(rawKey: string): boolean {
   const key = String(rawKey ?? '').trim().toLowerCase();
   if (!key) return false;
-  return (
+  if (
     key === 'deviceid' ||
     key.startsWith('deviceid') ||
     key.endsWith('deviceid') ||
     key === 'device_id' ||
     key === 'device-id'
-  );
+  ) {
+    return true;
+  }
+  // 客户端变体：大小写 / 下划线 / 连字符混写（boeyu_device_id / BOEYU-DEVICE-ID ...）
+  const normalized = key.replace(/[\s_-]/g, '');
+  return DEVICE_ID_KEY_PATTERNS.some((pattern) => pattern.replace(/[\s_-]/g, '') === normalized);
 }
 
 /** 值校验：非空、长度 4~128、仅白名单字符 */

@@ -6,6 +6,7 @@ import CopyMenu from './CopyMenu.vue';
 import RuleTrace from '../RuleTrace.vue';
 import { t } from '../../i18n';
 import { formatMs } from '../../utils/time';
+import { isPendingDeviceIdentity } from '../../utils/identity-display';
 import { geoText, sizeText, statusText } from '../../utils/traffic-display';
 import {
   egressGeoOf,
@@ -43,6 +44,8 @@ const emit = defineEmits<{
 interface NodeRow {
   label: string;
   text: string;
+  /** v0.9.6：16 位 hex 设备号尚未反查到真人 */
+  pending?: boolean;
 }
 
 interface NodeView {
@@ -56,6 +59,7 @@ const nodes = computed<NodeView[]>(() => {
   const row = props.row;
   const dash = t('common.none');
   const user = row.userName || row.deviceKey || dash;
+  const userPending = isPendingDeviceIdentity(user);
   const list: NodeView[] = [
     {
       // 本机（入站）：完整域名 + 监听 IP:端口 + 客户端 IP/属地 + 延迟/响应码/用户
@@ -69,7 +73,7 @@ const nodes = computed<NodeView[]>(() => {
         { label: t('overview.geo'), text: geoText(row.clientIpGeo) || dash },
         { label: t('overview.latency'), text: formatMs(row.durationMs) },
         { label: t('overview.status'), text: statusText(row.status) },
-        { label: t('overview.user'), text: user },
+        { label: t('overview.user'), text: user, pending: userPending },
       ],
     },
     {
@@ -84,7 +88,7 @@ const nodes = computed<NodeView[]>(() => {
         { label: t('overview.upstreamDomain'), text: originHostOf(row) || dash },
         { label: t('overview.latency'), text: formatMs(row.timingRuleMs) },
         { label: t('overview.status'), text: statusText(row.status) },
-        { label: t('overview.user'), text: user },
+        { label: t('overview.user'), text: user, pending: userPending },
       ],
     },
   ];
@@ -139,6 +143,7 @@ function onMoreCommand(command: string): void {
         <div v-for="r in node.rows" :key="r.label" class="node-line">
           <span class="node-key">{{ r.label }}</span>
           <span class="mono node-val">{{ r.text }}</span>
+          <span v-if="r.pending" class="pending-badge">{{ t('detail.pendingDevice') }}</span>
         </div>
       </button>
     </div>
@@ -236,6 +241,16 @@ function onMoreCommand(command: string): void {
   font-size: 11px;
   color: var(--ink-2);
   word-break: break-all;
+}
+.pending-badge {
+  align-self: flex-start;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.4;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid var(--warn);
+  color: var(--warn);
 }
 .ellipsis {
   overflow: hidden;

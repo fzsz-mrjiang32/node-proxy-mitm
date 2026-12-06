@@ -60,6 +60,7 @@ import { BannedIpService } from './traffic/banned-ip.service';
 import { WafAccessService } from './traffic/waf-access.service';
 import { RawDownloadTokenService } from './traffic/raw-download-token.service';
 import { DeviceLookupService } from './traffic/device-lookup.service';
+import { IdentityMergeService } from './traffic/identity-merge.service';
 import { WafAccessResolver } from './graphql/waf-access.resolver';
 import { KickService } from './kick/kick.service';
 import { VersionService } from './version/version.service';
@@ -116,6 +117,8 @@ const CONSOLE_PATH = normalizeConsolePath(process.env.CONSOLE_PATH);
     RawDownloadTokenService,
     // deviceId 反查（F10.27）：仅 query 类请求骨架
     DeviceLookupService,
+    // v0.9.6：deviceId → 真人反查 + 历史批量归集
+    IdentityMergeService,
     // IP 身份视图（聚合 + 绑定 + 封禁 + 标记/白名单）
     IpIdentityService,
     IpMetaService,

@@ -3,6 +3,12 @@ import type { IdentityModule } from '@prisma/client';
 import { IdentityService, type Identity } from '../traffic/identity.service';
 import { fromJsonText } from '../common/json-field';
 import { sanitizeIdentityValue } from '../common/identity-sanitize';
+import {
+  accountKeyFromDeviceClue,
+  extractDeviceIdHints,
+  isShortDeviceId,
+  pickShortDeviceId,
+} from './device-id-hints';
 
 export interface IdentityContext {
   headers: Record<string, unknown>;
@@ -18,6 +24,8 @@ export interface RequestIdentityHint {
   token: string | null;
   /** 直接从请求里就能确定的身份（header / jwt 模块） */
   direct: Identity | null;
+  /** v0.9.6：16 位 hex 设备号线索，待反查真人（不当 accountKey） */
+  deviceIdHint: string | null;
 }
 
 interface HeaderConfig {
@@ -89,14 +97,24 @@ function b64urlDecode(s: string): string {
 export class IdentityRunnerService {
   constructor(private readonly identity: IdentityService) {}
 
-  /** 请求侧：提取 deviceKey / token，或直接给出身份（header / jwt） */
+  /**
+   * 请求侧：提取 deviceKey / token / 16 位 hex deviceId 线索，或直接给出身份。
+   * v0.9.6：boeyu_device_id / boeyu_share_device_id / device_id / DEVICE_KEY
+   * 等字段（大小写不敏感）统一归一为设备线索；RSA 密文继续由 identity-sanitize 丢弃。
+   */
   inspect(mod: IdentityModule | null | undefined, ctx: IdentityContext): RequestIdentityHint {
+    const candidates = extractDeviceIdHints(ctx);
+    const rawDeviceKey = this.identity.extractDeviceKey(ctx);
+    const deviceKey = rawDeviceKey ?? pickShortDeviceId(candidates) ?? null;
+    const deviceIdHint = pickShortDeviceId([...candidates, rawDeviceKey, deviceKey]);
+
     if (!mod || !mod.enabled) {
       // 无模块：仍抽取 deviceKey 供封禁判定用（兼容旧行为）
       return {
-        deviceKey: this.identity.extractDeviceKey(ctx),
+        deviceKey,
         token: this.identity.extractToken(ctx),
         direct: null,
+        deviceIdHint,
       };
     }
 
@@ -107,15 +125,22 @@ export class IdentityRunnerService {
         const deviceHeader = (cfg.deviceHeader ?? 'x-device-key').toLowerCase();
         const tokenHeader = (cfg.tokenHeader ?? 'x-user-token').toLowerCase();
         const userName = strHeader(ctx.headers[userHeader]);
-        const deviceKey = strHeader(ctx.headers[deviceHeader]) ?? this.identity.extractDeviceKey(ctx);
+        const deviceKeyFromHeader = strHeader(ctx.headers[deviceHeader]) ?? deviceKey;
         const token = strHeader(ctx.headers[tokenHeader]) ?? this.identity.extractToken(ctx);
         return {
-          deviceKey,
+          deviceKey: deviceKeyFromHeader,
           token,
-          // F12.1 规则①：deviceKey 不是身份记录——密文串兜底 accountKey 时丢弃
+          // F12.1：密文兜底丢弃；v0.9.6：16 位 hex 设备号绝不冒充 accountKey
           direct: userName
-            ? { userName, accountKey: sanitizeIdentityValue(deviceKey) ?? userName, deviceKey, lastSeenAt: Date.now() }
+            ? {
+                userName,
+                accountKey: accountKeyFromDeviceClue(deviceKeyFromHeader) ?? userName,
+                deviceKey: deviceKeyFromHeader,
+                deviceIdHint,
+                lastSeenAt: Date.now(),
+              }
             : null,
+          deviceIdHint,
         };
       }
       case 'jwt': {
@@ -132,23 +157,29 @@ export class IdentityRunnerService {
             /* 非标准 JWT，忽略 */
           }
         }
-        const deviceKey = this.identity.extractDeviceKey(ctx);
         return {
           deviceKey,
           token,
-          // F12.1 规则①：deviceKey 不是身份记录——密文串兜底 accountKey 时丢弃
           direct: userName
-            ? { userName, accountKey: sanitizeIdentityValue(deviceKey) ?? userName, deviceKey, lastSeenAt: Date.now() }
+            ? {
+                userName,
+                accountKey: accountKeyFromDeviceClue(deviceKey) ?? userName,
+                deviceKey,
+                deviceIdHint,
+                lastSeenAt: Date.now(),
+              }
             : null,
+          deviceIdHint,
         };
       }
       case 'boeyu':
       case 'none':
       default:
         return {
-          deviceKey: this.identity.extractDeviceKey(ctx),
+          deviceKey,
           token: this.identity.extractToken(ctx),
           direct: null,
+          deviceIdHint,
         };
     }
   }
@@ -169,13 +200,27 @@ export class IdentityRunnerService {
     if (opts.isSessionEndpoint && json.status === 200) {
       const token = pickFromList(d, ['token', 'access_token', 'sessionId']) ?? opts.token;
       const userName = displayUserName(d);
+      const deviceKeyCandidates = [
+        ...extractDeviceIdHints({ headers: {}, query: ctx.query, body: ctx.body, rawBodyText: ctx.rawBodyText }),
+        pickFromList(d, ['boeyu_device_id', 'boeyu_share_device_id', 'device_id', 'DEVICE_KEY']),
+        opts.deviceKey,
+      ];
       const deviceKey = pickFromList(d, ['device_key', 'deviceKey', 'deviceId']) ?? opts.deviceKey;
-      // userId / uid 与 userName 是两条独立线索：有的响应只给 uid，用户名必须留空
-      // F12.1：身份值统一过加密串清洗，RSA deviceKey 密文不允许落成 accountKey
-      const accountKey = sanitizeIdentityValue(pickFromList(d, ['userId', 'user_id', 'uid', 'accountKey', 'id']));
-      if (userName || accountKey) {
-        this.identity.remember({ token, userName: userName ?? null, accountKey, deviceKey });
-        return { userName: userName ?? null, accountKey, deviceKey, lastSeenAt: Date.now() };
+      // userId / uid 与 userName 是两条独立线索：有的响应只给 uid，用户名必须留空。
+      // F12.1：RSA 密文清洗；v0.9.6：16 位 hex 设备号只留作 deviceIdHint，不冒充真人 accountKey。
+      const userIdCandidate = pickFromList(d, ['userId', 'user_id', 'uid', 'accountKey', 'id']);
+      const accountKey = sanitizeIdentityValue(userIdCandidate);
+      const deviceIdHint = pickShortDeviceId([...deviceKeyCandidates, userIdCandidate]);
+      const safeAccountKey = isShortDeviceId(accountKey) ? null : accountKey;
+      if (userName || safeAccountKey) {
+        this.identity.remember({ token, userName: userName ?? null, accountKey: safeAccountKey, deviceKey });
+        return {
+          userName: userName ?? null,
+          accountKey: safeAccountKey,
+          deviceKey,
+          deviceIdHint,
+          lastSeenAt: Date.now(),
+        };
       }
       return null;
     }
@@ -183,10 +228,19 @@ export class IdentityRunnerService {
     if (opts.isStrategy && opts.token) {
       const userName = displayUserName(d);
       const deviceKey = pickFromList(d, ['device_key', 'deviceKey', 'deviceId']) ?? opts.deviceKey;
-      const accountKey = sanitizeIdentityValue(pickFromList(d, ['userId', 'user_id', 'uid', 'accountKey', 'id']));
-      if (userName || accountKey) {
-        this.identity.remember({ token: opts.token, userName: userName ?? null, accountKey, deviceKey });
-        return { userName: userName ?? null, accountKey, deviceKey, lastSeenAt: Date.now() };
+      const userIdCandidate = pickFromList(d, ['userId', 'user_id', 'uid', 'accountKey', 'id']);
+      const accountKey = sanitizeIdentityValue(userIdCandidate);
+      const deviceIdHint = pickShortDeviceId([deviceKey, userIdCandidate, opts.deviceKey]);
+      const safeAccountKey = isShortDeviceId(accountKey) ? null : accountKey;
+      if (userName || safeAccountKey) {
+        this.identity.remember({ token: opts.token, userName: userName ?? null, accountKey: safeAccountKey, deviceKey });
+        return {
+          userName: userName ?? null,
+          accountKey: safeAccountKey,
+          deviceKey,
+          deviceIdHint,
+          lastSeenAt: Date.now(),
+        };
       }
     }
     return null;
@@ -197,14 +251,16 @@ export class IdentityRunnerService {
     if (!mod || !mod.enabled || mod.kind !== 'boeyu') return null;
     if (json.status !== 200) return null;
     const d = (json.data ?? {}) as Record<string, unknown>;
+    const deviceKey = pickFromList(d, ['device_key', 'deviceKey', 'deviceId']) ?? hint.deviceKey;
+    const userIdCandidate = pickFromList(d, ['userId', 'user_id', 'uid', 'accountKey', 'id']);
+    // F12.1：uid 优先且过加密串清洗；v0.9.6：16 位 hex 设备号不冒充 accountKey
+    const uid = sanitizeIdentityValue(userIdCandidate);
+    const accountKey = (!isShortDeviceId(uid) ? uid : null) ?? accountKeyFromDeviceClue(hint.deviceKey) ?? 'unknown';
     return {
-      // F12.1：uid 优先且过加密串清洗；密文 deviceKey 不允许冒充 accountKey
-      accountKey:
-        sanitizeIdentityValue(pickFromList(d, ['userId', 'user_id', 'uid', 'accountKey', 'id'])) ??
-        sanitizeIdentityValue(hint.deviceKey) ??
-        'unknown',
+      accountKey,
       userName: displayUserName(d),
-      deviceKey: pickFromList(d, ['device_key', 'deviceKey', 'deviceId']) ?? hint.deviceKey,
+      deviceKey,
+      deviceIdHint: pickShortDeviceId([deviceKey, userIdCandidate, hint.deviceKey]),
       token: hint.token,
     };
   }

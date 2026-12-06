@@ -36,6 +36,25 @@ export function safeIdentity(value: string | null | undefined): string | null {
   return v;
 }
 
+/** v0.9.6：16 位 hex = boeyu_device_id（未反查到真人时显示 did + 「待识别」） */
+export const SHORT_DEVICE_ID_RE = /^[0-9a-f]{16}$/i;
+
+/** 是否待反查的设备号（32 位 uid / FZ 账号 / 中文名均不命中） */
+export function isPendingDeviceIdentity(value: string | null | undefined): boolean {
+  const v = safeIdentity(value);
+  return Boolean(v && SHORT_DEVICE_ID_RE.test(v));
+}
+
+/** 身份展示：待识别设备号追加标注，避免运维把 did 当真人账号 */
+export function displayIdentityWithPending(
+  value: string | null | undefined,
+  pendingLabel: string,
+): string {
+  const v = safeIdentity(value);
+  if (!v) return '';
+  return isPendingDeviceIdentity(v) ? `${v}（${pendingLabel}）` : v;
+}
+
 /** 卡片内超长值的展示截断长度（超出部分走 tooltip 看全文） */
 export const IDENTITY_MAX_DISPLAY = 48;
 

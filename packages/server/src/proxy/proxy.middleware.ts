@@ -30,6 +30,8 @@ import { RuleStatsService } from '../rules/rule-stats.service';
 import { DeviceIdentityService } from '../traffic/device-identity.service';
 import { extractDeviceIds } from '../traffic/device-identity';
 import { sanitizeIdentityValue } from '../common/identity-sanitize';
+import { extractDeviceIdHints, isShortDeviceId, pickShortDeviceId } from '../gateway/device-id-hints';
+import { IdentityMergeService, type DeviceIdentityResolution } from '../traffic/identity-merge.service';
 import { readInboundTlsMs } from '../gateway/inbound-tls';
 import { requestUpstream } from './upstream-client';
 import { detectExploitProbe } from './exploit-guard';
@@ -254,6 +256,13 @@ export function createProxyMiddleware(app: INestApplication) {
     const identityRunner = app.get(IdentityRunnerService);
     const ruleStats = app.get(RuleStatsService);
     const deviceIdentityService = app.get(DeviceIdentityService);
+    // 测试夹具只提供其关心的 provider；身份归集缺失时降级为「待识别落库」，不断流
+    let identityMerge: IdentityMergeService | null = null;
+    try {
+      identityMerge = app.get(IdentityMergeService);
+    } catch {
+      /* 无身份归集服务：跳过反查，原请求照常落库 */
+    }
 
     const incomingHeaders = req.headers as Record<string, unknown>;
     const reqContentType = (req.headers['content-type'] as string | undefined) ?? null;
@@ -480,6 +489,18 @@ export function createProxyMiddleware(app: INestApplication) {
     const hint = identityRunner.inspect(effectiveMod, ctx);
     const kind = classifyKind(pathOnly, [/Login/i, /login/, /qrCode/]);
 
+    // v0.9.6：16 位 hex 设备号（boeyu_device_id）不是真人账号。
+    // 请求侧字段（boeyu_device_id / boeyu_share_device_id / device_id / DEVICE_KEY）
+    // 统一归一为设备线索；命中后加入 deviceIds，落库后反查真人并批量归集历史。
+    const pendingDeviceId = pickShortDeviceId([
+      ...extractDeviceIdHints({ headers: incomingHeaders, query: queryParams, body: ctx.body, rawBodyText: ctx.rawBodyText }),
+      hint.deviceIdHint,
+      hint.deviceKey,
+    ]);
+    if (pendingDeviceId && !deviceIds.some((d) => d.toUpperCase() === pendingDeviceId)) {
+      deviceIds.push(pendingDeviceId);
+    }
+
     // ---------- 封禁 ----------
     if (hint.deviceKey) {
       const banned = await bannedService.isBanned(hint.deviceKey);
@@ -535,7 +556,9 @@ export function createProxyMiddleware(app: INestApplication) {
       });
     }
 
-    const accountKeyOut = known?.accountKey ?? userKey ?? null;
+    // v0.9.6：设备号绝不冒充 accountKey（包括旧身份映射里残留的 16 位 hex）
+    const knownAccountKey = known?.accountKey && !isShortDeviceId(known.accountKey) ? known.accountKey : null;
+    const accountKeyOut = knownAccountKey ?? (userKey && !isShortDeviceId(userKey) ? userKey : null);
     const deviceKeyOut = known?.deviceKey ?? hint.deviceKey ?? null;
 
     if (deviceKeyOut) void sessions.touchByDevice(deviceKeyOut, known?.userName ?? null, accountKeyOut);
@@ -1373,6 +1396,20 @@ export function createProxyMiddleware(app: INestApplication) {
     }
 
     const geo = await geoPromise;
+
+    // v0.9.6：设备号反查真人——此时响应已 res.end，5s 超时不会阻塞客户端；
+    // 反查失败 deviceResolution.ok=false，下面仍按 did 落库（不丢记录）。
+    let deviceResolution: DeviceIdentityResolution | null = null;
+    if (pendingDeviceId) {
+      try {
+        deviceResolution = identityMerge ? await identityMerge.resolve(pendingDeviceId) : null;
+      } catch (e) {
+        logger.warn(`设备号自动反查异常(${pendingDeviceId})，按待识别落库: ${String(e)}`);
+      }
+    }
+    const resolvedAccountKey =
+      resolvedIdentity?.accountKey && !isShortDeviceId(resolvedIdentity.accountKey) ? resolvedIdentity.accountKey : null;
+
     const log = await trafficService.record({
       method,
       path: pathOnly,
@@ -1407,8 +1444,9 @@ export function createProxyMiddleware(app: INestApplication) {
       timingTlsMs: up.timing.tlsMs,
       timingTtfbMs: up.timing.ttfbMs,
       timingDownloadMs: up.timing.downloadMs,
-      userName: resolvedIdentity?.userName ?? null,
-      accountKey: resolvedIdentity?.accountKey ?? accountKeyOut,
+      // 真人优先：反查结果 > 响应补全 > 裸设备号（前端标「待识别」）
+      userName: deviceResolution?.userName ?? resolvedIdentity?.userName ?? pendingDeviceId ?? null,
+      accountKey: deviceResolution?.accountKey ?? resolvedAccountKey ?? accountKeyOut,
       deviceKey: resolvedIdentity?.deviceKey ?? deviceKeyOut,
       tokenHash,
       deviceIds,
@@ -1428,13 +1466,21 @@ export function createProxyMiddleware(app: INestApplication) {
               ? `rewrite×${responseRules.length}`
               : undefined,
     });
+    // v0.9.6：反查成功后批量归集历史行（当前行已落库，同一 WHERE 一并覆盖）。
+    // fire-and-forget：归集失败只记日志，绝不影响本请求或后续请求。
+    if (pendingDeviceId && deviceResolution?.ok && deviceResolution.accountKey) {
+      void identityMerge?.mergeHistory(pendingDeviceId, deviceResolution).catch((e) => {
+        logger.warn(`历史身份归集异常(${pendingDeviceId}): ${String(e)}`);
+      });
+    }
+
     // deviceId 绑定（F10.5）：响应发出后 fire-and-forget，失败静默，绝不影响转发。
     if (deviceIds.length > 0) {
       const geoText = geo ? `${geo.country}${geo.region ? ' ' + geo.region : ''}${geo.city ? ' ' + geo.city : ''}`.trim() : '';
       void deviceIdentityService
         .observe(deviceIds, clientIp, geoText, {
-          accountKey: resolvedIdentity?.accountKey ?? accountKeyOut,
-          userName: resolvedIdentity?.userName ?? null,
+          accountKey: deviceResolution?.accountKey ?? resolvedAccountKey ?? accountKeyOut,
+          userName: deviceResolution?.userName ?? resolvedIdentity?.userName ?? null,
           deviceKey: resolvedIdentity?.deviceKey ?? deviceKeyOut,
         })
         .catch(() => undefined);

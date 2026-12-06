@@ -15,6 +15,8 @@ export interface Identity {
   deviceKey: string | null;
   /** 最后一次命中时间（毫秒时间戳），用于 TTL 判定 */
   lastSeenAt: number;
+  /** v0.9.6：16 位 hex 设备号线索（待反查真人，绝不当 accountKey） */
+  deviceIdHint?: string | null;
 }
 
 export interface RememberInput {

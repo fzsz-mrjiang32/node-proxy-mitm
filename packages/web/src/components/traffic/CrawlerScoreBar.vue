@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import LucideIcon from '../LucideIcon.vue';
+import CrawlerRadarChart from './CrawlerRadarChart.vue';
 import {
   addCrawlerPathMark,
   fetchCrawlerPathMarks,
@@ -9,33 +10,19 @@ import {
   removeCrawlerPathMark,
 } from '../../api';
 import { t } from '../../i18n';
-import type { CrawlerDimensionHit, CrawlerHits, CrawlerLabel, CrawlerPathMark, TrafficRow } from '../../types';
+import {
+  crawlerRadarPoints,
+  parseCrawlerHits,
+  type CrawlerDimensionKey,
+} from '../../utils/crawler-radar';
+import type { CrawlerHits, CrawlerLabel, CrawlerPathMark, TrafficRow } from '../../types';
 
-/** 顶部常驻的爬虫特征度条：0–100 分数 + 高/中/低 + 三维依据 + 手动标记入口。 */
+/** 顶部常驻的爬虫特征度条：0–100 分数 + 高/中/低 + 七维依据 + 蜘蛛图 + 手动标记入口。 */
 const props = defineProps<{ row: TrafficRow }>();
 const emit = defineEmits<{ changed: [] }>();
 
-const emptyHit: CrawlerDimensionHit = { hit: false, evidence: '' };
-
-function parseHit(value: unknown): CrawlerDimensionHit {
-  if (!value || typeof value !== 'object') return { ...emptyHit };
-  const obj = value as Partial<CrawlerDimensionHit>;
-  return {
-    hit: obj.hit === true,
-    evidence: typeof obj.evidence === 'string' ? obj.evidence : '',
-  };
-}
-
-const hits = computed<CrawlerHits>(() => {
-  const raw = props.row.crawlerHits;
-  if (!raw) return { path: { ...emptyHit }, header: { ...emptyHit }, cors: { ...emptyHit } };
-  try {
-    const value = JSON.parse(raw) as Partial<CrawlerHits>;
-    return { path: parseHit(value.path), header: parseHit(value.header), cors: parseHit(value.cors) };
-  } catch {
-    return { path: { ...emptyHit }, header: { ...emptyHit }, cors: { ...emptyHit } };
-  }
-});
+const hits = computed<CrawlerHits>(() => parseCrawlerHits(props.row.crawlerHits));
+const radarPoints = computed(() => crawlerRadarPoints(hits.value));
 
 const score = computed(() => {
   const n = props.row.crawlerScore;
@@ -50,32 +37,28 @@ const label = computed<CrawlerLabel>(() => {
 const labelClass = computed(() => `crawler-bar--${label.value}`);
 
 interface DimensionView {
-  key: 'path' | 'header' | 'cors';
+  key: CrawlerDimensionKey;
   labelKey: string;
+  /** 维度说明（hover 展示，zh/en 成对） */
+  descKey: string;
   hit: boolean;
   evidence: string;
+  score: number;
+  weight: number;
 }
 
-const dimensions = computed<DimensionView[]>(() => [
-  {
-    key: 'path',
-    labelKey: 'crawler.dimension.path',
-    hit: hits.value.path.hit,
-    evidence: hits.value.path.evidence || t('common.none'),
-  },
-  {
-    key: 'header',
-    labelKey: 'crawler.dimension.header',
-    hit: hits.value.header.hit,
-    evidence: hits.value.header.evidence || t('common.none'),
-  },
-  {
-    key: 'cors',
-    labelKey: 'crawler.dimension.cors',
-    hit: hits.value.cors.hit,
-    evidence: hits.value.cors.evidence || t('common.none'),
-  },
-]);
+/** 七维明细（含每维得分/权重），顺序与后端 CRAWLER_WEIGHTS 一致 */
+const dimensions = computed<DimensionView[]>(() =>
+  radarPoints.value.map((point) => ({
+    key: point.key,
+    labelKey: point.labelKey,
+    descKey: `crawler.dim.${point.key}Desc`,
+    hit: point.hit,
+    evidence: point.evidence || t('common.none'),
+    score: point.score,
+    weight: point.weight,
+  })),
+);
 
 const evidenceOpen = ref(false);
 const marksOpen = ref(false);
@@ -178,12 +161,20 @@ watch(
     </div>
 
     <div v-if="evidenceOpen" class="crawler-detail">
-      <div v-for="dim in dimensions" :key="dim.key" class="dim-row">
-        <span class="dim-name">{{ t(dim.labelKey) }}</span>
-        <span class="dim-hit" :class="dim.hit ? 'dim-hit--yes' : 'dim-hit--no'">
-          {{ dim.hit ? t('crawler.hit') : t('crawler.miss') }}
-        </span>
-        <span class="dim-evidence mono">{{ dim.evidence }}</span>
+      <div class="crawler-detail-grid">
+        <CrawlerRadarChart :points="radarPoints" />
+        <div class="dim-list">
+          <div v-for="dim in dimensions" :key="dim.key" class="dim-row">
+            <span class="dim-name" :title="t(dim.descKey)">
+              {{ t(dim.labelKey) }}
+              <span class="dim-weight mono">{{ dim.score }}/{{ dim.weight }}</span>
+            </span>
+            <span class="dim-hit" :class="dim.hit ? 'dim-hit--yes' : 'dim-hit--no'">
+              {{ dim.hit ? t('crawler.hit') : t('crawler.miss') }}
+            </span>
+            <span class="dim-evidence mono">{{ dim.evidence }}</span>
+          </div>
+        </div>
       </div>
 
       <div class="marks-head">
@@ -313,11 +304,28 @@ watch(
   flex-direction: column;
   gap: 7px;
 }
+.crawler-detail-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 42%) minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+}
+.dim-list {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
 .dim-row {
   display: grid;
-  grid-template-columns: minmax(82px, 26%) 44px minmax(0, 1fr);
+  grid-template-columns: minmax(82px, 38%) 38px minmax(0, 1fr);
   align-items: baseline;
   gap: 8px;
+}
+.dim-weight {
+  color: var(--muted);
+  font-size: 10px;
+  margin-left: 4px;
 }
 .dim-name {
   font-size: 11.5px;
@@ -376,10 +384,23 @@ watch(
   font-size: 12px;
   color: var(--ink-2);
 }
+/* 移动端：雷达图在上、七维明细在下，360px 可用 */
+@media (max-width: 720px) {
+  .crawler-detail-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+}
 @media (max-width: 420px) {
   .dim-row {
-    grid-template-columns: minmax(72px, 30%) 38px minmax(0, 1fr);
+    grid-template-columns: minmax(72px, 38%) 36px minmax(0, 1fr);
     gap: 5px;
+  }
+  .dim-name {
+    font-size: 11px;
+  }
+  .dim-evidence {
+    font-size: 10px;
   }
 }
 </style>

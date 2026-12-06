@@ -20,6 +20,7 @@ import type {
   IpIdentitySort,
   CrawlerPathMark,
   HostHtmlInput,
+  IdentityMergeResult,
   JsonSample,
   KickResult,
   ManagedFile,
@@ -1147,6 +1148,19 @@ export async function lookupDeviceUsers(deviceId: string): Promise<DeviceLookupR
     { deviceId },
   );
   return data.lookupDeviceUsers;
+}
+
+/** v0.9.6：后台重试 deviceId 反查真人 + 历史批量归集 */
+export async function retryDeviceLookup(deviceId: string): Promise<IdentityMergeResult> {
+  const data = await gql<{ retryDeviceLookup: IdentityMergeResult }>(
+    `mutation RetryDeviceLookup($deviceId: String!) {
+      retryDeviceLookup(deviceId: $deviceId) {
+        ok message deviceId accountKey userName encryptedToken matched
+      }
+    }`,
+    { deviceId },
+  );
+  return data.retryDeviceLookup;
 }
 
 /** 反查预览一键写入 DeviceIdentity.users（合并去重上限 20） */

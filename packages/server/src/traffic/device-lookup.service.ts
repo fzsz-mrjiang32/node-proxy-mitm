@@ -200,6 +200,35 @@ export class DeviceLookupService {
   }
 
   /**
+   * v0.9.6 自动身份归集专用入口。
+   *
+   * 与 UI 手动预览 lookup() 的区别：手动预览受 deviceLookupEnabled 总开关约束；
+   * 自动反查是流量落库链路的一部分（16 位 hex deviceId → 真人），
+   * 因此总是走 ygk query 协议，但仍严格遵守：
+   *   - 仅 query 接口 + 登录端点黑名单校验（lookupViaYgk 内做）；
+   *   - 5s 超时、失败 ok:false 不 throw；
+   *   - 不携带任何凭据头；响应 token 丢弃不存。
+   * 运维可用 AUTO_DEVICE_LOOKUP_DISABLED=1 全局关闭自动反查（不影响手动预览）。
+   */
+  async lookupAuto(deviceId: string, fetchImpl: YgkFetchLike = fetch): Promise<DeviceLookupResult> {
+    const empty: DeviceLookupResult = { ok: false, message: null, users: [] };
+    const key = String(deviceId ?? '').trim();
+    if (!key) return { ...empty, message: 'deviceId 不能为空' };
+    const flag = String(process.env.AUTO_DEVICE_LOOKUP_DISABLED ?? '').trim().toLowerCase();
+    if (flag === '1' || flag === 'true' || flag === 'yes') {
+      return { ...empty, message: '自动反查已通过 AUTO_DEVICE_LOOKUP_DISABLED 关闭' };
+    }
+    let endpoint = '';
+    try {
+      const cfg = await this.appConfig.get();
+      endpoint = String(cfg.deviceLookupUrl ?? '').trim();
+    } catch {
+      // 配置读取失败不阻断身份归集：端点回退 DEFAULT_YGK_LOOKUP_URL
+    }
+    return this.lookupViaYgk(key, { deviceLookupUrl: endpoint }, fetchImpl);
+  }
+
+  /**
    * ygk 协议反查（F12.3）：端点缺省回退 DEFAULT_YGK_LOOKUP_URL；
    * 登录黑名单照查（铁律，/token/i 是对 URL 检查，queryUserByDeviceKey 不命中）。
    */

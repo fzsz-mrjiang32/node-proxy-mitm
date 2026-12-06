@@ -795,3 +795,15 @@ export class DeviceLookupResultModel {
   @Field(() => String, { nullable: true }) message?: string | null;
   @Field(() => [DeviceUserModel]) users!: DeviceUserModel[];
 }
+
+/** v0.9.6：deviceId 反查真人 + 历史批量归集结果 */
+@ObjectType('IdentityMergeResult')
+export class IdentityMergeResultModel {
+  @Field() ok!: boolean;
+  @Field(() => String, { nullable: true }) message?: string | null;
+  @Field() deviceId!: string;
+  @Field(() => String, { nullable: true }) accountKey?: string | null;
+  @Field(() => String, { nullable: true }) userName?: string | null;
+  @Field(() => String, { nullable: true }) encryptedToken?: string | null;
+  @Field(() => Number) matched!: number;
+}
