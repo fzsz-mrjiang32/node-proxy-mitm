@@ -25,6 +25,10 @@ import { MASK } from '../common/redact';
 import { AssetService } from '../rules/asset.service';
 import { extOf, inferContentType } from '../rules/content-type';
 import { buildRuleTrace, type RuleTraceEntry } from '../rules/rule-trace';
+import { RuleStatsService } from '../rules/rule-stats.service';
+import { DeviceIdentityService } from '../traffic/device-identity.service';
+import { extractDeviceIds } from '../traffic/device-identity';
+import { readInboundTlsMs } from '../gateway/inbound-tls';
 import { requestUpstream } from './upstream-client';
 import { detectExploitProbe } from './exploit-guard';
 import { ResponseCache, buildCacheKey, isCacheable, isCacheableBody } from './response-cache';
@@ -32,6 +36,7 @@ import { SiteService, siteUpstreamBase, upstreamPathFor } from '../gateway/site.
 import { IdentityRunnerService } from '../gateway/identity-runner.service';
 import { IdentityModuleService } from '../gateway/identity-module.service';
 import { BannedIpService } from '../traffic/banned-ip.service';
+import { WafAccessService } from '../traffic/waf-access.service';
 import { UserGroupService } from '../traffic/user-group.service';
 
 const ALLOWED_METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS']);
@@ -53,6 +58,45 @@ const UPSTREAM_TIMEOUT_MS = 15_000;
 const REDIRECT_STATUSES = [301, 302, 307, 308];
 /** redirect 目标长度上限，防止塞超长 URL 进响应头 */
 const MAX_REDIRECT_TARGET_LEN = 2048;
+/** TrafficLog.hitRuleIds 上限：只存"匹配且条件通过"的规则 id（FIFO，F10.19） */
+const MAX_HIT_RULE_IDS = 20;
+
+/**
+ * 计算规则透传（passthroughMode='url'）的目标 URL（F10.17）。
+ * - prefix  ：passthroughUrl + 原请求 path+query
+ * - custom  ：passthroughUrl + passthroughPathPrefix + 原路径
+ * - fixed   ：passthroughUrl + passthroughPathPrefix + query
+ * 非法 URL / 计算异常返回 null（调用方降级 inherit 行为并 warn，不 throw 不 5xx）。
+ */
+export function computePassthroughTarget(
+  rule: { passthroughUrl?: string | null; passthroughPathMode?: string | null; passthroughPathPrefix?: string | null },
+  pathOnly: string,
+  queryString: string,
+): URL | null {
+  try {
+    const base = String(rule.passthroughUrl ?? '').trim();
+    if (!base) return null;
+    // 相对路径解析需以 / 结尾的基路径，否则最后一段会被替换（/v2 + user → /user）
+    const baseUrl = base.endsWith('/') ? base : `${base}/`;
+    const base_url = new URL(baseUrl);
+    if (base_url.protocol !== 'http:' && base_url.protocol !== 'https:') return null;
+    const mode = String(rule.passthroughPathMode ?? 'prefix');
+    const prefix = String(rule.passthroughPathPrefix ?? '').replace(/^\/+/, '');
+    let rel: string;
+    if (mode === 'fixed') {
+      rel = prefix + (queryString ? `?${queryString}` : '');
+    } else if (mode === 'custom') {
+      const original = pathOnly.replace(/^\/+/, '');
+      rel = prefix + original + (queryString ? `?${queryString}` : '');
+    } else {
+      // prefix：带原请求路径与查询串
+      rel = pathOnly.replace(/^\/+/, '') + (queryString ? `?${queryString}` : '');
+    }
+    return new URL(rel, base_url);
+  } catch {
+    return null;
+  }
+}
 
 /**
  * 校验 redirect 目标，非法返回 null（调用方降级 502）。
@@ -82,9 +126,14 @@ export function sanitizeRedirectTarget(raw: string): string | null {
 }
 
 /**
- * mockBody 的 Content-Type 嗅探：默认 JSON 信封；一眼能看出是 HTML / XML 的
- * 标记成对应类型，避免浏览器把网页当纯文本或触发下载。
+ * mockBody 的 Content-Type 嗅探（F10.25 修复）：
+ * 识别链 = HTML/XML 前缀正则 → JSON.parse 严格校验 → text/plain 兜底。
+ * 解析成功（对象/数组/标量字面量）才标 application/json；
+ * robots.txt / 截断 JSON / 空串等一律回退 text/plain（取代旧"无条件 JSON"兜底）。
+ * body > 1MB 跳过解析直接 plain（防热路径超大 mockBody 的解析开销）。
  */
+const SNIFF_JSON_MAX_BYTES = 1024 * 1024;
+
 export function sniffMockContentType(body: string): { wire: string; base: string } {
   const head = body.slice(0, 512).trimStart().toLowerCase();
   if (/^<(!doctype\s+html|html[\s>]|head[\s>]|body[\s>]|div[\s>]|script[\s>]|style[\s>]|svg[\s>]|table[\s>])/.test(head)) {
@@ -93,7 +142,16 @@ export function sniffMockContentType(body: string): { wire: string; base: string
   if (/^(<\?xml|<xml[\s>])/.test(head)) {
     return { wire: 'application/xml; charset=utf-8', base: 'application/xml' };
   }
-  return { wire: 'application/json; charset=utf-8', base: 'application/json' };
+  // JSON 严格校验：解析成功才是 JSON；失败（含截断 JSON / robots.txt / 空串）一律 plain
+  if (Buffer.byteLength(body, 'utf8') <= SNIFF_JSON_MAX_BYTES) {
+    try {
+      JSON.parse(body);
+      return { wire: 'application/json; charset=utf-8', base: 'application/json' };
+    } catch {
+      /* 非 JSON：走 text/plain 兜底 */
+    }
+  }
+  return { wire: 'text/plain; charset=utf-8', base: 'text/plain' };
 }
 
 interface SessionEnvelope {
@@ -192,15 +250,93 @@ export function createProxyMiddleware(app: INestApplication) {
     const bannedService = app.get(BannedService);
     const siteService = app.get(SiteService);
     const identityRunner = app.get(IdentityRunnerService);
+    const ruleStats = app.get(RuleStatsService);
+    const deviceIdentityService = app.get(DeviceIdentityService);
 
     const incomingHeaders = req.headers as Record<string, unknown>;
     const reqContentType = (req.headers['content-type'] as string | undefined) ?? null;
     const reqBodyText = reqBodyBuf.length > 0 ? reqBodyBuf.toString('utf8') : null;
 
+    // ---------- deviceId 提取（F10.5） ----------
+    // 放在 IP 封禁判定之前：被封请求同样要记 deviceIds，流量页才查得到。
+    // 纯函数内部 try/catch 不 throw，提取失败返回空数组，转发不受影响。
+    const deviceIds = extractDeviceIds({ query: queryParams, reqBodyText, reqContentType });
+    // 客户端入站 TLS 握手合计（代理视角；明文入站/取值失败为 null，不伪造）
+    const timingInboundTlsMs = readInboundTlsMs(req);
+
     const clientIp = pickClientIp(req);
     // 归属查询不阻塞转发：响应发出后再 await（私网立即返回，公网失败静默）
     const geoPromise = clientIp ? lookupGeo(clientIp) : Promise.resolve(null);
     const localPort = (req.socket as { localPort?: number } | undefined)?.localPort ?? 0;
+
+    // ---------- WAF 访问控制（F10.22，早于 IP 封禁） ----------
+    // 执行顺序铁律（G.13）：①管理员保护 → ②白名单 → ③黑名单 → ④IP 封禁(既有) → …
+    // 白名单命中必须豁免后续一切拦截（含 IP 封禁），所以放在最前。
+    // geo 等待上限：race 800ms，超时按属地未知处理（geo 类规则不命中，fail-open 不误伤）。
+    let wafHit: string | null = null;
+    try {
+      const wafAccess = app.get(WafAccessService);
+      if (await wafAccess.isProtectedIp(clientIp)) {
+        // ① 管理员豁免：任何黑名单/地域规则配置错误都拦不到控制台；同样记 wafHit 便于排查
+        wafHit = JSON.stringify({ list: 'whitelist', kind: 'admin', ruleId: '', method: 'drop', action: 'allow' });
+      } else {
+        const geoForWaf = await Promise.race([
+          geoPromise.then((g) => g ?? null).catch(() => null),
+          sleep(800).then(() => null),
+        ]);
+        const verdict = await wafAccess.evaluate(clientIp, geoForWaf);
+        if (verdict.action === 'allow') {
+          // ② 白名单命中：放行进入既有链路（跳过黑名单与 IP 封禁判定）
+          wafHit = JSON.stringify({ ...verdict.hit, action: 'allow' });
+        } else if (verdict.action === 'block') {
+          // ③ 黑名单命中：按 method 处置（drop 断连落 999 / status403 落 403）
+          const hitText = JSON.stringify({ ...verdict.hit, action: 'block' });
+          let status = 999;
+          if (verdict.hit.method === 'status403') {
+            status = 403;
+            res.statusCode = 403;
+            res.setHeader('content-type', 'text/plain; charset=utf-8');
+            res.end('Forbidden: blocked by WAF access control');
+          } else {
+            req.socket?.destroy();
+          }
+          const geoText =
+            geoForWaf && geoForWaf.country
+              ? `${geoForWaf.country}${geoForWaf.region ? ' ' + geoForWaf.region : ''}${geoForWaf.city ? ' ' + geoForWaf.city : ''}`.trim()
+              : '';
+          await trafficService
+            .record({
+              method,
+              path: pathOnly,
+              query: queryString || null,
+              reqHeaders: incomingHeaders,
+              reqBody: reqBodyBuf,
+              reqContentType,
+              status,
+              respHeaders: status === 403 ? { 'content-type': 'text/plain; charset=utf-8' } : {},
+              respBody: Buffer.alloc(0),
+              respContentType: status === 403 ? 'text/plain' : null,
+              durationMs: Date.now() - started,
+              matchedRuleId: null,
+              upstreamUrl: null,
+              clientIp,
+              clientIpGeo: geoText,
+              deviceIds,
+              timingInboundTlsMs,
+              wafHit: hitText,
+              kind: 'api',
+              siteId: null,
+              siteName: null,
+              note: 'waf_access',
+            })
+            .catch(() => undefined);
+          return;
+        }
+      }
+    } catch (e) {
+      // 判定异常按放行处理：配置写坏不能断流（与封禁判定同口径）
+      logger.warn(`WAF 访问控制判定失败，按放行处理: ${String(e)}`);
+    }
 
     // ---------- IP 封禁（早于站点解析与设备封禁） ----------
     // 封禁是管理员显式操作，不受插件开关控制（否则会出现"封了但不生效"）。
@@ -237,6 +373,8 @@ export function createProxyMiddleware(app: INestApplication) {
             upstreamUrl: null,
             clientIp,
             clientIpGeo: geo ? `${geo.country}${geo.region ? ' ' + geo.region : ''}${geo.city ? ' ' + geo.city : ''}`.trim() : '',
+            deviceIds,
+            timingInboundTlsMs,
             kind: 'api',
             siteId: null,
             siteName: null,
@@ -299,6 +437,9 @@ export function createProxyMiddleware(app: INestApplication) {
               // TrafficLog 没有 note 列：把拦截原因落到 errorType，便于流量页筛出来
               errorType: 'block_exploits',
               clientIp,
+              deviceIds,
+              timingInboundTlsMs,
+              wafHit,
               kind: classifyKind(pathOnly, []),
               siteId: resolvedSite.id,
               siteName: resolvedSite.name,
@@ -350,6 +491,9 @@ export function createProxyMiddleware(app: INestApplication) {
           upstreamUrl: null,
           clientIp,
           deviceKey: hint.deviceKey,
+          deviceIds,
+          timingInboundTlsMs,
+          wafHit,
           userName: null,
           accountKey: hint.deviceKey,
           tokenHash: null,
@@ -427,6 +571,18 @@ export function createProxyMiddleware(app: INestApplication) {
       }
     });
 
+    // ---------- 规则匹配计数（F10.19） ----------
+    // 匹配口径 = 条件评估命中（requestPassedIds）；地址命中但条件未通过的不计。
+    // 只挂真实转发链路；dry-run / 规则页预览不计数（避免污染统计）。
+    // try/catch 不 throw：统计失败绝不影响转发。
+    const requestPassedIds = new Set(requestRules.map((r) => r.id));
+    const hitRuleIds: string[] = [...requestPassedIds].slice(0, MAX_HIT_RULE_IDS);
+    try {
+      for (const id of hitRuleIds) ruleStats.recordMatch(id, new Date());
+    } catch (e) {
+      logger.warn(`规则匹配计数失败: ${String(e)}`);
+    }
+
     // 动作优先级：drop > redirect > block > mock > rewrite（每种动作各取第一条命中的规则）
     const dropRule = requestRules.find((r) => r.action === 'drop') ?? null;
     const redirectRule = requestRules.find((r) => r.action === 'redirect') ?? null;
@@ -439,7 +595,6 @@ export function createProxyMiddleware(app: INestApplication) {
     // 与「实际执行了哪条」无关。于是 matchPath='*' 的 WAF 规则只要优先级靠前，
     // 流量面板就恒显示「已匹配」，哪怕它一条条件都没满足。
     // 现在分开记：matchedRuleId=真执行的那条，matchedRules=全部匹配 + 执行状态。
-    const requestPassedIds = new Set(requestRules.map((r) => r.id));
     /** 真正执行了动作的规则 */
     const traceApplied = new Set<string>();
     /** 一旦早退（drop/redirect/block/mock），后面的规则不再执行 */
@@ -460,6 +615,12 @@ export function createProxyMiddleware(app: INestApplication) {
     const markApplied = (rule: { id: string; action: string }, shortCircuit = false): void => {
       traceApplied.add(rule.id);
       if (shortCircuit) traceShortCircuit = { id: rule.id, action: rule.action };
+      // 执行计数（F10.19）：applied 才计；被接管/短路的规则计匹配不计执行。
+      try {
+        ruleStats.recordExec(rule.id, new Date());
+      } catch {
+        /* 统计失败不影响转发 */
+      }
     };
 
     /**
@@ -516,6 +677,10 @@ export function createProxyMiddleware(app: INestApplication) {
       accountKey: accountKeyOut,
       deviceKey: deviceKeyOut,
       tokenHash,
+      deviceIds,
+      hitRuleIds,
+      timingInboundTlsMs,
+      wafHit,
       kind,
       siteId: resolvedSite?.id ?? null,
       siteName: resolvedSite?.name ?? null,
@@ -710,6 +875,10 @@ export function createProxyMiddleware(app: INestApplication) {
         reqSize: reqBodyBuf?.length ?? 0,
         respSize: Buffer.byteLength(body, 'utf8'),
         clientIp,
+        deviceIds,
+        hitRuleIds,
+        timingInboundTlsMs,
+        wafHit,
         timingDnsMs: 0,
         timingTcpMs: 0,
         timingTlsMs: 0,
@@ -740,12 +909,26 @@ export function createProxyMiddleware(app: INestApplication) {
     const upstreamBase = resolvedSite ? siteUpstreamBase(resolvedSite) : cfg.upstreamBase;
     let target: URL;
     try {
-      target = resolvedSite
-        ? new URL(
-            upstreamPathFor(resolvedSite, pathOnly) + (queryString ? `?${queryString}` : ''),
-            ensureSlash(upstreamBase),
-          )
-        : buildUpstreamUrl(cfg.upstreamBase, pathOnly, queryString);
+      // 规则透传 URL 模式（F10.17）：取优先级最高且 passthroughMode='url' 的规则。
+      // 计算异常 / 非法 URL 降级 inherit 行为（warn，不 throw 不 5xx）。
+      let passthroughTarget: URL | null = null;
+      const ptRule = requestRules.find(
+        (r) => r.action === 'passthrough' && (r as { passthroughMode?: string | null }).passthroughMode === 'url',
+      );
+      if (ptRule) {
+        passthroughTarget = computePassthroughTarget(ptRule as { passthroughUrl?: string; passthroughPathMode?: string; passthroughPathPrefix?: string }, pathOnly, queryString);
+        if (!passthroughTarget) {
+          logger.warn(`规则 ${ptRule.id} 透传 URL 非法，降级继承上游源站`);
+        }
+      }
+      target = passthroughTarget
+        ? passthroughTarget
+        : resolvedSite
+          ? new URL(
+              upstreamPathFor(resolvedSite, pathOnly) + (queryString ? `?${queryString}` : ''),
+              ensureSlash(upstreamBase),
+            )
+          : buildUpstreamUrl(cfg.upstreamBase, pathOnly, queryString);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       logger.error(`目标地址非法: ${msg}`);
@@ -769,6 +952,10 @@ export function createProxyMiddleware(app: INestApplication) {
         errorType: 'bad_target',
         errorMessage: msg,
         clientIp,
+        deviceIds,
+        hitRuleIds,
+        timingInboundTlsMs,
+        wafHit,
         userName: known?.userName ?? null,
         accountKey: accountKeyOut,
         deviceKey: deviceKeyOut,
@@ -894,6 +1081,10 @@ export function createProxyMiddleware(app: INestApplication) {
               reqSize: reqBodyBuf?.length ?? 0,
               respSize: hit.body.length,
               clientIp,
+              deviceIds,
+              hitRuleIds,
+              timingInboundTlsMs,
+              wafHit,
               userName: known?.userName ?? null,
               accountKey: accountKeyOut,
               deviceKey: deviceKeyOut,
@@ -949,6 +1140,10 @@ export function createProxyMiddleware(app: INestApplication) {
         errorType: err.type,
         errorMessage: msg,
         clientIp,
+        deviceIds,
+        hitRuleIds,
+        timingInboundTlsMs,
+        wafHit,
         timingDnsMs: 0,
         timingTcpMs: 0,
         timingTlsMs: 0,
@@ -1201,6 +1396,10 @@ export function createProxyMiddleware(app: INestApplication) {
       accountKey: resolvedIdentity?.accountKey ?? accountKeyOut,
       deviceKey: resolvedIdentity?.deviceKey ?? deviceKeyOut,
       tokenHash,
+      deviceIds,
+      hitRuleIds,
+      timingInboundTlsMs,
+      wafHit,
       kind,
       siteId: resolvedSite?.id ?? null,
       siteName: resolvedSite?.name ?? null,
@@ -1214,6 +1413,17 @@ export function createProxyMiddleware(app: INestApplication) {
               ? `rewrite×${responseRules.length}`
               : undefined,
     });
+    // deviceId 绑定（F10.5）：响应发出后 fire-and-forget，失败静默，绝不影响转发。
+    if (deviceIds.length > 0) {
+      const geoText = geo ? `${geo.country}${geo.region ? ' ' + geo.region : ''}${geo.city ? ' ' + geo.city : ''}`.trim() : '';
+      void deviceIdentityService
+        .observe(deviceIds, clientIp, geoText, {
+          accountKey: resolvedIdentity?.accountKey ?? accountKeyOut,
+          userName: resolvedIdentity?.userName ?? null,
+          deviceKey: resolvedIdentity?.deviceKey ?? deviceKeyOut,
+        })
+        .catch(() => undefined);
+    }
     // 活凭证只进内存（30min LRU），供 R4 重放预填与 R12 踢人复用；绝不落库明文
     if (log) {
       try {

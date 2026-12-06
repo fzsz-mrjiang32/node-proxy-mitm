@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
+import { ElMessage, ElMessageBox } from 'element-plus';
 import { Refresh } from '@element-plus/icons-vue';
 import PageHeader from '../components/PageHeader.vue';
 import TrafficDrawer from '../components/TrafficDrawer.vue';
-import { fetchTrafficPage, fetchTrafficUserOptions, gql } from '../api';
+import { banIp, fetchTrafficPage, fetchTrafficUserOptions, gql, unbanIp } from '../api';
 import { t } from '../i18n';
 import { useIsMobile } from '../composables/useMedia';
 import { formatMs, formatTime } from '../utils/time';
@@ -32,6 +33,10 @@ const filters = reactive({
   userNames: [] as string[],
   /** F9.1：会话页多选跳转时带入的 deviceKey 列表 */
   deviceKeys: [] as string[],
+  /** F10.9：业务设备号筛选（deviceIds 数组 OR 旧 deviceKey 轴） */
+  deviceId: '',
+  /** F10.19：命中规则筛选（带引号 contains） */
+  hitRuleId: '',
   method: '',
   kind: '',
   status: '',
@@ -107,10 +112,110 @@ async function loadBanState(): Promise<void> {
 function onBannedChange(ip: string, banned: boolean): void {
   if (banned) bannedSet.value.add(ip);
   else bannedSet.value.delete(ip);
+  bannedSet.value = new Set(bannedSet.value);
+}
+
+/* ---------------------- F10.18 列表行内快捷封禁 ---------------------- */
+/**
+ * 来源 IP 处直接封禁/解封（与 IP 身份页同交互：封禁带原因+处置方式弹窗，
+ * 解封二次确认）；成功后行内「已封禁」标签即时更新。
+ * 触控目标 ≥36px（.quick-ban-btn）。
+ */
+const quickBanOpen = ref(false);
+const quickBanIp = ref('');
+const quickBanReason = ref('');
+const quickBanMethod = ref<'drop' | 'status403'>('drop');
+const quickBusy = ref(false);
+
+function onQuickBanClick(ip: string): void {
+  if (!ip) return;
+  if (bannedSet.value.has(ip)) {
+    void quickUnban(ip);
+    return;
+  }
+  quickBanIp.value = ip;
+  quickBanReason.value = '';
+  quickBanMethod.value = 'drop';
+  quickBanOpen.value = true;
+}
+
+async function quickUnban(ip: string): Promise<void> {
+  try {
+    await ElMessageBox.confirm(t('traffic.unbanConfirm', { ip }), t('traffic.banIpTitle'), { type: 'warning' });
+  } catch {
+    return;
+  }
+  quickBusy.value = true;
+  try {
+    await unbanIp(ip);
+    onBannedChange(ip, false);
+    ElMessage.success(t('traffic.unbanDone'));
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  } finally {
+    quickBusy.value = false;
+  }
+}
+
+async function confirmQuickBan(): Promise<void> {
+  const ip = quickBanIp.value;
+  if (!ip) return;
+  quickBusy.value = true;
+  try {
+    await banIp(ip, quickBanReason.value.trim() || t('traffic.banReason'), quickBanMethod.value);
+    onBannedChange(ip, true);
+    quickBanOpen.value = false;
+    ElMessage.success(t('traffic.banDone', { ip }));
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  } finally {
+    quickBusy.value = false;
+  }
+}
+
+function isIpBanned(ip: string | null): boolean {
+  return Boolean(ip) && bannedSet.value.has(ip as string);
 }
 
 const drawerOpen = ref(false);
 const current = ref<TrafficRow | null>(null);
+
+/* ---------------------- F10.9 / F10.19 / F10.20 ---------------------- */
+/** 命中规则筛选下拉（最小投影，避免整包拉规则） */
+const ruleOptions = ref<Array<{ id: string; name: string }>>([]);
+async function loadRuleOptions(): Promise<void> {
+  try {
+    const data = await gql<{ rules: Array<{ id: string; name: string }> }>(
+      `query { rules { id name } }`,
+    );
+    ruleOptions.value = [...data.rules].sort((a, b) => a.name.localeCompare(b.name));
+  } catch {
+    ruleOptions.value = [];
+  }
+}
+
+/** F10.20：服务端推导的身份匹配口径提示（deviceId / deviceId+ip / userName） */
+const matchMode = ref<string | null>(null);
+const matchModeVisible = computed(() => {
+  if (!matchMode.value) return false;
+  return Boolean(filters.deviceId.trim() || filters.userName.trim() || filters.userNames.length > 0);
+});
+
+/** 行内设备号 chip：解析 deviceIds JSON（老记录无此字段） */
+function deviceChips(row: TrafficRow): string[] {
+  if (!row.deviceIds) return [];
+  try {
+    const arr = JSON.parse(row.deviceIds) as unknown;
+    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string').slice(0, 2) : [];
+  } catch {
+    return [];
+  }
+}
+
+function applyDeviceChip(id: string): void {
+  filters.deviceId = id;
+  void load(true);
+}
 
 const isMobile = useIsMobile();
 
@@ -163,6 +268,8 @@ function buildFilter(limit: number, offset: number): TrafficFilter {
   if (filters.userNames.length > 0) filter.userNames = [...filters.userNames];
   else if (filters.userName.trim()) filter.userName = filters.userName.trim();
   if (filters.deviceKeys.length > 0) filter.deviceKeys = [...filters.deviceKeys];
+  if (filters.deviceId.trim()) filter.deviceId = filters.deviceId.trim();
+  if (filters.hitRuleId.trim()) filter.hitRuleId = filters.hitRuleId.trim();
   if (filters.method) filter.method = filters.method;
   if (filters.kind) filter.kind = filters.kind;
   applyStatusInput(filter, filters.status);
@@ -185,6 +292,7 @@ async function load(reset = true): Promise<void> {
     knownTotal.value = data.total;
     serverTotal.value = data.total;
     hasMore.value = data.hasMore;
+    matchMode.value = data.matchMode ?? null;
     errorMsg.value = '';
     lastUpdated.value = new Date();
   } catch (e) {
@@ -212,6 +320,8 @@ function resetFilters(): void {
   filters.userName = '';
   filters.userNames = [];
   filters.deviceKeys = [];
+  filters.deviceId = '';
+  filters.hitRuleId = '';
   filters.method = '';
   filters.kind = '';
   filters.status = '';
@@ -371,6 +481,13 @@ onMounted(async () => {
     filters.deviceKeys = qd.split(',').map((s) => s.trim()).filter(Boolean);
     filtersOpen.value = true;
   }
+  // F10.9：deviceId 直达筛选
+  const qdi = route.query.deviceId;
+  if (typeof qdi === 'string' && qdi.trim()) {
+    filters.deviceId = qdi.trim();
+    filtersOpen.value = true;
+  }
+  void loadRuleOptions();
   void loadBanState();
   await load(true);
   observeSentinel();
@@ -430,9 +547,17 @@ onUnmounted(() => {
       <button class="btn btn--sm" @click="resetFilters(); load(true)">{{ t('ruleFilter.clear') }}</button>
     </div>
 
+    <!-- F10.20：身份匹配口径提示条（仅 deviceId/user 筛选激活时出现） -->
+    <div v-if="matchModeVisible" class="match-mode-bar">
+      <span class="label">{{ t('traffic.matchMode') }}</span>
+      <span class="pill pill--accent mono">{{ matchMode }}</span>
+      <span class="muted">{{ t('traffic.matchModeHint') }}</span>
+    </div>
+
     <!-- 筛选 -->
     <div class="filters only-desktop">
       <el-input v-model="filters.path" :placeholder="t('traffic.filterPath')" clearable class="f-path" @keyup.enter="load(true)" />
+      <el-input v-model="filters.deviceId" :placeholder="t('traffic.filterDeviceId')" clearable class="f-devid" @keyup.enter="load(true)" />
       <el-select
         v-model="filters.userNames"
         multiple
@@ -459,6 +584,9 @@ onUnmounted(() => {
         <el-option :label="t('traffic.bannedFilterHide')" value="" />
         <el-option :label="t('traffic.bannedFilterOnly')" value="only" />
         <el-option :label="t('traffic.bannedFilterAll')" value="all" />
+      </el-select>
+      <el-select v-model="filters.hitRuleId" :placeholder="t('traffic.filterByRule')" clearable filterable class="f-hitrule" @change="load(true)">
+        <el-option v-for="r in ruleOptions" :key="r.id" :label="r.name" :value="r.id" />
       </el-select>
       <el-input v-model="filters.status" :placeholder="t('traffic.filterStatus')" clearable class="f-status" @keyup.enter="load(true)" />
       <el-input v-model="filters.fuzzyText" :placeholder="t('traffic.fuzzySearch')" clearable class="f-fuzzy" @keyup.enter="load(true)" />
@@ -487,6 +615,10 @@ onUnmounted(() => {
       <div v-show="filtersOpen" class="filters filters--mobile">
         <el-input v-model="filters.path" :placeholder="t('traffic.filterPath')" clearable @keyup.enter="load(true)" />
         <el-input v-model="filters.userName" :placeholder="t('traffic.filterUser')" clearable @keyup.enter="load(true)" />
+        <el-input v-model="filters.deviceId" :placeholder="t('traffic.filterDeviceId')" clearable @keyup.enter="load(true)" />
+        <el-select v-model="filters.hitRuleId" :placeholder="t('traffic.filterByRule')" clearable filterable @change="load(true)">
+          <el-option v-for="r in ruleOptions" :key="r.id" :label="r.name" :value="r.id" />
+        </el-select>
         <div class="filters-row">
           <el-select v-model="filters.method" :placeholder="t('traffic.method')" clearable>
             <el-option v-for="m in methods" :key="m" :label="m" :value="m" />
@@ -552,6 +684,14 @@ onUnmounted(() => {
         <el-table-column :label="t('traffic.user')" min-width="88">
           <template #default="{ row }">
             <span :class="{ muted: !row.userName }">{{ row.userName || t('common.none') }}</span>
+            <button
+              v-for="id in deviceChips(row)"
+              :key="id"
+              class="devid-chip mono"
+              :title="t('traffic.filterDeviceId')"
+              type="button"
+              @click.stop="applyDeviceChip(id)"
+            >{{ id }}</button>
           </template>
         </el-table-column>
         <el-table-column :label="t('traffic.site')" min-width="118" show-overflow-tooltip>
@@ -561,10 +701,22 @@ onUnmounted(() => {
             </span>
           </template>
         </el-table-column>
-        <el-table-column :label="t('traffic.clientIp')" min-width="140">
+        <el-table-column :label="t('traffic.clientIp')" min-width="170">
           <template #default="{ row }">
             <span class="mono">{{ row.clientIp || t('common.none') }}</span>
             <span v-if="row.clientIp && bannedSet.has(row.clientIp)" class="banned-tag">{{ t('traffic.bannedTag') }}</span>
+            <!-- F10.18：行内快捷封禁/解封（触达 ≥36px） -->
+            <el-button
+              v-if="row.clientIp"
+              link
+              size="small"
+              class="quick-ban-btn"
+              :type="isIpBanned(row.clientIp) ? 'warning' : 'danger'"
+              :disabled="quickBusy"
+              @click.stop="onQuickBanClick(row.clientIp)"
+            >
+              {{ isIpBanned(row.clientIp) ? t('traffic.unbanIp') : t('traffic.banIp') }}
+            </el-button>
             <span v-if="row.clientIpGeo" class="geo muted">{{ row.clientIpGeo }}</span>
           </template>
         </el-table-column>
@@ -638,6 +790,18 @@ onUnmounted(() => {
             {{ row.clientIp || t('common.none') }}
           </span>
           <span v-if="row.clientIp && bannedSet.has(row.clientIp)" class="banned-tag">{{ t('traffic.bannedTag') }}</span>
+          <!-- F10.18：移动端行内快捷封禁，触达面积 ≥36px -->
+          <button
+            v-if="row.clientIp"
+            class="quick-ban-btn"
+            type="button"
+            :class="{ banned: isIpBanned(row.clientIp) }"
+            :aria-label="isIpBanned(row.clientIp) ? t('traffic.unbanIp') : t('traffic.banIp')"
+            :title="isIpBanned(row.clientIp) ? t('traffic.unbanIp') : t('traffic.banIp')"
+            @click.stop="onQuickBanClick(row.clientIp)"
+          >
+            {{ isIpBanned(row.clientIp) ? t('traffic.unbanIp') : t('traffic.banIp') }}
+          </button>
           <span class="t-metrics">
             <span class="mono" :class="durationClass(row.durationMs)">{{ formatMs(row.durationMs) }}</span>
             <span class="mono muted">{{ sizeText(row.respSize) }}</span>
@@ -645,6 +809,16 @@ onUnmounted(() => {
           </span>
         </div>
         <div v-if="row.clientIpGeo" class="t-geo muted mono">{{ row.clientIpGeo }}</div>
+        <!-- 移动端设备号 chip：点击即按该设备号筛选 -->
+        <div v-if="deviceChips(row).length" class="t-devices">
+          <button
+            v-for="id in deviceChips(row)"
+            :key="id"
+            class="devid-chip mono"
+            type="button"
+            @click.stop="applyDeviceChip(id)"
+          >{{ id }}</button>
+        </div>
         <!-- 移动端也给出规则摘要：只在详情里才看得到「执行了几条」不够 -->
         <div v-if="row.matchedRules" class="t-rule">
           <span class="rule-count mono">{{ ruleSummary(row).applied }}/{{ ruleSummary(row).total }}</span>
@@ -660,6 +834,20 @@ onUnmounted(() => {
     </div>
 
     <TrafficDrawer v-model="drawerOpen" :row="current" :banned="current?.clientIp ? bannedSet.has(current.clientIp) : false" @select="open" @banned-change="onBannedChange" />
+
+    <!-- F10.18：快捷封禁弹窗（原因 + 处置方式，交互对齐 IP 身份页） -->
+    <el-dialog v-model="quickBanOpen" :title="t('traffic.banIpTitle')" width="min(360px, 92vw)" append-to-body>
+      <p class="mono quick-ban-ip">{{ quickBanIp }}</p>
+      <el-input v-model="quickBanReason" :placeholder="t('ipIdentity.banReasonPlaceholder')" clearable />
+      <el-radio-group v-model="quickBanMethod" class="quick-ban-method">
+        <el-radio value="drop">{{ t('traffic.banMethodDrop') }}</el-radio>
+        <el-radio value="status403">{{ t('traffic.banMethod403') }}</el-radio>
+      </el-radio-group>
+      <template #footer>
+        <el-button @click="quickBanOpen = false">{{ t('common.cancel') }}</el-button>
+        <el-button type="danger" :loading="quickBusy" @click="confirmQuickBan">{{ t('traffic.banIp') }}</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -714,6 +902,61 @@ onUnmounted(() => {
 }
 .f-path {
   width: 220px;
+}
+.f-devid {
+  width: 150px;
+}
+.f-hitrule {
+  width: 160px;
+}
+.devid-chip {
+  appearance: none;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--field);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+  padding: 1px 7px;
+  margin-left: 5px;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  vertical-align: middle;
+}
+.devid-chip:hover {
+  color: var(--accent);
+  border-color: var(--accent-24);
+}
+.match-mode-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--accent-24);
+  border-radius: 12px;
+  background: var(--accent-8);
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+.match-mode-bar .label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.t-devices {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+.t-devices .devid-chip {
+  margin-left: 0;
 }
 .f-user {
   width: 140px;
@@ -952,6 +1195,41 @@ onUnmounted(() => {
   color: var(--warn);
   border: 1px solid currentColor;
   white-space: nowrap;
+}
+/* F10.18：行内快捷封禁按钮，移动端触达 ≥36px */
+.quick-ban-btn.el-button {
+  min-height: 28px;
+  margin-left: 6px;
+}
+button.quick-ban-btn {
+  appearance: none;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--bad);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 0 12px;
+  min-height: 36px;
+  cursor: pointer;
+  flex: none;
+  white-space: nowrap;
+}
+button.quick-ban-btn.banned {
+  color: var(--warn);
+}
+.quick-ban-ip {
+  margin: 0 0 10px;
+  font-size: 12px;
+  word-break: break-all;
+}
+.quick-ban-method {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  margin-top: 12px;
 }
 /* 移动卡片第三行：IP 归属地 */
 .t-geo {

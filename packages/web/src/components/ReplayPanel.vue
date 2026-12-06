@@ -4,7 +4,8 @@ import { ElMessage } from 'element-plus';
 // Monaco 按需加载（打开重放面板时才拉取）
 const CodeEditor = defineAsyncComponent(() => import('./CodeEditor.vue'));
 const CodeViewer = defineAsyncComponent(() => import('./CodeViewer.vue'));
-import { copyText, replayHeaders, replayRequest } from '../api';
+import { replayHeaders, replayRequest } from '../api';
+import CopyIcon from './CopyIcon.vue';
 import { t } from '../i18n';
 import { useIsMobile } from '../composables/useMedia';
 import { formatMs } from '../utils/time';
@@ -209,11 +210,8 @@ const statusClass = computed(() => {
   return 'pill--ok';
 });
 
-function copyResult(): void {
-  if (!result.value) return;
-  void copyText(result.value.body);
-  ElMessage.success(t('common.copied'));
-}
+/** F10.2：复制改为 CopyIcon 图标按钮，这里只提供要复制的文本（响应体原文） */
+const resultText = computed(() => result.value?.body ?? '');
 </script>
 
 <template>
@@ -276,7 +274,8 @@ function copyResult(): void {
           <span class="pill" :class="statusClass">HTTP {{ result.status }}</span>
           <span class="mono muted">{{ formatMs(result.durationMs) }}</span>
           <span class="grow"></span>
-          <button class="btn btn--sm" @click="copyResult">{{ t('common.copy') }}</button>
+          <!-- F10.2：复制按钮图标化 -->
+          <CopyIcon :value="resultText" :label="t('common.copy')" />
         </div>
 
         <div class="hdr-table">

@@ -3,6 +3,8 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { PrismaService } from '../prisma/prisma.service';
 import { setTrustedProxies } from '../common/client-ip';
+import { validateExternalTargetUrl } from '../common/ssrf';
+import { hasControlChar } from '../common/text-guard';
 
 /**
  * 数据目录（存规则响应文件、临时产物等）。
@@ -51,6 +53,18 @@ export interface AppConfigView {
   corsOrigins: string;
   /** 可信代理白名单（逗号分隔 IP/CIDR）；空串=信任本机与私网 */
   trustedProxies: string;
+  /** 请求/响应体隐私打码开关（F10.10）：开=落库前打码（默认）；关=体明文落库（headers 永远打码） */
+  maskSensitiveBody: boolean;
+  /** WAF 持久受信管理 IP 列表（F10.22，逗号分隔 IP/CIDR，热生效） */
+  wafTrustedIps: string;
+  /** deviceId 反查总开关（F10.27）：false 时前端入口置灰 */
+  deviceLookupEnabled: boolean;
+  /** 反查查询端点（http/https 绝对地址）；仅 query 类，严禁登录 */
+  deviceLookupUrl: string;
+  /** 参数模板：GET 拼 query / POST 作 JSON body 模板，{deviceId} 占位符替换 */
+  deviceLookupParamTemplate: string;
+  /** 响应字段映射 JSON 文本；空串=约定默认路径 */
+  deviceLookupUserFields: string;
 }
 
 /** 规范化控制台路径：必须以 / 开头、不以 / 结尾，且不能是根 */
@@ -165,6 +179,54 @@ export function normalizeTrustedProxies(raw: string | undefined | null): string 
 }
 
 /**
+ * 规范化 WAF 持久受信管理 IP 列表（F10.22）：逗号分隔 IP / CIDR。
+ * 口径与 trustedProxies 一致（同一套字符白名单与上限），空串=无持久受信项。
+ */
+export function normalizeWafTrustedIps(raw: string | undefined | null): string {
+  return normalizeTrustedProxies(raw);
+}
+
+/**
+ * 规范化 deviceId 反查端点（F10.27）：http/https 绝对地址 + 私网/本机段拦截（SSRF）。
+ * 空串=未配置。复用透传 URL 的 validateExternalTargetUrl（协议白名单 + 私网拦截同款）。
+ */
+export function normalizeDeviceLookupUrl(raw: string | undefined | null): string {
+  return validateExternalTargetUrl(raw);
+}
+
+/**
+ * 规范化反查参数模板：非空且 ≤500 字符、无控制字符即可；
+ * {deviceId} 占位符缺失时按 GET query 直拼兜底（service 端再补默认值）。
+ */
+export function normalizeDeviceLookupParamTemplate(raw: string | undefined | null): string {
+  const input = String(raw ?? '').trim();
+  if (!input) return 'deviceId={deviceId}';
+  if (input.length > 500) throw new Error('反查参数模板过长（上限 500 字符）');
+  if (hasControlChar(input)) throw new Error('反查参数模板含非法控制字符');
+  return input;
+}
+
+/**
+ * 规范化反查响应字段映射（F10.27）：必须是 JSON 对象文本或空串。
+ * 约定键：usersPath / userName / accountKey；多余键忽略。
+ */
+export function normalizeDeviceLookupUserFields(raw: string | undefined | null): string {
+  const input = String(raw ?? '').trim();
+  if (!input) return '';
+  if (input.length > 500) throw new Error('反查字段映射过长（上限 500 字符）');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(input);
+  } catch {
+    throw new Error('反查字段映射不是合法 JSON（如 {"usersPath":"data.list","userName":"name","accountKey":"account"}）');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('反查字段映射必须是 JSON 对象');
+  }
+  return JSON.stringify(parsed);
+}
+
+/**
  * 运行时配置。
  * - upstreamBase / 登录失效码 / defaultProxy / theme 存库，页面热改
  * - consolePath / consolePort 属于进程级参数，以 .env 为准（改后自动重启生效）
@@ -209,6 +271,13 @@ export class AppConfigService implements OnModuleInit {
       cookieSecure: process.env.COOKIE_SECURE === '1',
       corsOrigins: normalizeCorsOrigins(process.env.CORS_ORIGINS ?? ''),
       trustedProxies: normalizeTrustedProxies(process.env.TRUSTED_PROXIES ?? ''),
+      maskSensitiveBody: process.env.MASK_SENSITIVE_BODY === '0' ? false : true,
+      // 反查接口（F10.27）默认关闭、默认模板；启用只能在设置页配置（避免 env 误开）
+      wafTrustedIps: normalizeWafTrustedIps(process.env.WAF_TRUSTED_IPS ?? ''),
+      deviceLookupEnabled: false,
+      deviceLookupUrl: '',
+      deviceLookupParamTemplate: 'deviceId={deviceId}',
+      deviceLookupUserFields: '',
     };
   }
 
@@ -234,6 +303,12 @@ export class AppConfigService implements OnModuleInit {
           cookieSecure: env.cookieSecure,
           corsOrigins: env.corsOrigins,
           trustedProxies: env.trustedProxies,
+          maskSensitiveBody: env.maskSensitiveBody,
+          wafTrustedIps: env.wafTrustedIps,
+          deviceLookupEnabled: env.deviceLookupEnabled,
+          deviceLookupUrl: env.deviceLookupUrl,
+          deviceLookupParamTemplate: env.deviceLookupParamTemplate,
+          deviceLookupUserFields: env.deviceLookupUserFields,
         },
       });
       this.logger.log(`初始化 AppConfig: upstream=${env.upstreamBase} console=${env.consolePath}`);
@@ -263,6 +338,12 @@ export class AppConfigService implements OnModuleInit {
           cookieSecure: row.cookieSecure ?? env.cookieSecure,
           corsOrigins: row.corsOrigins ?? env.corsOrigins,
           trustedProxies: row.trustedProxies ?? env.trustedProxies,
+          maskSensitiveBody: row.maskSensitiveBody ?? env.maskSensitiveBody,
+          wafTrustedIps: row.wafTrustedIps ?? env.wafTrustedIps,
+          deviceLookupEnabled: row.deviceLookupEnabled ?? env.deviceLookupEnabled,
+          deviceLookupUrl: row.deviceLookupUrl ?? env.deviceLookupUrl,
+          deviceLookupParamTemplate: row.deviceLookupParamTemplate ?? env.deviceLookupParamTemplate,
+          deviceLookupUserFields: row.deviceLookupUserFields ?? env.deviceLookupUserFields,
         }
       : env;
     this.cachedAt = now;
@@ -301,6 +382,19 @@ export class AppConfigService implements OnModuleInit {
       corsOrigins: patch.corsOrigins === undefined ? current.corsOrigins : normalizeCorsOrigins(patch.corsOrigins),
       trustedProxies:
         patch.trustedProxies === undefined ? current.trustedProxies : normalizeTrustedProxies(patch.trustedProxies),
+      maskSensitiveBody: patch.maskSensitiveBody === undefined ? current.maskSensitiveBody : !!patch.maskSensitiveBody,
+      wafTrustedIps: patch.wafTrustedIps === undefined ? current.wafTrustedIps : normalizeWafTrustedIps(patch.wafTrustedIps),
+      deviceLookupEnabled: patch.deviceLookupEnabled === undefined ? current.deviceLookupEnabled : !!patch.deviceLookupEnabled,
+      deviceLookupUrl:
+        patch.deviceLookupUrl === undefined ? current.deviceLookupUrl : normalizeDeviceLookupUrl(patch.deviceLookupUrl),
+      deviceLookupParamTemplate:
+        patch.deviceLookupParamTemplate === undefined
+          ? current.deviceLookupParamTemplate
+          : normalizeDeviceLookupParamTemplate(patch.deviceLookupParamTemplate),
+      deviceLookupUserFields:
+        patch.deviceLookupUserFields === undefined
+          ? current.deviceLookupUserFields
+          : normalizeDeviceLookupUserFields(patch.deviceLookupUserFields),
     };
     await this.prisma.appConfig.update({
       where: { id: 'singleton' },
@@ -320,6 +414,12 @@ export class AppConfigService implements OnModuleInit {
         cookieSecure: next.cookieSecure,
         corsOrigins: next.corsOrigins,
         trustedProxies: next.trustedProxies,
+        maskSensitiveBody: next.maskSensitiveBody,
+        wafTrustedIps: next.wafTrustedIps,
+        deviceLookupEnabled: next.deviceLookupEnabled,
+        deviceLookupUrl: next.deviceLookupUrl,
+        deviceLookupParamTemplate: next.deviceLookupParamTemplate,
+        deviceLookupUserFields: next.deviceLookupUserFields,
       },
     });
     this.cache = next;

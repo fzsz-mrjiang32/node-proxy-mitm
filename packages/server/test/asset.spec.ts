@@ -2,7 +2,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ASSET_NAME_RE, AssetService, MAX_ASSET_BYTES, generateAssetName } from '../src/rules/asset.service';
+import { ASSET_NAME_RE, AssetService, MAX_ASSET_BYTES, RULE_ASSETS_DIR_REL, generateAssetName } from '../src/rules/asset.service';
+import { resolveDataDir } from '../src/config/app-config.service';
 
 const PNG_1PX =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -24,7 +25,10 @@ afterAll(() => {
 });
 
 describe('AssetService.save', () => {
-  it('落到 DATA_DIR/rule-assets 且文件名由服务端生成', async () => {
+  it('落到 DATA_DIR 下的 rule-assets 目录且文件名由服务端生成', async () => {
+    // 单一事实来源：目录常量与实际落盘路径必须严格对齐（架构 §G.17/T02 验收⑫）
+    expect(RULE_ASSETS_DIR_REL).toBe('data/rule-assets');
+    expect(service.root()).toBe(path.join(resolveDataDir(), RULE_ASSETS_DIR_REL));
     const saved = await service.save('logo.png', PNG_1PX);
     expect(saved.size).toBe(Buffer.from(PNG_1PX, 'base64').length);
     expect(saved.contentType).toBe('image/png');
@@ -32,7 +36,7 @@ describe('AssetService.save', () => {
     expect(saved.name.endsWith('.png')).toBe(true);
     // 用户提供的文件名绝不出现在磁盘路径里
     expect(saved.name).not.toContain('logo');
-    expect(existsSync(path.join(workDir, 'rule-assets', saved.name))).toBe(true);
+    expect(existsSync(path.join(service.root(), saved.name))).toBe(true);
   });
 
   it('忽略用户文件名中的路径与怪字符，只取扩展名', async () => {
@@ -78,7 +82,7 @@ describe('AssetService.resolveAsset - 防目录逃逸', () => {
     const saved = await service.save('ok.png', PNG_1PX);
     const full = service.resolveAsset(saved.name);
     expect(full).not.toBeNull();
-    expect(full?.startsWith(path.join(workDir, 'rule-assets') + path.sep)).toBe(true);
+    expect(full?.startsWith(path.join(resolveDataDir(), RULE_ASSETS_DIR_REL) + path.sep)).toBe(true);
   });
 
   it('generateAssetName 呈 cuid 形状且每次不同', () => {

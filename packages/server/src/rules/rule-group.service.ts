@@ -47,7 +47,7 @@ export class RuleGroupService {
   ) {}
 
   findAll(): Promise<RuleGroup[]> {
-    return this.prisma.ruleGroup.findMany({ orderBy: { createdAt: 'asc' } });
+    return this.prisma.ruleGroup.findMany({ orderBy: [{ priority: 'asc' }, { createdAt: 'asc' }] });
   }
 
   findAllUserGroups(): Promise<UserGroup[]> {
@@ -134,6 +134,16 @@ export class RuleGroupService {
       _max: { priority: true },
     });
     return (agg._max.priority ?? 90) + 10;
+  }
+
+  /** 规则组拖拽排序（F10.7）：批量写回 priority，格式与 reorderRules 一致 */
+  async reorder(items: Array<{ id: string; priority: number }>): Promise<void> {
+    if (!Array.isArray(items) || items.length === 0) return;
+    await this.prisma.$transaction(
+      items.slice(0, 200).map((it) =>
+        this.prisma.ruleGroup.update({ where: { id: it.id }, data: { priority: Math.trunc(it.priority) || 0 } }),
+      ),
+    );
   }
 
   /** 输入归一化：名称必填唯一、颜色 #rrggbb、defaultParams 必须是 JSON 对象 */

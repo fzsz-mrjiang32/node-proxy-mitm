@@ -26,6 +26,12 @@ export const CONFIG_EXPORT_FIELDS = [
   'cookieSecure',
   'corsOrigins',
   'trustedProxies',
+  'maskSensitiveBody',
+  'wafTrustedIps',
+  'deviceLookupEnabled',
+  'deviceLookupUrl',
+  'deviceLookupParamTemplate',
+  'deviceLookupUserFields',
 ] as const;
 
 export type ConfigField = (typeof CONFIG_EXPORT_FIELDS)[number];

@@ -2,6 +2,12 @@ import { createRouter, createWebHistory } from 'vue-router';
 import { useAuthStore } from './stores/auth';
 import { CONSOLE_BASE } from './base';
 
+/**
+ * v0.9.0 导航大合并（F10.1/F10.11）：
+ * dock 收敛 6 入口（概览/流量/规则/会话/站点/设置），原 15 入口按业务域下沉为页内 Tab
+ * 或设置 section。Tab/section 状态一律走 URL query（?tab= / ?section=），可直达可分享。
+ * 旧路径全量 redirect，无死链（G.21 契约）。
+ */
 export const router = createRouter({
   // 控制台挂在自定义前缀下（默认 /_console），路由 base 必须跟着走
   history: createWebHistory(CONSOLE_BASE ? `${CONSOLE_BASE}/` : '/'),
@@ -18,35 +24,33 @@ export const router = createRouter({
       children: [
         { path: '', name: 'overview', component: () => import('./views/DashboardView.vue') },
         { path: 'traffic', name: 'traffic', component: () => import('./views/TrafficView.vue') },
+
+        // 规则页：页内 Tab（规则 / 规则组 / WAF 访问控制）；规则组经 ?tab=groups 直达
         { path: 'rules', name: 'rules', component: () => import('./views/RulesView.vue') },
+        { path: 'rule-groups', redirect: '/rules?tab=groups' },
 
-        // 管理：文件 / 统计 / 规则组（T04）
-        { path: 'files', name: 'files', component: () => import('./views/FilesView.vue') },
-        { path: 'stats', name: 'stats', component: () => import('./views/StatsManageView.vue') },
-        { path: 'rule-groups', name: 'rule-groups', component: () => import('./views/RuleGroupsView.vue') },
+        // 会话页：页内 Tab（会话 / IP 身份）；IP 身份经 ?tab=ip 直达
+        { path: 'sessions', name: 'sessions', component: () => import('./views/SessionsView.vue') },
+        { path: 'users', redirect: '/sessions' },
+        { path: 'users/sessions', redirect: '/sessions' },
+        { path: 'users/identities', redirect: '/sessions?tab=ip' },
+        { path: 'ip-identities', redirect: '/sessions?tab=ip' },
 
-        // 网关：站点 / 端口 / DNS 三个子页
+        // 站点页：页内 Tab 追加 DNS / 端口 pane（原三 pane 不动）
         { path: 'gateway', name: 'gateway', component: () => import('./views/GatewayView.vue') },
-        { path: 'gateway/ports', name: 'gateway-ports', component: () => import('./views/GatewayPortsView.vue') },
-        { path: 'gateway/dns', name: 'gateway-dns', component: () => import('./views/DnsView.vue') },
+        { path: 'gateway/ports', redirect: '/gateway?tab=ports' },
+        { path: 'gateway/dns', redirect: '/gateway?tab=dns' },
+        { path: 'dns', redirect: '/gateway?tab=dns' },
 
-        // 用户：会话 / IP 身份
-        { path: 'users', redirect: '/users/sessions' },
-        { path: 'users/sessions', name: 'users-sessions', component: () => import('./views/SessionsView.vue') },
-        { path: 'users/identities', name: 'users-identities', component: () => import('./views/IpIdentitiesView.vue') },
-
-        // 设置：常规安全 / 插件 / 日志 / 关于
+        // 设置：单层锚点结构；统计/插件/日志/关于/文件下沉为 section（文件保留一级入口）
         { path: 'settings', name: 'settings', component: () => import('./views/SettingsView.vue') },
-        { path: 'settings/plugins', name: 'settings-plugins', component: () => import('./views/PluginsView.vue') },
-        { path: 'settings/logs', name: 'settings-logs', component: () => import('./views/LogsView.vue') },
-        { path: 'settings/about', name: 'settings-about', component: () => import('./views/AboutView.vue') },
-
-        // 旧地址永久迁移，避免书签失效
-        { path: 'dns', redirect: '/gateway/dns' },
-        { path: 'sessions', redirect: '/users/sessions' },
-        { path: 'ip-identities', redirect: '/users/identities' },
-        { path: 'plugins', redirect: '/settings/plugins' },
-        { path: 'about', redirect: '/settings/about' },
+        { path: 'settings/plugins', redirect: '/settings?section=plugins' },
+        { path: 'settings/logs', redirect: '/settings?section=logs' },
+        { path: 'settings/about', redirect: '/settings?section=about' },
+        { path: 'stats', redirect: '/settings?section=stats' },
+        { path: 'plugins', redirect: '/settings?section=plugins' },
+        { path: 'about', redirect: '/settings?section=about' },
+        { path: 'files', name: 'files', component: () => import('./views/FilesView.vue') },
       ],
     },
     { path: '/:pathMatch(.*)*', redirect: '/' },

@@ -92,7 +92,7 @@ describe('F9.3 stats 状态码分桶', () => {
 
   function makeService(logs: Record<string, unknown>[]): TrafficService {
     const prisma = { trafficLog: { findMany: vi.fn().mockResolvedValue(logs) } };
-    return new TrafficService(prisma as never, {} as never);
+    return new TrafficService(prisma as never, {} as never, {} as never, {} as never);
   }
 
   it('999 进 sBlocked、不进 s5xx，且不计入错误率', async () => {

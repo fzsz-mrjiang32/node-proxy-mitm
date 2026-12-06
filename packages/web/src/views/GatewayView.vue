@@ -1,19 +1,21 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue';
-import { useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Plus, Refresh } from '@element-plus/icons-vue';
 import PageHeader from '../components/PageHeader.vue';
-import SectionTabs from '../components/SectionTabs.vue';
 import { gql } from '../api';
 import { t } from '../i18n';
 import { useIsMobile } from '../composables/useMedia';
+import { useQueryTab } from '../composables/useQueryTab';
 import type { CertificateDetail, CertificateRow, DnsAccount, IdentityModule, PortStatus, Site } from '../types';
 
-const router = useRouter();
 const isMobile = useIsMobile();
 
-const tab = ref<'sites' | 'certs' | 'modules'>('sites');
+/**
+ * F10.1 页内 Tab：站点 / 证书 / 身份模块 / 端口 / DNS。
+ * 原 /gateway/ports、/gateway/dns 独立页下沉为 pane，旧路径 redirect 到 ?tab=。
+ */
+const tab = useQueryTab('tab', ['sites', 'certs', 'modules', 'ports', 'dns'], 'sites');
 const loading = ref(false);
 const saving = ref(false);
 const busy = ref<string | null>(null);
@@ -696,12 +698,6 @@ async function loadAll(): Promise<void> {
 
 onMounted(loadAll);
 
-const GATEWAY_TABS = [
-  { to: '/gateway', key: 'nav.gatewaySites' },
-  { to: '/gateway/ports', key: 'nav.gatewayPorts' },
-  { to: '/gateway/dns', key: 'nav.gatewayDns' },
-];
-
 const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "Let's Encrypt" : p === 'selfsigned' ? 'Self-signed' : 'Manual'));
 </script>
 
@@ -710,22 +706,6 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
     <PageHeader :title="t('gateway.title')" :subtitle="t('gateway.subtitle')">
       <el-button :icon="Refresh" :loading="loading" @click="loadAll">{{ t('common.refresh') }}</el-button>
     </PageHeader>
-
-    <SectionTabs :items="GATEWAY_TABS" />
-
-    <!-- 端口状态 -->
-    <div class="ports">
-      <div v-for="p in ports" :key="p.port" class="port" :class="{ off: !p.listening }">
-        <div class="port-num mono">{{ p.port }}</div>
-        <div class="port-meta">
-          <span class="tag" :class="p.tls ? 'tag-ok' : ''">{{ p.tls ? 'HTTPS' : 'HTTP' }}</span>
-          <span v-if="p.console" class="tag tag-info">{{ t('gateway.portConsole') }}</span>
-          <span class="muted">{{ p.sites }} {{ t('gateway.portSites') }}</span>
-        </div>
-        <div v-if="p.error" class="port-err">{{ p.error }}</div>
-      </div>
-      <div v-if="ports.length === 0" class="muted small">{{ t('common.loading') }}</div>
-    </div>
 
     <el-tabs v-model="tab" class="tabs">
       <!-- ============ 站点 ============ -->
@@ -883,6 +863,49 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
           </el-table>
         </div>
       </el-tab-pane>
+
+      <!-- ============ 端口（原 /gateway/ports 独立页下沉，F10.1） ============ -->
+      <el-tab-pane :label="t('nav.gatewayPorts')" name="ports">
+        <div class="ports">
+          <div v-for="p in ports" :key="p.port" class="port" :class="{ off: !p.listening }">
+            <div class="port-num mono">{{ p.port }}</div>
+            <div class="port-meta">
+              <span class="tag" :class="p.tls ? 'tag-ok' : ''">{{ p.tls ? 'HTTPS' : 'HTTP' }}</span>
+              <span v-if="p.console" class="tag tag-info">{{ t('gateway.portConsole') }}</span>
+              <span class="muted">{{ p.sites }} {{ t('gateway.portSites') }}</span>
+            </div>
+            <div v-if="p.error" class="port-err">{{ p.error }}</div>
+          </div>
+          <div v-if="ports.length === 0" class="muted small">{{ t('common.loading') }}</div>
+        </div>
+        <p class="hint">{{ t('gateway.portsHint') }}</p>
+      </el-tab-pane>
+
+      <!-- ============ DNS 账号（原 /gateway/dns 独立页下沉，F10.1） ============ -->
+      <el-tab-pane :label="t('nav.gatewayDns')" name="dns">
+        <div class="bar">
+          <el-button type="primary" :icon="Plus" @click="openDns()">{{ t('gateway.dnsAccount') }}</el-button>
+        </div>
+        <div v-if="accounts.length === 0" class="empty muted">{{ t('gateway.noDnsAccount') }}</div>
+        <div class="dns-cards">
+          <div v-for="a in accounts" :key="a.id" class="dns-card">
+            <div class="dns-head">
+              <span class="dns-name">{{ a.name }}</span>
+              <span class="mono muted small">{{ a.apiTokenMasked }}</span>
+            </div>
+            <div class="dns-meta mono small muted">
+              <span v-if="a.zoneId">zone: {{ a.zoneId }}</span>
+              <span v-if="a.publicIp">ip: {{ a.publicIp }}</span>
+              <span :class="a.autoDns ? 'ok' : ''">{{ a.autoDns ? t('gateway.dnsAutoOn') : t('gateway.dnsAutoOff') }}</span>
+            </div>
+            <div class="dns-actions">
+              <el-button size="small" @click="openDns(a)">{{ t('common.edit') }}</el-button>
+              <el-button size="small" type="danger" plain @click="removeDns(a)">{{ t('common.delete') }}</el-button>
+            </div>
+          </div>
+        </div>
+        <p class="hint">{{ t('gateway.dnsHint') }}</p>
+      </el-tab-pane>
     </el-tabs>
 
     <!-- ============ 站点弹窗 ============ -->
@@ -983,7 +1006,7 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
           </el-select>
           <div v-if="accounts.length === 0" class="hint">
             {{ t('gateway.cfMissing') }} ·
-            <a href="#" @click.prevent="router.push('/gateway/dns')">{{ t('gateway.goCf') }}</a>
+            <a href="#" @click.prevent="tab = 'dns'">{{ t('gateway.goCf') }}</a>
           </div>
           <div class="hint">{{ t('gateway.certModeLeDnsHint') }}</div>
         </el-form-item>
@@ -1293,6 +1316,45 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
   color: var(--bad);
   font-size: 11px;
   margin-top: 4px;
+}
+/* DNS 账号 pane（原独立页下沉） */
+.dns-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.dns-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 12px 14px;
+  box-shadow: var(--shadow-soft);
+}
+.dns-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.dns-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+.dns-meta {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+.dns-meta .ok {
+  color: var(--ok);
+}
+.dns-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-soft);
 }
 .tag {
   display: inline-block;

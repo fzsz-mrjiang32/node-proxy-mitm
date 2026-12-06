@@ -3,7 +3,6 @@ import { onMounted, reactive, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Plus } from '@element-plus/icons-vue';
 import PageHeader from '../components/PageHeader.vue';
-import SectionTabs from '../components/SectionTabs.vue';
 import { gql } from '../api';
 import { t } from '../i18n';
 import type { BannedIp, DnsAccount, PluginInfo } from '../types';
@@ -230,21 +229,12 @@ async function removeDns(a: DnsAccount): Promise<void> {
   await load();
 }
 
-const SETTINGS_TABS = [
-  { to: '/settings', key: 'nav.settings' },
-  { to: '/settings/plugins', key: 'nav.plugins' },
-  { to: '/settings/logs', key: 'nav.logs' },
-  { to: '/settings/about', key: 'nav.about' },
-];
-
 onMounted(load);
 </script>
 
 <template>
   <div>
     <PageHeader :title="t('plugins.title')" :subtitle="t('plugins.subtitle')" />
-
-    <SectionTabs :items="SETTINGS_TABS" />
 
     <div class="grid" v-loading="loading">
       <div v-for="p in plugins" :key="p.id" class="card" :class="{ off: !p.enabled }">

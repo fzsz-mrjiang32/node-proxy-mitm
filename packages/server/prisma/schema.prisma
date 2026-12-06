@@ -176,6 +176,20 @@ model Rule {
   responseFileType String?
   /// 响应文件是否按扩展名智能推断 content-type
   smartContentType Boolean @default(true)
+  /// 透传模式：inherit=继承上游源站 URL（现状）｜url=指定新 URL（F10.17）
+  passthroughMode        String  @default("inherit")
+  /// url 模式下的新目标 URL（http/https 绝对地址，保存时过 SSRF 校验）
+  passthroughUrl         String  @default("")
+  /// url 模式下的路径拼法：prefix=带原请求路径｜custom=指定前缀拼接｜fixed=固定路径
+  passthroughPathMode    String  @default("prefix")
+  /// custom/fixed 模式下的路径前缀/固定路径
+  passthroughPathPrefix  String  @default("")
+  /// 匹配次数（规则条件评估命中，F10.19）；内存聚合 15s flush，允许 ≤15s 误差
+  matchCount  Int      @default(0)
+  /// 执行次数（动作实际执行；被接管/短路不计）
+  execCount   Int      @default(0)
+  /// 最近一次匹配时间
+  lastMatchAt DateTime?
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 }
@@ -190,6 +204,8 @@ model RuleGroup {
   color       String @default("")
   /// 组内规则自动生效的默认参数（JSON 文本，A 组 8 项）
   defaultParams String @default("{}")
+  /// 排序（F10.7 拖拽排序落库字段；仅影响展示）
+  priority Int @default(0)
   createdAt DateTime @default(now())
 }
 
@@ -322,8 +338,17 @@ model TrafficLog {
   crawlerScore      Int?
   crawlerLabel      String?
   crawlerManualFlag Boolean @default(false)
-  // JSON 文本：path/header/cors 三维命中明细
+  // JSON 文本：path/header/cors 三维命中明细（v0.9.0 起语义升级为六维明细 JSON）
   crawlerHits       String?
+
+  // 提取到的业务设备号（JSON 文本数组，如 ["6C5B2636DF447485"]；F10.5）
+  deviceIds         String?
+  // 客户端入站 TLS 握手耗时（毫秒，代理视角；明文入站/取值失败为 null，不伪造）
+  timingInboundTlsMs Int?
+  // 匹配且条件通过的规则 id（JSON 文本数组，上限 20 FIFO；查询用带引号 contains）
+  hitRuleIds        String?
+  // WAF 访问控制命中说明（JSON 文本 {list,kind,pattern?,country?,region?,ruleId,method,action}；F10.22）
+  wafHit            String?
 
   @@index([path, ts])
   @@index([userName, ts])
@@ -409,7 +434,62 @@ model AppConfig {
   corsOrigins         String   @default("")
   /// 可信代理白名单（逗号分隔 IP/CIDR）；空=信任本机与全部私网（历史行为）
   trustedProxies      String   @default("")
+  /// 请求/响应体隐私打码开关（F10.10）：开=落库前打码（默认）；关=体明文落库（headers 永远打码）
+  maskSensitiveBody   Boolean  @default(true)
+  /// WAF 持久受信管理 IP 列表（F10.22，逗号分隔 IP/CIDR，热生效）；管理员保护三源之一
+  wafTrustedIps       String   @default("")
+  /// deviceId 反查总开关（F10.27）：false 时前端入口置灰
+  deviceLookupEnabled Boolean  @default(false)
+  /// 反查查询端点（http/https 绝对地址，保存时过 SSRF 校验）；仅 query 类，严禁登录
+  deviceLookupUrl     String   @default("")
+  /// 参数模板：GET 拼 query（? 后片段）/ POST 作 JSON body 模板，{deviceId} 占位符替换
+  deviceLookupParamTemplate String @default("deviceId={deviceId}")
+  /// 响应字段映射 JSON：{"usersPath":"data.list","userName":"name","accountKey":"account"}；空=约定默认路径
+  deviceLookupUserFields    String @default("")
   updatedAt           DateTime @updatedAt
+}
+
+/// WAF 访问控制黑白名单（F10.22）：合并单表，白名单 > 黑名单 > 其他 WAF 规则（铁律）
+model WafAccessRule {
+  id        String   @id @default(cuid())
+  /// whitelist | blacklist（白名单优先于黑名单）
+  list      String   @default("blacklist")
+  /// cidr | geo（IP 段 / 地域，同一张表两种形态）
+  kind      String   @default("cidr")
+  /// kind=cidr 时：CIDR 文本（如 10.0.0.0/8；host 位归一后存储）
+  pattern   String   @default("")
+  /// kind=geo 时：国家名（与 lookupGeo 返回的 IpGeo.country 同口径，等值匹配）
+  country   String   @default("")
+  /// kind=geo 时：省/州级行政区（与 IpGeo.region 同口径；空串=仅国家级匹配）
+  region    String   @default("")
+  /// 命中处置：drop=丢弃连接（落库 999）/ status403=返回 403
+  method    String   @default("drop")
+  note      String?
+  enabled   Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([enabled, list])
+}
+
+/// 业务设备身份（deviceId ↔ IP ↔ 用户 绑定；F10.5/F10.9）。
+/// 逻辑关联无外键：TrafficLog.deviceIds 用 JSON 数组存 deviceId 文本。
+model DeviceIdentity {
+  id          String   @id @default(cuid())
+  /// 提取到的设备号（非敏感，明文落库，见 Q2 决策）
+  deviceId    String   @unique
+  firstSeenAt DateTime @default(now())
+  lastSeenAt  DateTime @default(now())
+  /// 累计命中次数
+  hitCount    Int      @default(0)
+  /// JSON 文本数组：出现过的 clientIp（去 ::ffff: 前缀，去重，上限 50，FIFO 淘汰）
+  ips         String   @default("[]")
+  /// JSON 文本数组：绑定用户 [{accountKey,userName,deviceKey,firstAt,lastAt}]，上限 20
+  users       String   @default("[]")
+  /// 最近一次出现的位置归属（与 TrafficLog.clientIpGeo 同口径）
+  lastGeo     String   @default("")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
 }
 
 /// 网关监听端口（站点里写死的端口之外，运维可额外声明端口）

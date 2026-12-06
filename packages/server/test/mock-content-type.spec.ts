@@ -23,15 +23,42 @@ describe('sniffMockContentType', () => {
     expect(sniffMockContentType('<?xml version="1.0"?><root/>').base).toBe('application/xml');
   });
 
-  it('JSON 信封保持 application/json', () => {
+  it('JSON 信封保持 application/json（F10.25：JSON.parse 严格校验通过才标 json）', () => {
     expect(sniffMockContentType('{"status":200,"msg":"success"}').base).toBe('application/json');
-    expect(sniffMockContentType('').base).toBe('application/json');
-    expect(sniffMockContentType('<not-a-tag').base).toBe('application/json');
+    expect(sniffMockContentType('[1,2,3]').base).toBe('application/json');
+    expect(sniffMockContentType('123').base).toBe('application/json');
+  });
+
+  // ---- F10.25 修复（v0.9.0 打断 #8）：非 JSON 文本一律 text/plain 兜底 ----
+  // 旧行为（无条件兜底 JSON）的两条断言已按「先改 spec 再改实现」口径同步修正：
+  it('robots.txt 验收样例 → text/plain（wire 带 charset）', () => {
+    const robots = 'User-agent: *\nDisallow: /\n';
+    const sniffed = sniffMockContentType(robots);
+    expect(sniffed.base).toBe('text/plain');
+    expect(sniffed.wire).toBe('text/plain; charset=utf-8');
+  });
+
+  it('空串 / 任意非 JSON 文本 → text/plain（旧误标 JSON 的回归修正）', () => {
+    expect(sniffMockContentType('').base).toBe('text/plain');
+    expect(sniffMockContentType('<not-a-tag').base).toBe('text/plain');
+    expect(sniffMockContentType('User-agent: *').base).toBe('text/plain');
+  });
+
+  it('截断 JSON → text/plain', () => {
+    expect(sniffMockContentType('{"a":1').base).toBe('text/plain');
+    expect(sniffMockContentType('[1,2').base).toBe('text/plain');
+    expect(sniffMockContentType('"unterminated').base).toBe('text/plain');
+  });
+
+  it('>1MB 输入跳过解析直接 plain（热路径防护）', () => {
+    const huge = '{"a":' + '1'.repeat(1024 * 1024 + 16) + '}';
+    expect(sniffMockContentType(huge).base).toBe('text/plain');
   });
 
   it('wire 类型带 charset=utf-8', () => {
     expect(sniffMockContentType('<html></html>').wire).toBe('text/html; charset=utf-8');
     expect(sniffMockContentType('{}').wire).toBe('application/json; charset=utf-8');
+    expect(sniffMockContentType('plain text').wire).toBe('text/plain; charset=utf-8');
   });
 });
 

@@ -46,6 +46,12 @@ function toConfigModel(c: AppConfigView): ConfigModel {
     cookieSecure: c.cookieSecure,
     corsOrigins: c.corsOrigins,
     trustedProxies: c.trustedProxies,
+    maskSensitiveBody: c.maskSensitiveBody,
+    wafTrustedIps: c.wafTrustedIps,
+    deviceLookupEnabled: c.deviceLookupEnabled,
+    deviceLookupUrl: c.deviceLookupUrl,
+    deviceLookupParamTemplate: c.deviceLookupParamTemplate,
+    deviceLookupUserFields: c.deviceLookupUserFields,
   };
 }
 
@@ -80,6 +86,12 @@ export class ConfigResolver {
         cookieSecure: input.cookieSecure,
         corsOrigins: input.corsOrigins,
         trustedProxies: input.trustedProxies,
+        maskSensitiveBody: input.maskSensitiveBody,
+        wafTrustedIps: input.wafTrustedIps,
+        deviceLookupEnabled: input.deviceLookupEnabled,
+        deviceLookupUrl: input.deviceLookupUrl,
+        deviceLookupParamTemplate: input.deviceLookupParamTemplate,
+        deviceLookupUserFields: input.deviceLookupUserFields,
       });
     } catch (e) {
       // 规范化函数抛的是普通 Error（地址非法 / 字符不在白名单），转成 400 语义

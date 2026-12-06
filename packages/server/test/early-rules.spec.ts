@@ -146,6 +146,9 @@ function makeApp(rules: FakeRule[], assets: AssetService, record: (input: unknow
     BannedIpService: { isBanned: async () => false },
     UserGroupService: { groupOfDevice: async () => null },
     AssetService: assets,
+    // v0.9.0：规则统计内存计数与 deviceId 绑定（均为 fire-and-forget，代理链路不依赖其结果）
+    RuleStatsService: { recordMatch: () => undefined, recordExec: () => undefined },
+    DeviceIdentityService: { observe: async () => undefined },
   };
   return {
     get(token: { name: string }) {

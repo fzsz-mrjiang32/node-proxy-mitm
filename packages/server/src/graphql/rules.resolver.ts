@@ -3,21 +3,30 @@ import { BadRequestException, UseGuards } from '@nestjs/common';
 import type { Prisma, Rule } from '@prisma/client';
 import type { Request } from 'express';
 import { RulesService } from '../rules/rules.service';
-import { TrafficService } from '../traffic/traffic.service';
+import { TrafficService, type TrafficFilter } from '../traffic/traffic.service';
 import { HostHtmlService } from '../rules/host-html.service';
 import { RuleGroupService, mergeRuleDefaults } from '../rules/rule-group.service';
+import { RuleStatsService } from '../rules/rule-stats.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { validateCondition } from '../common/rewrite/conditions';
 import { hasControlChar } from '../common/text-guard';
+import { validateExternalTargetUrl } from '../common/ssrf';
 import { auditMeta } from '../common/audit-context';
+import { AuditService } from '../audit/audit.service';
+import { isRuleMatch } from '../common/rule-match';
+import { parseStringArray } from '../common/json-field';
 import {
   BatchResultModel,
   CreateRuleInput,
   ExportResultModel,
   HostHtmlInput,
+  RuleDryRunInput,
+  RuleDryRunResultModel,
   RuleModel,
+  TrafficLogModel,
   UpdateRuleInput,
 } from './types';
+import { toTrafficModel } from './traffic.resolver';
 
 type ResolverContext = { req?: Request };
 
@@ -66,6 +75,13 @@ export function toRuleModel(r: Rule): RuleModel {
     responseFile: r.responseFile ?? null,
     responseFileType: r.responseFileType ?? null,
     smartContentType: r.smartContentType ?? true,
+    passthroughMode: r.passthroughMode ?? 'inherit',
+    passthroughUrl: r.passthroughUrl ?? '',
+    passthroughPathMode: r.passthroughPathMode ?? 'prefix',
+    passthroughPathPrefix: r.passthroughPathPrefix ?? '',
+    matchCount: r.matchCount ?? 0,
+    execCount: r.execCount ?? 0,
+    lastMatchAt: r.lastMatchAt ?? null,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
   };
@@ -75,6 +91,48 @@ export function toRuleModel(r: Rule): RuleModel {
 function normalizeDropMode(raw: string | null | undefined): string {
   const text = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
   return text === 'reset' ? 'reset' : 'silent';
+}
+
+/** passthroughMode 只允许 inherit / url，其余按 inherit */
+function normalizePassthroughMode(raw: string | null | undefined): string {
+  const text = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return text === 'url' ? 'url' : 'inherit';
+}
+
+/** passthroughPathMode 只允许 prefix / custom / fixed，其余按 prefix */
+function normalizePassthroughPathMode(raw: string | null | undefined): string {
+  const text = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return text === 'custom' || text === 'fixed' ? text : 'prefix';
+}
+
+/**
+ * 透传字段归一化（F10.17）：mode=url 时校验 passthroughUrl（协议白名单 + 私网拦截，
+ * 非法直接 400）；mode=inherit 时 URL 保留原文但模式按 inherit 落库（转发不使用）。
+ */
+function normalizePassthrough(
+  mode: string | null | undefined,
+  url: string | null | undefined,
+  pathMode: string | null | undefined,
+  pathPrefix: string | null | undefined,
+): { passthroughMode: string; passthroughUrl: string; passthroughPathMode: string; passthroughPathPrefix: string } {
+  const passthroughMode = normalizePassthroughMode(mode);
+  let passthroughUrl = '';
+  if (passthroughMode === 'url') {
+    try {
+      passthroughUrl = validateExternalTargetUrl(url);
+    } catch (e) {
+      throw new BadRequestException({ status: 400, msg: String(e instanceof Error ? e.message : e), data: null });
+    }
+    if (!passthroughUrl) {
+      throw new BadRequestException({ status: 400, msg: 'url 模式必须填写透传 URL', data: null });
+    }
+  }
+  return {
+    passthroughMode,
+    passthroughUrl,
+    passthroughPathMode: normalizePassthroughPathMode(pathMode),
+    passthroughPathPrefix: typeof pathPrefix === 'string' ? pathPrefix.trim().slice(0, 500) : '',
+  };
 }
 
 /** redirectStatus 只允许 301/302/307/308，其余落 302 */
@@ -195,11 +253,47 @@ export class RulesResolver {
     private readonly trafficService: TrafficService,
     private readonly hostHtml: HostHtmlService,
     private readonly groups: RuleGroupService,
+    private readonly audit: AuditService,
+    private readonly ruleStats: RuleStatsService,
   ) {}
 
   @Query(() => [RuleModel])
   async rules(): Promise<RuleModel[]> {
     return (await this.rulesService.list()).map(toRuleModel);
+  }
+
+  /**
+   * 规则过滤前置 dry-run（F10.6）：对最近流量样本跑现有匹配引擎，
+   * 返回命中数 + 命中规则 id + 样本列表。不改转发、不动启用状态、不挂计数。
+   */
+  @Query(() => RuleDryRunResultModel)
+  async ruleDryRun(@Args('input', { type: () => RuleDryRunInput }) input: RuleDryRunInput): Promise<RuleDryRunResultModel> {
+    const windowHours = Math.min(Math.max(Math.trunc(input.windowHours ?? 24), 1), 24 * 30);
+    const limit = Math.min(Math.max(Math.trunc(input.limit ?? 200), 1), 500);
+    const from = new Date(Date.now() - windowHours * 3600_000);
+    const filter: TrafficFilter = { from, limit, offset: 0 };
+    if (input.path && input.path.trim()) filter.path = input.path.trim();
+    if (input.clientIp && input.clientIp.trim()) {
+      filter.fuzzyFields = ['sourceIp'];
+      filter.fuzzyText = input.clientIp.trim();
+    }
+    if (input.userName && input.userName.trim()) filter.userName = input.userName.trim();
+    if (input.deviceId && input.deviceId.trim()) filter.deviceId = input.deviceId.trim();
+
+    const { items } = await this.trafficService.query(filter);
+    const enabledRules = (await this.rulesService.list()).filter((r) => r.enabled);
+    const matchedIds = new Set<string>();
+    let matchedCount = 0;
+    const samples: TrafficLogModel[] = [];
+    for (const row of items) {
+      // dry-run 只复用匹配引擎（地址 + 方法），不触碰转发链路与规则启停
+      const hits = enabledRules.filter((r) => isRuleMatch(r, row.method, row.path));
+      if (hits.length === 0) continue;
+      matchedCount += 1;
+      for (const hit of hits) matchedIds.add(hit.id);
+      if (samples.length < limit) samples.push(toTrafficModel(row));
+    }
+    return { total: items.length, matchedCount, matchedIds: [...matchedIds], samples };
   }
 
   @Mutation(() => RuleModel)
@@ -242,6 +336,7 @@ export class RulesResolver {
       responseFile: normalizeAssetName(input.responseFile),
       responseFileType: normalizeContentType(input.responseFileType),
       smartContentType: input.smartContentType ?? true,
+      ...normalizePassthrough(input.passthroughMode, input.passthroughUrl, input.passthroughPathMode, input.passthroughPathPrefix),
     } as Prisma.RuleCreateInput);
     return toRuleModel(rule);
   }
@@ -299,6 +394,24 @@ export class RulesResolver {
     if (input.responseFile !== undefined) data.responseFile = normalizeAssetName(input.responseFile);
     if (input.responseFileType !== undefined) data.responseFileType = normalizeContentType(input.responseFileType);
     if (input.smartContentType !== undefined) data.smartContentType = input.smartContentType ?? true;
+    if (
+      input.passthroughMode !== undefined ||
+      input.passthroughUrl !== undefined ||
+      input.passthroughPathMode !== undefined ||
+      input.passthroughPathPrefix !== undefined
+    ) {
+      // 更新时未提供的透传子字段沿用库里现值（避免"只改 URL 把模式刷回 inherit"）
+      const current = await this.rulesService.findById(input.id);
+      Object.assign(
+        data,
+        normalizePassthrough(
+          input.passthroughMode ?? current?.passthroughMode,
+          input.passthroughUrl ?? current?.passthroughUrl,
+          input.passthroughPathMode ?? current?.passthroughPathMode,
+          input.passthroughPathPrefix ?? current?.passthroughPathPrefix,
+        ),
+      );
+    }
     const rule = await this.rulesService.update(input.id, data);
     return toRuleModel(rule);
   }
@@ -359,10 +472,18 @@ export class RulesResolver {
     return toRuleModel(await this.rulesService.toggle(id, enabled));
   }
 
-  /** 前端拖拽排序后批量写回 priority */
+  /** 前端拖拽排序后批量写回 priority；审计 rule.reorder（F10.7/F10.13） */
   @Mutation(() => Boolean)
-  async reorderRules(@Args('items', { type: () => [PriorityInput] }) items: PriorityInput[]): Promise<boolean> {
+  async reorderRules(
+    @Args('items', { type: () => [PriorityInput] }) items: PriorityInput[],
+    @Context() ctx?: ResolverContext,
+  ): Promise<boolean> {
     await this.rulesService.reorder(items);
+    await this.audit.record({
+      action: 'rule.reorder',
+      ...auditMeta(ctx),
+      detail: { count: items.length },
+    });
     return true;
   }
 

@@ -17,6 +17,16 @@ export interface IpIdentityRow {
   tag: string | null;
   /** 是否可信白名单 IP（IpMeta.whitelisted） */
   whitelisted: boolean;
+  /** 绑定用户全集（F10.9 多用户绑定；按 lastAt 新→旧） */
+  users: IpUserBinding[];
+}
+
+/** IP 绑定的单个用户（F10.9） */
+export interface IpUserBinding {
+  userName: string | null;
+  accountKey: string | null;
+  /** 该 (ip, 用户) 组合最近一次出现时间 */
+  lastSeen: Date;
 }
 
 /** 聚合查询（trafficLog.groupBy）产出的原始行 */
@@ -26,7 +36,7 @@ export interface IpAggregateRow {
   lastSeen: Date;
 }
 
-/** 绑定关系行（同一 ip 可能有多条，按 lastSeen 取最新） */
+/** 绑定关系行（同一 ip 可能有多条；v0.9 起保留全部用于多用户展示） */
 export interface IpBindingRow {
   ip: string;
   userName: string | null;
@@ -42,10 +52,38 @@ export interface IpBanRow {
 
 export type IpIdentityRange = '1h' | '24h' | '7d' | '30d';
 
+/** 筛选入参（F10.3/F10.21）：IP 模糊 / 标签 / 封禁 / 白名单 / 仅绑定 / 国家多选 / 地区单选 */
+export interface IpIdentityFilter {
+  /** IP 模糊匹配 */
+  ip?: string;
+  /** 标签模糊匹配 */
+  tag?: string;
+  /** true=只看已封禁；false=只看未封禁；undefined=不过滤 */
+  banned?: boolean;
+  /** true=只看白名单；false=只看非白名单；undefined=不过滤 */
+  whitelisted?: boolean;
+  /** 只看绑定了用户的 IP */
+  onlyBound?: boolean;
+  /** 国家多选（F10.21）：geo 文本 startsWith（country 恒在拼接首位）；geo='' 恒不匹配 */
+  countries?: string[];
+  /** 省/州级单选（F10.21）：与 countries 叠加为 `国家 地区` 前缀；无 countries 时按 ` 地区` 包含 */
+  region?: string;
+}
+
+/** 排序入参（F10.3） */
+export interface IpIdentitySort {
+  field: 'lastSeen' | 'count' | 'ip' | 'tag';
+  order: 'asc' | 'desc';
+}
+
 export interface IpIdentityQuery {
   range?: IpIdentityRange;
   keyword?: string;
   onlyBound?: boolean;
+  /** 服务端筛选（F10.3） */
+  filter?: IpIdentityFilter;
+  /** 服务端排序（F10.3） */
+  sort?: IpIdentitySort;
   take?: number;
 }
 
@@ -72,7 +110,8 @@ export function normalizeIpKey(raw: string | null | undefined): string {
  * 把四路查询结果合并成最终行。
  *
  * 纯函数（不做 IO、不读时钟以外的外部状态），单测直接覆盖：
- * - 绑定判定：同一 IP 有多条身份记录时取 lastSeen 最新的那条
+ * - 绑定判定：同一 IP 有多条身份记录时取 lastSeen 最新的那条；
+ *   v0.9 起保留全部绑定用于多用户展示（users 按 lastSeen 新→旧）
  * - 封禁判定：过期记录视为未封禁（与 BannedIpService.isBanned 一致）
  * - 排序：请求量降序 → 最近访问降序 → IP 升序（保证结果稳定可复现）
  */
@@ -84,12 +123,16 @@ export function mergeIdentityRows(
   now: number = Date.now(),
   meta: ReadonlyMap<string, IpMetaView> = new Map<string, IpMetaView>(),
 ): IpIdentityRow[] {
-  // 1) 每个 ip 只保留最新的一条身份记录
+  // 1) 每个 ip 保留最新的一条身份记录 + 全部绑定（多用户展示）
   const bindingByIp = new Map<string, IpBindingRow>();
+  const allBindingsByIp = new Map<string, IpBindingRow[]>();
   for (const b of bindings) {
     const key = normalizeIpKey(b.ip);
     if (!key) continue;
     if (!b.userName && !b.accountKey) continue;
+    const list = allBindingsByIp.get(key) ?? [];
+    list.push({ ...b, ip: key });
+    allBindingsByIp.set(key, list);
     const prev = bindingByIp.get(key);
     if (!prev || b.lastSeen.getTime() > prev.lastSeen.getTime()) {
       bindingByIp.set(key, { ...b, ip: key });
@@ -117,6 +160,9 @@ export function mergeIdentityRows(
     if (!key) continue;
     const binding = bindingByIp.get(key) ?? null;
     const ban = banByIp.get(key) ?? null;
+    const users = [...(allBindingsByIp.get(key) ?? [])]
+      .sort((a, b) => b.lastSeen.getTime() - a.lastSeen.getTime())
+      .map((u) => ({ userName: u.userName, accountKey: u.accountKey, lastSeen: u.lastSeen }));
     merged.push({
       ip: key,
       count: Number.isFinite(agg.count) ? agg.count : 0,
@@ -128,6 +174,7 @@ export function mergeIdentityRows(
       banExpiresAt: ban?.expiresAt ?? null,
       tag: meta.get(key)?.tag ?? null,
       whitelisted: meta.get(key)?.whitelisted === true,
+      users,
     });
   }
 
@@ -139,6 +186,64 @@ export function mergeIdentityRows(
     return a.ip < b.ip ? -1 : a.ip > b.ip ? 1 : 0;
   });
   return merged;
+}
+
+/**
+ * 服务端筛选 + 排序（F10.3 纯函数）：filter 可叠加；sort 字段/方向可切换。
+ * 数据集 ≤200 行，排序在 mergeIdentityRows 默认排序之上按 sort 参数重排。
+ */
+export function filterAndSortIpRows(
+  rows: readonly IpIdentityRow[],
+  filter: IpIdentityFilter | undefined,
+  sort: IpIdentitySort | undefined,
+): IpIdentityRow[] {
+  let out = [...rows];
+  const f = filter ?? {};
+  const ipNeedle = typeof f.ip === 'string' ? f.ip.trim().toLowerCase() : '';
+  const tagNeedle = typeof f.tag === 'string' ? f.tag.trim().toLowerCase() : '';
+  if (ipNeedle) out = out.filter((r) => r.ip.toLowerCase().includes(ipNeedle));
+  if (tagNeedle) out = out.filter((r) => (r.tag ?? '').toLowerCase().includes(tagNeedle));
+  if (f.banned === true) out = out.filter((r) => r.banned);
+  else if (f.banned === false) out = out.filter((r) => !r.banned);
+  if (f.whitelisted === true) out = out.filter((r) => r.whitelisted);
+  else if (f.whitelisted === false) out = out.filter((r) => !r.whitelisted);
+  if (f.onlyBound) out = out.filter((r) => r.users.length > 0 || !!r.userName || !!r.accountKey);
+  // 地域筛选（F10.21，纯内存，数据集 ≤200 行）：geo='' 恒不匹配任何地域项（不误伤）
+  const countries = Array.isArray(f.countries) ? f.countries.map((c) => String(c).trim()).filter(Boolean) : [];
+  const regionNeedle = typeof f.region === 'string' ? f.region.trim() : '';
+  if (countries.length > 0) {
+    out = out.filter((r) => countries.some((c) => r.geo.startsWith(c)));
+  }
+  if (regionNeedle) {
+    out = out.filter((r) =>
+      countries.length > 0
+        ? countries.some((c) => r.geo.startsWith(`${c} ${regionNeedle}`))
+        : r.geo.includes(` ${regionNeedle}`),
+    );
+  }
+
+  const s = sort ?? { field: 'count' as const, order: 'desc' as const };
+  const dir = s.order === 'asc' ? 1 : -1;
+  out.sort((a, b) => {
+    switch (s.field) {
+      case 'lastSeen':
+        return (a.lastSeen.getTime() - b.lastSeen.getTime()) * dir;
+      case 'ip': {
+        const cmp = a.ip < b.ip ? -1 : a.ip > b.ip ? 1 : 0;
+        return cmp * dir;
+      }
+      case 'tag': {
+        const av = a.tag ?? '';
+        const bv = b.tag ?? '';
+        const cmp = av < bv ? -1 : av > bv ? 1 : 0;
+        return cmp !== 0 ? cmp * dir : b.count - a.count;
+      }
+      case 'count':
+      default:
+        return (a.count - b.count) * dir;
+    }
+  });
+  return out;
 }
 
 /**
@@ -206,7 +311,9 @@ export class IpIdentityService {
           (r.tag ?? '').toLowerCase().includes(keyword),
       );
     }
-    if (dto.onlyBound) rows = rows.filter((r) => !!r.userName || !!r.accountKey);
+    // 服务端筛选 + 排序（F10.3）：条件可叠加、排序可切换
+    rows = filterAndSortIpRows(rows, dto.filter, dto.sort);
+    if (dto.onlyBound) rows = rows.filter((r) => !!r.userName || !!r.accountKey || r.users.length > 0);
 
     return rows.slice(0, take);
   }

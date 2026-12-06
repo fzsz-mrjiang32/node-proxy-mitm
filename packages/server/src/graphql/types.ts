@@ -41,6 +41,20 @@ export class RuleModel {
   @Field(() => String, { nullable: true }) responseFile?: string | null;
   @Field(() => String, { nullable: true }) responseFileType?: string | null;
   @Field() smartContentType!: boolean;
+  /** 透传模式：inherit=继承上游源站 URL｜url=指定新 URL（F10.17） */
+  @Field() passthroughMode!: string;
+  /** url 模式下的新目标 URL */
+  @Field() passthroughUrl!: string;
+  /** url 模式路径拼法：prefix | custom | fixed */
+  @Field() passthroughPathMode!: string;
+  /** custom/fixed 模式下的路径前缀/固定路径 */
+  @Field() passthroughPathPrefix!: string;
+  /** 匹配次数（条件评估命中；F10.19） */
+  @Field(() => Int) matchCount!: number;
+  /** 执行次数（动作实际执行；被接管/短路不计） */
+  @Field(() => Int) execCount!: number;
+  /** 最近一次匹配时间 */
+  @Field(() => Date, { nullable: true }) lastMatchAt?: Date | null;
   @Field(() => Date) createdAt!: Date;
   @Field(() => Date) updatedAt!: Date;
 }
@@ -55,6 +69,12 @@ export class RuleGroupModel {
   @Field() color!: string;
   /** 组内规则默认参数（JSON 文本） */
   @Field() defaultParams!: string;
+  /** 排序（F10.7 拖拽排序落库字段） */
+  @Field(() => Int) priority!: number;
+  /** 组内规则匹配次数合计（resolver 实时求和，不落库；F10.19） */
+  @Field(() => Int) matchCountSum!: number;
+  /** 组内规则执行次数合计（resolver 实时求和，不落库） */
+  @Field(() => Int) execCountSum!: number;
   @Field(() => Date) createdAt!: Date;
 }
 
@@ -142,6 +162,14 @@ export class TrafficLogModel {
   @Field(() => String, { nullable: true }) siteName?: string | null;
   /** 备注标记：ip_banned=IP 封禁拦截 */
   @Field(() => String, { nullable: true }) note?: string | null;
+  /** 提取到的业务设备号（JSON 文本数组；F10.5） */
+  @Field(() => String, { nullable: true }) deviceIds?: string | null;
+  /** 客户端入站 TLS 握手耗时（ms；明文入站/取值失败为 null） */
+  @Field(() => Int, { nullable: true }) timingInboundTlsMs?: number | null;
+  /** 匹配且条件通过的规则 id（JSON 文本数组；历史记录为 null=未记录） */
+  @Field(() => String, { nullable: true }) hitRuleIds?: string | null;
+  /** WAF 访问控制命中说明（JSON 文本 {list,kind,ruleId,method,action,...}；F10.22） */
+  @Field(() => String, { nullable: true }) wafHit?: string | null;
   /** 爬虫特征度：以下三项由 @ResolveField 实时计算，不取数据库快照 */
   @Field(() => Int) crawlerScore!: number;
   @Field() crawlerLabel!: string;
@@ -202,6 +230,18 @@ export class ConfigModel {
   @Field() corsOrigins!: string;
   /** 可信代理白名单（逗号分隔 IP/CIDR） */
   @Field() trustedProxies!: string;
+  /** 请求/响应体隐私打码开关（F10.10）：开=落库前打码（默认）；关=体明文落库 */
+  @Field() maskSensitiveBody!: boolean;
+  /** WAF 持久受信管理 IP 列表（F10.22）：逗号分隔 IP/CIDR，空串=无 */
+  @Field() wafTrustedIps!: string;
+  /** deviceId 反查总开关（F10.27）：false=前端入口置灰 */
+  @Field() deviceLookupEnabled!: boolean;
+  /** 反查查询端点（http/https 绝对地址）；空串=未配置 */
+  @Field() deviceLookupUrl!: string;
+  /** 参数模板：{deviceId} 占位符替换 */
+  @Field() deviceLookupParamTemplate!: string;
+  /** 响应字段映射 JSON 文本；空串=约定默认路径 */
+  @Field() deviceLookupUserFields!: string;
 }
 
 @ObjectType('StatsBucket')
@@ -273,6 +313,8 @@ export class TrafficPageModel {
   @Field() hasMore!: boolean;
   /** trafficNear 返回：锚点（当前这条）在 items 中的下标 */
   @Field(() => Int, { nullable: true }) anchorIndex?: number | null;
+  /** 用户/设备身份匹配口径（F10.9）：deviceId | deviceId+ip | userName | none */
+  @Field(() => String, { nullable: true }) matchMode?: string | null;
 }
 
 @ObjectType('SessionPage')
@@ -386,6 +428,12 @@ export class TrafficFilterInput {
   @Field(() => [String], { nullable: true }) userNames?: string[];
   @Field(() => String, { nullable: true }) deviceKey?: string;
   @Field(() => String, { nullable: true }) kind?: string;
+  /** 业务设备号（deviceId）筛选：同时匹配 deviceIds 数组与旧 deviceKey 轴（F10.9） */
+  @Field(() => String, { nullable: true }) deviceId?: string;
+  /** 用户（accountKey）筛选：ID 匹配优先 + IP 推测，失败回退 userName（F10.9） */
+  @Field(() => String, { nullable: true }) userId?: string;
+  /** 命中规则筛选：只显示命中该规则的请求（带引号 contains，F10.19） */
+  @Field(() => ID, { nullable: true }) hitRuleId?: string;
   /** 封禁访问：only=只看 / all=全部 / hide=隐藏（默认） */
   @Field(() => String, { nullable: true }) banned?: string;
   /**
@@ -462,6 +510,11 @@ export class CreateRuleInput {
   @Field(() => String, { nullable: true }) responseFile?: string;
   @Field(() => String, { nullable: true }) responseFileType?: string;
   @Field(() => Boolean, { nullable: true }) smartContentType?: boolean;
+  /** 透传模式：inherit | url（F10.17） */
+  @Field(() => String, { nullable: true }) passthroughMode?: string;
+  @Field(() => String, { nullable: true }) passthroughUrl?: string;
+  @Field(() => String, { nullable: true }) passthroughPathMode?: string;
+  @Field(() => String, { nullable: true }) passthroughPathPrefix?: string;
 }
 
 @InputType()
@@ -496,6 +549,10 @@ export class UpdateRuleInput {
   @Field(() => String, { nullable: true }) responseFile?: string;
   @Field(() => String, { nullable: true }) responseFileType?: string;
   @Field(() => Boolean, { nullable: true }) smartContentType?: boolean;
+  @Field(() => String, { nullable: true }) passthroughMode?: string;
+  @Field(() => String, { nullable: true }) passthroughUrl?: string;
+  @Field(() => String, { nullable: true }) passthroughPathMode?: string;
+  @Field(() => String, { nullable: true }) passthroughPathPrefix?: string;
 }
 
 @InputType()
@@ -517,6 +574,62 @@ export class UpdateConfigInput {
   @Field(() => String, { nullable: true }) corsOrigins?: string;
   /** 可信代理白名单：逗号分隔 IP/CIDR，传空串=信任本机与私网 */
   @Field(() => String, { nullable: true }) trustedProxies?: string;
+  /** 请求/响应体隐私打码开关（F10.10）：开=落库前打码（默认）；关=体明文落库 */
+  @Field(() => Boolean, { nullable: true }) maskSensitiveBody?: boolean;
+  /** WAF 持久受信管理 IP 列表（F10.22）：逗号分隔 IP/CIDR，空串=无 */
+  @Field(() => String, { nullable: true }) wafTrustedIps?: string;
+  /** deviceId 反查总开关（F10.27）：false=前端入口置灰 */
+  @Field(() => Boolean, { nullable: true }) deviceLookupEnabled?: boolean;
+  /** 反查查询端点（http/https 绝对地址）；空串=未配置 */
+  @Field(() => String, { nullable: true }) deviceLookupUrl?: string;
+  /** 参数模板：{deviceId} 占位符替换 */
+  @Field(() => String, { nullable: true }) deviceLookupParamTemplate?: string;
+  /** 响应字段映射 JSON 文本；空串=约定默认路径 */
+  @Field(() => String, { nullable: true }) deviceLookupUserFields?: string;
+}
+
+/* ------------------------------ v0.9.0 增量类型 ------------------------------ */
+
+/** 业务设备身份（F10.5/F10.9） */
+@ObjectType('DeviceIdentity')
+export class DeviceIdentityModel {
+  @Field(() => ID) id!: string;
+  @Field() deviceId!: string;
+  @Field(() => Date) firstSeenAt!: Date;
+  @Field(() => Date) lastSeenAt!: Date;
+  @Field(() => Int) hitCount!: number;
+  /** JSON 文本数组：出现过的 clientIp（≤50） */
+  @Field() ips!: string;
+  /** JSON 文本数组：绑定用户 [{accountKey,userName,deviceKey,firstAt,lastAt}]（≤20） */
+  @Field() users!: string;
+  /** 最近一次出现的位置归属 */
+  @Field() lastGeo!: string;
+}
+
+/** 规则过滤前置 dry-run 入参（F10.6；Q7 拍板：默认最近 24h） */
+@InputType()
+export class RuleDryRunInput {
+  @Field(() => String, { nullable: true }) path?: string;
+  @Field(() => String, { nullable: true }) clientIp?: string;
+  @Field(() => String, { nullable: true }) userName?: string;
+  @Field(() => String, { nullable: true }) deviceId?: string;
+  /** 样本窗口（小时），默认 24 */
+  @Field(() => Int, { nullable: true }) windowHours?: number;
+  /** 样本上限，默认 200 */
+  @Field(() => Int, { nullable: true }) limit?: number;
+}
+
+/** 规则 dry-run 结果：命中数 + 命中规则 id + 样本列表 */
+@ObjectType('RuleDryRunResult')
+export class RuleDryRunResultModel {
+  /** 样本窗口内的请求总数 */
+  @Field(() => Int) total!: number;
+  /** 命中任意规则的样本数 */
+  @Field(() => Int) matchedCount!: number;
+  /** 样本命中的规则 id 去重集合 */
+  @Field(() => [ID]) matchedIds!: string[];
+  /** 样本列表（TrafficLog 投影） */
+  @Field(() => [TrafficLogModel]) samples!: TrafficLogModel[];
 }
 
 /** 规则最近一次 JSON 响应样例（改写工具入参来源） */
@@ -576,4 +689,69 @@ export class ConsoleLogPageModel {
   @Field(() => Int) total!: number;
   /** 当前缓冲里最大的序号，前端可据此增量拉取 */
   @Field(() => Int) lastSeq!: number;
+}
+
+/* ------------------------------ v0.9.0 T07 增量类型 ------------------------------ */
+
+/** WAF 访问控制黑白名单规则（F10.22） */
+@ObjectType('WafAccessRule')
+export class WafAccessRuleModel {
+  @Field(() => ID) id!: string;
+  /** whitelist | blacklist（白名单优先于黑名单） */
+  @Field() list!: string;
+  /** cidr | geo */
+  @Field() kind!: string;
+  /** kind=cidr：CIDR 文本（host 位归一后存储） */
+  @Field() pattern!: string;
+  /** kind=geo：国家名（与 IpGeo.country 等值匹配） */
+  @Field() country!: string;
+  /** kind=geo：省/州级行政区；空串=仅国家级匹配 */
+  @Field() region!: string;
+  /** drop（落库 999）| status403 */
+  @Field() method!: string;
+  @Field(() => String, { nullable: true }) note?: string | null;
+  @Field() enabled!: boolean;
+  @Field(() => Date) createdAt!: Date;
+  @Field(() => Date) updatedAt!: Date;
+}
+
+/** WAF 访问控制规则新建/编辑入参（CIDR/地域格式非法时 400） */
+@InputType('WafAccessRuleInput')
+export class WafAccessRuleInput {
+  @Field(() => String, { nullable: true }) list?: string;
+  @Field(() => String, { nullable: true }) kind?: string;
+  @Field(() => String, { nullable: true }) pattern?: string;
+  @Field(() => String, { nullable: true }) country?: string;
+  @Field(() => String, { nullable: true }) region?: string;
+  @Field(() => String, { nullable: true }) method?: string;
+  @Field(() => String, { nullable: true }) note?: string;
+  @Field(() => Boolean, { nullable: true }) enabled?: boolean;
+}
+
+/** 批量导入结果：非法行跳过不中断（F10.22） */
+@ObjectType('WafImportResult')
+export class WafImportResultModel {
+  @Field(() => Int) imported!: number;
+  @Field(() => [String]) skipped!: string[];
+}
+
+/** 反查绑定用户单项（预览 / 写入共用） */
+@ObjectType('DeviceUser')
+export class DeviceUserModel {
+  @Field(() => String, { nullable: true }) userName?: string | null;
+  @Field(() => String, { nullable: true }) accountKey?: string | null;
+}
+
+@InputType('DeviceUserInput')
+export class DeviceUserInput {
+  @Field(() => String, { nullable: true }) userName?: string;
+  @Field(() => String, { nullable: true }) accountKey?: string;
+}
+
+/** deviceId 反查结果（失败 ok=false 不 throw；仅 query 类请求，严禁登录，F10.27） */
+@ObjectType('DeviceLookupResult')
+export class DeviceLookupResultModel {
+  @Field() ok!: boolean;
+  @Field(() => String, { nullable: true }) message?: string | null;
+  @Field(() => [DeviceUserModel]) users!: DeviceUserModel[];
 }

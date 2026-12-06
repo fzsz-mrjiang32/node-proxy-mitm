@@ -76,6 +76,11 @@ export class RulesService {
     return this.prisma.rule.findMany({ orderBy: [{ priority: 'asc' }, { createdAt: 'asc' }] });
   }
 
+  /** 单条规则（含统计/透传字段）；不存在时返回 null */
+  async findById(id: string): Promise<Rule | null> {
+    return this.prisma.rule.findUnique({ where: { id } });
+  }
+
   async create(data: Prisma.RuleCreateInput): Promise<Rule> {
     const rule = await this.prisma.rule.create({ data });
     this.invalidate();

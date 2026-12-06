@@ -8,6 +8,7 @@
 import { computed } from 'vue';
 import { ElMessage } from 'element-plus';
 import { copyText } from '../api';
+import CopyIcon from './CopyIcon.vue';
 import { t } from '../i18n';
 import { formatTime } from '../utils/time';
 import type { SessionRow } from '../types';
@@ -47,11 +48,6 @@ function close(): void {
   emit('update:modelValue', false);
 }
 
-async function copyField(field: CredentialField): Promise<void> {
-  await copyText(field.value);
-  ElMessage.success(t('common.copied'));
-}
-
 async function copyAll(): Promise<void> {
   const text = fields.value.map((f) => `${f.label}: ${f.value}`).join('\n');
   await copyText(text);
@@ -75,9 +71,8 @@ async function copyAll(): Promise<void> {
         <span class="cred-value" :class="{ mono: field.mono, muted: field.value === t('common.none') }">
           {{ field.value }}
         </span>
-        <button class="copy-btn" type="button" :title="t('credentials.copy')" @click="copyField(field)">
-          {{ t('common.copy') }}
-        </button>
+        <!-- F10.2：复制按钮图标化（aria/title 保留「复制」文案） -->
+        <CopyIcon :value="field.value" :label="t('credentials.copy')" />
       </div>
     </div>
 

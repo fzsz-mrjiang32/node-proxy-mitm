@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { ElMessage } from 'element-plus';
-import { ArrowDown } from '@element-plus/icons-vue';
+import { ArrowDown, CopyDocument } from '@element-plus/icons-vue';
 import { copyText } from '../../api';
 import { t } from '../../i18n';
 import { COPY_FORMATS, generateCopy, redactHeaders, type CopyFormatKey } from '../../utils/copy-formats';
@@ -46,9 +46,10 @@ function onCommand(command: string): void {
 
 <template>
   <el-dropdown trigger="click" @command="onCommand">
-    <button class="btn btn--sm copy-trigger" type="button">
-      {{ t('traffic.copyAs') }}
-      <el-icon :size="12"><ArrowDown /></el-icon>
+    <!-- F10.2：触发按钮图标化（图标 + 展开箭头），aria/title 保留「复制为」文案 -->
+    <button class="btn btn--sm copy-trigger" type="button" :title="t('traffic.copyAs')" :aria-label="t('traffic.copyAs')">
+      <el-icon :size="13"><CopyDocument /></el-icon>
+      <el-icon :size="11"><ArrowDown /></el-icon>
     </button>
     <template #dropdown>
       <el-dropdown-menu>
@@ -64,6 +65,6 @@ function onCommand(command: string): void {
 .copy-trigger {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
 }
 </style>

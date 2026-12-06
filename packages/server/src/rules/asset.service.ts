@@ -41,6 +41,14 @@ export const ALLOWED_ASSET_EXT = new Set([
   'wasm',
 ]);
 
+/**
+ * rule-assets 目录相对 DATA_DIR 的路径 —— 单一事实来源。
+ *
+ * ⚠️ OTA 永不触碰此目录：filesrv 侧打包排除（sign-release.mjs）与快照校验
+ * （update.sh）必须与本常量对齐，禁止各自内联硬编码 'rule-assets' 路径。
+ */
+export const RULE_ASSETS_DIR_REL = 'data/rule-assets';
+
 /** 单文件上限 2MB */
 export const MAX_ASSET_BYTES = 2 * 1024 * 1024;
 /** 资产名：服务端生成的 cuid（25 位）+ 扩展名，禁止任何路径分隔符 */
@@ -75,7 +83,7 @@ export class AssetService {
   /** rule-assets 根目录；首次访问时创建 */
   root(): string {
     const dataDir = this.config ? this.config.dataDir() : resolveDataDir();
-    return path.join(dataDir, 'rule-assets');
+    return path.join(dataDir, RULE_ASSETS_DIR_REL);
   }
 
   private ensureRoot(): string {

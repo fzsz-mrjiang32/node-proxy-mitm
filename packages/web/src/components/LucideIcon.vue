@@ -42,6 +42,11 @@ const ICONS: Record<string, string> = {
     '<path d="M3 3v18h18" /><rect width="4" height="7" x="7" y="10" rx="1" /><rect width="4" height="11" x="13" y="6" rx="1" /><rect width="4" height="5" x="19" y="12" rx="1" />',
   layers:
     '<path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z" /><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65" /><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65" />',
+  // T07.5 HostRail：客户端 / 源站面板图标
+  'monitor-smartphone':
+    '<path d="M12 18h.01" /><path d="M17 18h5a2 2 0 0 0 1.94-2.5l-1.54-6a2 2 0 0 0-1.94-1.5h-8.92a2 2 0 0 0-1.94 1.5l-1.54 6A2 2 0 0 0 10 18h4" /><path d="M2 10V5a2 2 0 0 1 2-2h9" /><path d="M8 22h8" /><rect x="2" y="14" width="8" height="8" rx="2" />',
+  server:
+    '<rect width="20" height="8" x="2" y="2" rx="2" ry="2" /><rect width="20" height="8" x="2" y="14" rx="2" ry="2" /><line x1="6" x2="6.01" y1="6" y2="6" /><line x1="6" x2="6.01" y1="18" y2="18" />',
 };
 
 const inner = computed(() => ICONS[props.name] ?? ICONS.info);

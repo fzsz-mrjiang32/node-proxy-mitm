@@ -11,6 +11,7 @@ import { GraphqlAuthMiddleware } from './auth/graphql-auth.middleware';
 import { normalizeConsolePath } from './config/app-config.service';
 import { AppConfigModule } from './config/app-config.module';
 import { RulesService } from './rules/rules.service';
+import { RuleStatsService } from './rules/rule-stats.service';
 import { SessionsService } from './traffic/sessions.service';
 import { BannedService } from './traffic/banned.service';
 import { IdentityService } from './traffic/identity.service';
@@ -56,6 +57,10 @@ import { AssetService } from './rules/asset.service';
 import { AssetController } from './rules/asset.controller';
 import { UserGroupService } from './traffic/user-group.service';
 import { BannedIpService } from './traffic/banned-ip.service';
+import { WafAccessService } from './traffic/waf-access.service';
+import { RawDownloadTokenService } from './traffic/raw-download-token.service';
+import { DeviceLookupService } from './traffic/device-lookup.service';
+import { WafAccessResolver } from './graphql/waf-access.resolver';
 import { KickService } from './kick/kick.service';
 import { VersionService } from './version/version.service';
 import { AuditService } from './audit/audit.service';
@@ -92,6 +97,8 @@ const CONSOLE_PATH = normalizeConsolePath(process.env.CONSOLE_PATH);
   ],
   providers: [
     RulesService,
+    // 规则匹配/执行双口径内存计数（15s flush；F10.19），供 proxy 与 rules resolver 注入
+    RuleStatsService,
     SessionsService,
     BannedService,
     IdentityService,
@@ -103,6 +110,12 @@ const CONSOLE_PATH = normalizeConsolePath(process.env.CONSOLE_PATH);
     HostHtmlService,
     UserGroupService,
     BannedIpService,
+    // WAF 访问控制（F10.22）：快照判定供 proxy 注入；CRUD/导入在 WafAccessResolver
+    WafAccessService,
+    // 原文下载一次性 token（F10.28）：注册在 AppModule 以复用 AuthModule 导出的 JwtService
+    RawDownloadTokenService,
+    // deviceId 反查（F10.27）：仅 query 类请求骨架
+    DeviceLookupService,
     // IP 身份视图（聚合 + 绑定 + 封禁 + 标记/白名单）
     IpIdentityService,
     IpMetaService,
@@ -133,6 +146,8 @@ const CONSOLE_PATH = normalizeConsolePath(process.env.CONSOLE_PATH);
     KickResolver,
     // WAF 预设组：把预设展开成普通 block 规则，规则页可继续微调
     WafResolver,
+    // WAF 访问控制黑白名单（F10.22）：CRUD/导入/受保护 IP
+    WafAccessResolver,
     // IP 身份页 / DNS 页 / IP 批量管理（F9.2）
     IpIdentityResolver,
     IpBatchResolver,

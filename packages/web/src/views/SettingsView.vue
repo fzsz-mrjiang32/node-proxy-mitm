@@ -1,20 +1,34 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import PageHeader from '../components/PageHeader.vue';
-import SectionTabs from '../components/SectionTabs.vue';
 import { downloadText, exportConfig, gql, updateOtaFullUrl } from '../api';
 import ConfigImportDialog from '../components/ConfigImportDialog.vue';
 import { locale, setLocale, t, type Locale } from '../i18n';
 import { ACCENTS, useThemeStore } from '../stores/theme';
+import { useQueryTab } from '../composables/useQueryTab';
 import { readSilentRefresh, writeSilentRefresh } from '../utils/prefs';
 import type { AuditLog, WafPresetInfo } from '../types';
 import { formatTime } from '../utils/time';
+import { auditActionText } from '../utils/audit-text';
 
 const theme = useThemeStore();
 
-type Category = 'general' | 'appearance' | 'console' | 'network' | 'security' | 'config' | 'audit';
-const cat = ref<Category>('general');
+/**
+ * F10.11 设置单层化：分类锚点 + 原独立子页（统计/插件/日志/关于）内嵌为 section。
+ * 状态走 ?section=，旧 /settings/plugins、/stats、/plugins、/about 路由 redirect。
+ * 任何设置项 ≤2 次点击可达（dock 设置 → 左侧分类，无二级导航）。
+ */
+const cat = useQueryTab(
+  'section',
+  ['general', 'appearance', 'console', 'network', 'security', 'config', 'audit', 'stats', 'plugins', 'logs', 'about'],
+  'general',
+);
+
+const StatsManageView = defineAsyncComponent(() => import('./StatsManageView.vue'));
+const PluginsView = defineAsyncComponent(() => import('./PluginsView.vue'));
+const LogsView = defineAsyncComponent(() => import('./LogsView.vue'));
+const AboutView = defineAsyncComponent(() => import('./AboutView.vue'));
 
 /**
  * 概览静默刷新（SSE）开关。
@@ -113,7 +127,7 @@ async function toggleWaf(preset: WafPresetInfo, enabled: boolean): Promise<void>
   }
 }
 
-const categories = computed<Array<{ id: Category; label: string }>>(() => [
+const categories = computed<Array<{ id: string; label: string }>>(() => [
   { id: 'general', label: t('settingsExtra.catGeneral') },
   { id: 'appearance', label: t('settingsExtra.catAppearance') },
   { id: 'console', label: t('settingsExtra.catConsole') },
@@ -121,6 +135,11 @@ const categories = computed<Array<{ id: Category; label: string }>>(() => [
   { id: 'security', label: t('settingsExtra.catSecurity') },
   { id: 'config', label: t('config.title') },
   { id: 'audit', label: t('settingsExtra.catAudit') },
+  // 原独立子页下沉为 section（F10.11 设置单层化）
+  { id: 'stats', label: t('nav.stats') },
+  { id: 'plugins', label: t('nav.plugins') },
+  { id: 'logs', label: t('nav.logs') },
+  { id: 'about', label: t('nav.about') },
 ]);
 
 const form = reactive({
@@ -145,6 +164,10 @@ const form = reactive({
   corsOrigins: '',
   /** 安全：可信代理白名单（逗号分隔 IP/CIDR），空=本机与私网 */
   trustedProxies: '',
+  /** F10.20：WAF 豁免 IP（逗号分隔 IP/CIDR），管理员保护第二来源 */
+  wafTrustedIps: '',
+  /** F10.18：导出/详情读取响应体时打码（请求头恒打码） */
+  maskSensitiveBody: true,
 });
 
 const processSaving = ref(false);
@@ -198,9 +221,11 @@ async function load(): Promise<void> {
         cookieSecure: boolean;
         corsOrigins: string;
         trustedProxies: string;
+        wafTrustedIps: string;
+        maskSensitiveBody: boolean;
       };
     }>(
-      `query { config { consolePath consolePort consoleEnabled defaultProxy minErrorSamples bannedDefaultMethod otaBaseUrl otaShareCode otaFullUrl cookieSecure corsOrigins trustedProxies } }`,
+      `query { config { consolePath consolePort consoleEnabled defaultProxy minErrorSamples bannedDefaultMethod otaBaseUrl otaShareCode otaFullUrl cookieSecure corsOrigins trustedProxies wafTrustedIps maskSensitiveBody } }`,
     );
     form.consolePath = data.config.consolePath;
     form.consolePort = data.config.consolePort;
@@ -215,6 +240,8 @@ async function load(): Promise<void> {
     form.cookieSecure = Boolean(data.config.cookieSecure);
     form.corsOrigins = data.config.corsOrigins ?? '';
     form.trustedProxies = data.config.trustedProxies ?? '';
+    form.wafTrustedIps = data.config.wafTrustedIps ?? '';
+    form.maskSensitiveBody = data.config.maskSensitiveBody !== false;
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
   } finally {
@@ -339,12 +366,14 @@ async function saveSecurity(): Promise<void> {
   }
   try {
     await gql(
-      `mutation($input: UpdateConfigInput!) { updateConfig(input: $input) { cookieSecure corsOrigins trustedProxies } }`,
+      `mutation($input: UpdateConfigInput!) { updateConfig(input: $input) { cookieSecure corsOrigins trustedProxies wafTrustedIps maskSensitiveBody } }`,
       {
         input: {
           cookieSecure: form.cookieSecure,
           corsOrigins: form.corsOrigins,
           trustedProxies: form.trustedProxies,
+          wafTrustedIps: form.wafTrustedIps,
+          maskSensitiveBody: form.maskSensitiveBody,
         },
       },
     );
@@ -357,13 +386,6 @@ async function saveSecurity(): Promise<void> {
 }
 
 const activeAccent = computed(() => theme.accentColor);
-
-const SETTINGS_TABS = [
-  { to: '/settings', key: 'nav.settings' },
-  { to: '/settings/plugins', key: 'nav.plugins' },
-  { to: '/settings/logs', key: 'nav.logs' },
-  { to: '/settings/about', key: 'nav.about' },
-];
 
 onMounted(() => {
   void load();
@@ -379,8 +401,6 @@ onUnmounted(() => window.clearInterval(healthTimer));
         <span v-if="loading" class="mono muted">{{ t('common.loading') }}</span>
       </template>
     </PageHeader>
-
-    <SectionTabs :items="SETTINGS_TABS" />
 
     <div class="layout">
       <!-- 分类：桌面左侧固定，移动端横向 chip -->
@@ -625,8 +645,15 @@ onUnmounted(() => window.clearInterval(healthTimer));
           </div>
           <p class="foot-hint">{{ t('settings.hmacHint') }}</p>
 
-          <!-- 三项安全加固：之前只能改 .env + 重启，现在在页面里直接改、即时生效 -->
+          <!-- 三项安全加固 + F10.18 响应体打码：之前只能改 .env + 重启，现在在页面里直接改、即时生效 -->
           <div class="group security-group">
+            <div class="row-item">
+              <div class="row-main">
+                <div class="row-label">{{ t('settingsExtra.maskSensitiveBody') }}</div>
+                <div class="row-hint">{{ t('settingsExtra.maskSensitiveBodyHint') }}</div>
+              </div>
+              <el-switch v-model="form.maskSensitiveBody" />
+            </div>
             <div class="row-item">
               <div class="row-main">
                 <div class="row-label">{{ t('settingsExtra.cookieSecure') }}</div>
@@ -655,6 +682,19 @@ onUnmounted(() => window.clearInterval(healthTimer));
                 v-model="form.trustedProxies"
                 class="mono"
                 :placeholder="t('settingsExtra.trustedProxiesPlaceholder')"
+                clearable
+              />
+            </div>
+            <!-- F10.20：WAF 豁免 IP（管理员保护第二来源），保存同区生效 -->
+            <div class="row-item row-item--stack">
+              <div class="row-main">
+                <div class="row-label">{{ t('settingsExtra.wafTrustedIps') }}</div>
+                <div class="row-hint">{{ t('settingsExtra.wafTrustedIpsHint') }}</div>
+              </div>
+              <el-input
+                v-model="form.wafTrustedIps"
+                class="mono"
+                :placeholder="t('settingsExtra.wafTrustedIpsPlaceholder')"
                 clearable
               />
             </div>
@@ -735,7 +775,9 @@ onUnmounted(() => window.clearInterval(healthTimer));
               <el-table-column :label="t('audit.time')" min-width="150">
                 <template #default="{ row }"><span class="mono small">{{ formatTime(row.createdAt) }}</span></template>
               </el-table-column>
-              <el-table-column :label="t('audit.action')" min-width="150" prop="action" />
+              <el-table-column :label="t('audit.action')" min-width="150">
+                <template #default="{ row }"><span class="small" :title="row.action">{{ auditActionText(row.action, row.detail, t) }}</span></template>
+              </el-table-column>
               <el-table-column :label="t('audit.target')" min-width="140" prop="target" />
               <el-table-column :label="t('audit.operator')" min-width="110" prop="operator" />
               <el-table-column :label="t('audit.ip')" min-width="130">
@@ -750,6 +792,26 @@ onUnmounted(() => window.clearInterval(healthTimer));
             </el-table>
             <div class="hint">{{ t('audit.total', { n: auditTotal }) }}</div>
           </div>
+        </section>
+
+        <!-- ============ 统计（原 /stats 独立页下沉，F10.11） ============ -->
+        <section v-if="cat === 'stats'" class="pane">
+          <StatsManageView />
+        </section>
+
+        <!-- ============ 插件（原 /plugins 独立页下沉） ============ -->
+        <section v-if="cat === 'plugins'" class="pane">
+          <PluginsView />
+        </section>
+
+        <!-- ============ 日志（原 /settings/logs、/logs 独立页下沉） ============ -->
+        <section v-if="cat === 'logs'" class="pane">
+          <LogsView />
+        </section>
+
+        <!-- ============ 关于（原 /about 独立页下沉） ============ -->
+        <section v-if="cat === 'about'" class="pane">
+          <AboutView />
         </section>
       </div>
     </div>

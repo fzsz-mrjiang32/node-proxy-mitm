@@ -5,10 +5,13 @@ import { Refresh } from '@element-plus/icons-vue';
 import { useRouter } from 'vue-router';
 import PageHeader from '../components/PageHeader.vue';
 import SectionTabs from '../components/SectionTabs.vue';
+import IpIdentitiesView from './IpIdentitiesView.vue';
 import SessionCredentialDialog from '../components/SessionCredentialDialog.vue';
-import { banSessionDevices, copyText, downloadText, exportSessionsResponses, gql } from '../api';
+import CopyIcon from '../components/CopyIcon.vue';
+import { banSessionDevices, downloadText, exportSessionsResponses, gql } from '../api';
 import { t } from '../i18n';
 import { useIsMobile } from '../composables/useMedia';
+import { useQueryTab } from '../composables/useQueryTab';
 import { formatRelative, formatTime } from '../utils/time';
 import type { BatchResult, ExportResult, KickResult, SessionRow, UserGroup } from '../types';
 
@@ -65,12 +68,6 @@ function statusClass(row: SessionRow): string {
   if (row.banned) return 'pill--bad';
   if (row.active) return 'pill--ok';
   return '';
-}
-
-async function copyKey(row: SessionRow): Promise<void> {
-  if (!row.deviceKey) return;
-  await copyText(row.deviceKey);
-  ElMessage.success(t('common.copied'));
 }
 
 async function ban(row: SessionRow): Promise<void> {
@@ -294,17 +291,38 @@ async function banDevicesSelected(): Promise<void> {
   }
 }
 
-const USERS_TABS = [
-  { to: '/users/sessions', key: 'nav.usersSessions' },
-  { to: '/users/identities', key: 'nav.usersIdentities' },
+/**
+ * F10.1 页内 Tab：会话 / IP 身份，状态走 ?tab=（旧 /users、/ip-identities 等路由
+ * 由 router redirect 到对应 query，无死链）。
+ */
+const pageTab = useQueryTab('tab', ['sessions', 'ip'], 'sessions');
+
+const SESSIONS_TABS = [
+  { to: '/sessions?tab=sessions', key: 'nav.sessions' },
+  { to: '/sessions?tab=ip', key: 'nav.ipIdentities' },
 ];
+
+/* ---------------------------- F10.8 会话多选（移动端卡片也支持批量） ---------------------------- */
+function toggleSelectRow(row: SessionRow): void {
+  const i = selected.value.findIndex((r) => r.id === row.id);
+  if (i >= 0) selected.value.splice(i, 1);
+  else selected.value.push(row);
+}
+
+function isRowSelected(row: SessionRow): boolean {
+  return selected.value.some((r) => r.id === row.id);
+}
+
+function selectAllRows(): void {
+  selected.value = selected.value.length === rows.value.length ? [] : [...rows.value];
+}
 
 onMounted(load);
 </script>
 
 <template>
   <div>
-    <PageHeader :title="t('sessions.title')" :subtitle="t('sessions.hint')">
+    <PageHeader v-if="pageTab === 'sessions'" :title="t('sessions.title')" :subtitle="t('sessions.hint')">
       <template #actions>
         <span class="pill">{{ t('sessions.totalCount', { n: total }) }}</span>
         <button class="btn" :disabled="loading" @click="load">
@@ -314,12 +332,20 @@ onMounted(load);
       </template>
     </PageHeader>
 
-    <SectionTabs :items="USERS_TABS" />
+    <SectionTabs :items="SESSIONS_TABS" :active="`/sessions?tab=${pageTab}`" />
 
-    <!-- 批量工具条 -->
+    <!-- ============ Tab 2：IP 身份（原 /ip-identities 独立页下沉） ============ -->
+    <IpIdentitiesView v-if="pageTab === 'ip'" />
+
+    <!-- ============ Tab 1：会话列表 ============ -->
+    <template v-else>
+    <!-- 批量工具条（含 F10.8 全选） -->
     <div class="card batch-card">
       <div class="batch-bar">
         <span class="label">{{ t('batch.title') }} ({{ selectedIds.length }})</span>
+        <button class="btn btn--sm" @click="selectAllRows">
+          {{ selectedIds.length === rows.length && rows.length > 0 ? t('batch.clear') : t('batch.selectAll') }}
+        </button>
         <button class="btn btn--sm" :disabled="!selectedIds.length" @click="viewTraffic()">
           {{ t('batch.viewTraffic') }}
         </button>
@@ -366,11 +392,13 @@ onMounted(load);
             </div>
           </template>
         </el-table-column>
-        <el-table-column :label="t('sessions.deviceKey')" min-width="200">
+        <el-table-column :label="t('sessions.deviceKey')" min-width="210">
           <template #default="{ row }">
-            <button v-if="row.deviceKey" class="key-btn mono ellipsis" :title="t('sessions.copyKey')" @click="copyKey(row)">
-              {{ row.deviceKey }}
-            </button>
+            <div v-if="row.deviceKey" class="key-cell">
+              <span class="mono ellipsis key-text">{{ row.deviceKey }}</span>
+              <!-- F10.2：复制按钮图标化 -->
+              <CopyIcon :value="row.deviceKey" :label="t('sessions.copyKey')" />
+            </div>
             <span v-else class="muted">{{ t('common.none') }}</span>
           </template>
         </el-table-column>
@@ -425,12 +453,19 @@ onMounted(load);
       <div v-if="rows.length === 0 && !loading" class="card card--tight empty">{{ t('sessions.empty') }}</div>
       <article v-for="row in rows" :key="row.id" class="s-card">
         <div class="s-head">
+          <!-- F10.8：移动端行选择，触达面积 ≥36px -->
+          <label class="s-check" @click.stop>
+            <input type="checkbox" :checked="isRowSelected(row)" @change="toggleSelectRow(row)" />
+          </label>
           <span class="s-account ellipsis">{{ account(row) }}</span>
           <span class="pill" :class="statusClass(row)">{{ statusText(row) }}</span>
         </div>
         <div class="s-kv">
           <span class="label">{{ t('sessions.deviceKey') }}</span>
-          <button v-if="row.deviceKey" class="key-btn mono ellipsis" @click="copyKey(row)">{{ row.deviceKey }}</button>
+          <div v-if="row.deviceKey" class="key-cell">
+            <span class="mono ellipsis key-text">{{ row.deviceKey }}</span>
+            <CopyIcon :value="row.deviceKey" :label="t('sessions.copyKey')" />
+          </div>
           <span v-else class="mono muted">{{ t('common.none') }}</span>
         </div>
         <div class="s-kv">
@@ -459,6 +494,7 @@ onMounted(load);
     </div>
 
     <SessionCredentialDialog v-model="credentialOpen" :session="credentialRow" />
+    </template>
   </div>
 </template>
 
@@ -543,6 +579,22 @@ onMounted(load);
   align-items: center;
   gap: 8px;
   margin-bottom: 10px;
+}
+/* F10.8：移动端行选择框，触达面积 ≥36px */
+.s-check {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  margin: -6px 0 0 -6px;
+  cursor: pointer;
+}
+.s-check input {
+  width: 17px;
+  height: 17px;
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 .s-account {
   flex: 1;

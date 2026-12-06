@@ -12,6 +12,7 @@ import {
   deleteRuleGroup,
   fetchRuleGroups,
   gql,
+  reorderRuleGroups,
   setGroupRulesEnabled,
   updateRuleGroup,
 } from '../api';
@@ -76,7 +77,7 @@ async function load(): Promise<void> {
       fetchRuleGroups(),
       gql<{ rules: Array<{ id: string; ruleGroupId: string | null }> }>(`query { rules { id ruleGroupId } }`),
     ]);
-    groups.value = list;
+    groups.value = [...list].sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0));
     const counts: Record<string, number> = {};
     for (const rule of allRules.rules) {
       if (rule.ruleGroupId) counts[rule.ruleGroupId] = (counts[rule.ruleGroupId] ?? 0) + 1;
@@ -87,6 +88,41 @@ async function load(): Promise<void> {
   } finally {
     loading.value = false;
   }
+}
+
+/* ------------------------ F10.16：拖拽排序 ------------------------ */
+const dragIndex = ref<number | null>(null);
+const overIndex = ref<number | null>(null);
+
+async function persistOrder(next: RuleGroup[]): Promise<void> {
+  groups.value = next.map((g, i) => ({ ...g, priority: (i + 1) * 10 }));
+  try {
+    await reorderRuleGroups(next.map((g, i) => ({ id: g.id, priority: (i + 1) * 10 })));
+    ElMessage.success(t('common.saved'));
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+    await load();
+  }
+}
+
+function onDragStart(i: number): void {
+  dragIndex.value = i;
+}
+
+function onDragOver(i: number): void {
+  if (dragIndex.value === null) return;
+  overIndex.value = i;
+}
+
+async function onDrop(i: number): Promise<void> {
+  const from = dragIndex.value;
+  dragIndex.value = null;
+  overIndex.value = null;
+  if (from === null || from === i) return;
+  const next = [...groups.value];
+  const [moved] = next.splice(from, 1);
+  next.splice(i, 0, moved);
+  await persistOrder(next);
 }
 
 function resetDefaults(): void {
@@ -241,13 +277,31 @@ onMounted(load);
     <div v-if="groups.length === 0 && !loading" class="card card--tight empty">{{ t('ruleGroups.empty') }}</div>
 
     <div class="groups">
-      <article v-for="group in groups" :key="group.id" class="group-card">
+      <article
+        v-for="(group, i) in groups"
+        :key="group.id"
+        class="group-card"
+        :class="{ dragging: dragIndex === i, 'drag-over': overIndex === i }"
+        draggable="true"
+        @dragstart="onDragStart(i)"
+        @dragover.prevent="onDragOver(i)"
+        @drop.prevent="onDrop(i)"
+        @dragend="dragIndex = null; overIndex = null"
+      >
         <div class="color-bar" :style="{ background: group.color || 'var(--line)' }"></div>
         <div class="group-head">
+          <span class="drag-handle" :title="t('rules.dragHint')" aria-hidden="true">⠿</span>
           <span class="group-name ellipsis">{{ group.name }}</span>
+          <span class="pill pill--mono">{{ t('ruleGroups.priorityShort', { n: group.priority ?? 0 }) }}</span>
           <span class="pill">{{ t('ruleGroups.ruleCount', { n: ruleCounts[group.id] ?? 0 }) }}</span>
         </div>
         <p v-if="group.description" class="group-desc">{{ group.description }}</p>
+        <!-- F10.19：组内规则双口径统计（match / exec 求和） -->
+        <div v-if="(group.matchCountSum ?? 0) > 0 || (group.execCountSum ?? 0) > 0" class="group-stats mono">
+          <span class="pill pill--mono" :title="t('rules.statHint', { m: group.matchCountSum ?? 0, e: group.execCountSum ?? 0 })">
+            {{ t('rules.statShort', { m: group.matchCountSum ?? 0, e: group.execCountSum ?? 0 }) }}
+          </span>
+        </div>
         <div class="group-meta mono">
           <span>{{ group.id }}</span>
           <span>{{ t('rules.ruleGroup') }}</span>
@@ -392,6 +446,27 @@ onMounted(load);
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+}
+.drag-handle {
+  flex: none;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: grab;
+  user-select: none;
+}
+.group-card.dragging {
+  opacity: 0.45;
+}
+.group-card.drag-over {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-16);
+}
+.group-stats {
+  margin-top: 6px;
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 .group-name {
   font-size: 13.5px;

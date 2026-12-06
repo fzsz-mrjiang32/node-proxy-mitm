@@ -1,9 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { ElMessage } from 'element-plus';
-import { CopyDocument, Hide, View } from '@element-plus/icons-vue';
+import { Hide, View } from '@element-plus/icons-vue';
 import CodeEditor from '../CodeEditor.vue';
-import { copyText } from '../../api';
+import CopyIcon from '../CopyIcon.vue';
 import { t } from '../../i18n';
 import { isPrivateHeader, REDACTED } from '../../utils/copy-formats';
 import type { HeaderPair } from '../../types';
@@ -11,6 +10,7 @@ import type { HeaderPair } from '../../types';
 /**
  * HTTP 头展示块：raw / JSON 双模式、复制全部 / 按字段复制。
  * Q10 固定六个隐私头默认圆点掩码，眼睛是逐字段、会话内的临时解锁。
+ * F10.2：复制入口统一为 CopyIcon 图标按钮（保留掩码语义：未解锁复制 <redacted> 占位）。
  */
 const props = withDefaults(
   defineProps<{
@@ -67,21 +67,19 @@ function toggleUnlocked(header: HeaderPair): void {
   emit('update:unlocked', [...next]);
 }
 
-async function copyOne(header: HeaderPair): Promise<void> {
-  const value = isPrivate(header.key) && !isUnlocked(header.key) ? REDACTED : header.value;
-  await copyText(value);
-  ElMessage.success(t('common.copied'));
+/** 未解锁的隐私头复制 <redacted> 占位（与复制为 cURL 同语义，Q4/Q10） */
+function copyValue(header: HeaderPair): string {
+  return isPrivate(header.key) && !isUnlocked(header.key) ? REDACTED : header.value;
 }
 
-async function copyAll(): Promise<void> {
+/** 复制全部：跟随当前 raw/JSON 模式 */
+const allCopyText = computed<string>(() => {
   const lines = props.pairs.map((h) => {
-    const value = isPrivate(h.key) && !isUnlocked(h.key) ? REDACTED : h.value;
+    const value = copyValue(h);
     return mode.value === 'json' ? `  ${JSON.stringify(h.key)}: ${JSON.stringify(value)}` : `${h.key}: ${value}`;
   });
-  const text = mode.value === 'json' ? `{\n${lines.join(',\n')}\n}` : lines.join('\n');
-  await copyText(text);
-  ElMessage.success(t('common.copied'));
-}
+  return mode.value === 'json' ? `{\n${lines.join(',\n')}\n}` : lines.join('\n');
+});
 
 watch(
   () => props.resetKey,
@@ -102,10 +100,7 @@ watch(
         <button type="button" :class="{ on: mode === 'raw' }" @click="mode = 'raw'">{{ t('header.raw') }}</button>
         <button type="button" :class="{ on: mode === 'json' }" @click="mode = 'json'">{{ t('header.json') }}</button>
       </span>
-      <button class="hb-copy" type="button" @click="copyAll">
-        <el-icon :size="12"><CopyDocument /></el-icon>
-        {{ t('header.copyAll') }}
-      </button>
+      <CopyIcon :value="allCopyText" :label="t('header.copyAll')" />
     </div>
 
     <div class="hb-note mono">{{ t('header.privateHint') }}</div>
@@ -130,9 +125,7 @@ watch(
         >
           <el-icon :size="13"><Hide v-if="isUnlocked(h.key)" /><View v-else /></el-icon>
         </button>
-        <button class="hdr-icon" type="button" :title="t('header.copyField')" @click="copyOne(h)">
-          <el-icon :size="13"><CopyDocument /></el-icon>
-        </button>
+        <CopyIcon :value="copyValue(h)" :label="t('header.copyField')" />
       </div>
       <div v-if="pairs.length === 0" class="empty">{{ t('common.empty') }}</div>
     </div>
@@ -185,19 +178,6 @@ watch(
   color: var(--accent);
   font-weight: 700;
 }
-.hb-copy {
-  appearance: none;
-  border: 0;
-  background: transparent;
-  color: var(--accent);
-  font-family: inherit;
-  font-size: 11px;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  cursor: pointer;
-  padding: 2px 0;
-}
 .hb-note {
   font-size: 10px;
   color: var(--muted);
@@ -209,7 +189,7 @@ watch(
 }
 .hdr-row {
   display: grid;
-  grid-template-columns: minmax(96px, 32%) minmax(0, 1fr) 26px 26px;
+  grid-template-columns: minmax(96px, 32%) minmax(0, 1fr) 26px 30px;
   align-items: center;
   gap: 4px;
   padding: 6px 8px;

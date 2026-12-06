@@ -3,14 +3,38 @@ import { RouterLink, useRoute } from 'vue-router';
 import { t } from '../i18n';
 
 /**
- * 业务域内的子页切换（网关 / 用户 / 设置）。
- * 用真实路由而不是组件内 tab：刷新、分享链接、浏览器前进后退都能保持位置。
+ * 业务域内的子页切换。
+ * v0.9.0 导航大合并（F10.1）：子页从独立路由改为页内 Tab（?tab= / ?section= 直达），
+ * items 的 to 支持 `/path?k=v` 形式；选中判定 = path 相同且 query 全部匹配。
+ * 刷新、分享链接、浏览器前进后退都能保持位置。
  */
-defineProps<{
+const props = defineProps<{
   items: Array<{ to: string; key: string }>;
+  /** 显式指定选中项（值 = 某个 item.to）。不传时按当前路由自动匹配 */
+  active?: string;
 }>();
 
 const route = useRoute();
+
+/** 拆出 path 与 query，逐项比对当前路由 */
+function isActive(to: string): boolean {
+  const qIdx = to.indexOf('?');
+  const path = qIdx >= 0 ? to.slice(0, qIdx) : to;
+  if (route.path !== path) return false;
+  if (qIdx < 0) return true;
+  const pairs = new URLSearchParams(to.slice(qIdx + 1));
+  for (const [k, v] of pairs) {
+    const cur = route.query[k];
+    const curText = Array.isArray(cur) ? cur[0] : cur;
+    if (curText !== v) return false;
+  }
+  return true;
+}
+
+function isOn(to: string): boolean {
+  if (props.active) return to === props.active;
+  return isActive(to);
+}
 </script>
 
 <template>
@@ -20,7 +44,7 @@ const route = useRoute();
       :key="item.to"
       :to="item.to"
       class="subnav-item"
-      :class="{ on: route.path === item.to }"
+      :class="{ on: isOn(item.to) }"
     >
       {{ t(item.key) }}
     </RouterLink>

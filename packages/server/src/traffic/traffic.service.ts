@@ -1,12 +1,14 @@
 import { BadRequestException, Injectable, Logger, NotFoundException, type OnModuleInit } from '@nestjs/common';
 import type { Prisma, TrafficLog } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { AppConfigService } from '../config/app-config.service';
 import { isSensitiveKey, redactBody, redactHeaders } from '../common/redact';
 import { decodeStoredBody, encodeStoredBody, looksBinary } from '../common/body';
 import { fromJsonText, toJsonText } from '../common/json-field';
 import { lookupGeo } from '../common/ip-geo';
 import { ProtocolService } from '../protocol/protocol.service';
 import { serializeTrace, type RuleTraceEntry } from '../rules/rule-trace';
+import { DeviceIdentityService } from './device-identity.service';
 
 export interface RecordInput {
   method: string;
@@ -49,6 +51,17 @@ export interface RecordInput {
   accountKey?: string | null;
   deviceKey?: string | null;
   tokenHash?: string | null;
+  // ---- v0.9.0 增量 ----
+  /** 提取到的业务设备号（JSON 文本数组；F10.5） */
+  deviceIds?: readonly string[] | null;
+  /** 客户端入站 TLS 握手耗时（ms；不可观测为 null，不伪造） */
+  timingInboundTlsMs?: number | null;
+  /** 匹配且条件通过的规则 id（JSON 文本数组，上限 20；F10.19） */
+  hitRuleIds?: readonly string[] | null;
+  /** WAF 访问控制命中说明（JSON 文本；F10.22，白名单放行/管理员豁免/黑名单拦截都记录） */
+  wafHit?: string | null;
+  /** 请求/响应体打码开关（F10.10）：undefined 时按 AppConfig 当前值；headers 永远打码 */
+  maskBody?: boolean;
   // ---- 请求分类：api / log / auth ----
   kind?: string | null;
   // ---- 命中的站点 ----
@@ -67,6 +80,16 @@ export interface TrafficFilter {
   deviceKey?: string;
   /** 多设备过滤：会话批量导出响应时按会话 deviceKey 集合过滤 */
   deviceKeys?: string[];
+  /** 业务设备号（deviceId）筛选：deviceIds 数组 + 旧 deviceKey 轴一次匹配（F10.9） */
+  deviceId?: string;
+  /** 用户（accountKey）筛选原始入参（F10.9，仅用于 matchMode 口径说明） */
+  userId?: string;
+  /** 用户（accountKey）筛选的解析结果（F10.9；由调用方经 resolveUserIdentity 预解析） */
+  userIdMatch?: { deviceIds: string[]; ips: string[] };
+  /** 用户（accountKey）筛选是否命中身份（false=回退 userName 口径） */
+  userIdFallback?: boolean;
+  /** 命中规则筛选（F10.19；查询用带引号 contains 防 cuid 前缀误伤） */
+  hitRuleId?: string;
   kind?: string;
   /** 封禁访问：only=只看 / all=全部 / hide=隐藏（默认） */
   banned?: 'only' | 'all' | 'hide';
@@ -253,6 +276,32 @@ export function buildTrafficWhere(f: TrafficFilter): Prisma.TrafficLogWhereInput
     const keys = [...new Set(f.deviceKeys.filter((k) => typeof k === 'string' && k.trim()))];
     if (keys.length > 0) where.deviceKey = { in: keys };
   }
+  // deviceId 轴（F10.9）：deviceIds JSON 数组 contains + 旧 deviceKey 轴，一次输入两轴都查
+  if (f.deviceId) {
+    const id = f.deviceId.trim();
+    if (id) {
+      const ors: Prisma.TrafficLogWhereInput[] = [{ deviceIds: { contains: id } }, { deviceKey: id }];
+      const existingAnd = Array.isArray(where.AND) ? where.AND : where.AND ? [where.AND] : [];
+      where.AND = [...existingAnd, { OR: ors }];
+    }
+  }
+  // userId 轴（F10.9）：调用方预解析的 deviceIds/ips 用 OR 关联；未命中身份时回退 userName
+  if (f.userIdMatch) {
+    const ors: Prisma.TrafficLogWhereInput[] = [];
+    for (const deviceId of f.userIdMatch.deviceIds.slice(0, 20)) {
+      ors.push({ deviceIds: { contains: deviceId } });
+    }
+    if (f.userIdMatch.ips.length > 0) ors.push({ clientIp: { in: f.userIdMatch.ips.slice(0, 100) } });
+    if (ors.length > 0) {
+      const existingAnd = Array.isArray(where.AND) ? where.AND : where.AND ? [where.AND] : [];
+      where.AND = [...existingAnd, { OR: ors }];
+    }
+  }
+  // 命中规则筛选（F10.19）：带引号全等式 LIKE，杜绝 cuid 前缀误伤
+  if (f.hitRuleId) {
+    const id = f.hitRuleId.trim();
+    if (id) where.hitRuleIds = { contains: `"${id}"` };
+  }
   if (f.kind) where.kind = f.kind;
 
   // 封禁访问筛选：only=只看拦截记录 / hide=隐藏（默认）/ all=全部。
@@ -279,6 +328,16 @@ export function buildTrafficWhere(f: TrafficFilter): Prisma.TrafficLogWhereInput
   return where;
 }
 
+/**
+ * 身份匹配口径说明（F10.9）：query 返回给前端展示"按设备 ID + IP 关联匹配"。
+ * 纯函数：deviceId 轴优先；userId 轴看预解析结果是否命中；都没命中为 null。
+ */
+export function resolveMatchMode(f: TrafficFilter): string | null {
+  if (f.deviceId) return 'deviceId';
+  if (f.userId) return f.userIdFallback ? 'userName' : f.userIdMatch && f.userIdMatch.deviceIds.length > 0 ? 'deviceId+ip' : 'userName';
+  return null;
+}
+
 // 由 TrafficModule 提供并导出：AuthModule 与 AppModule 共享同一实例，
 // 避免各模块各自实例化导致清理定时器重复。
 @Injectable()
@@ -288,6 +347,8 @@ export class TrafficService implements OnModuleInit {
   constructor(
     private readonly prisma: PrismaService,
     private readonly protocol: ProtocolService,
+    private readonly appConfig: AppConfigService,
+    private readonly deviceIdentity: DeviceIdentityService,
   ) {}
 
   /** 流量保留 30 天 + 总行数上限；每小时检查一次，肉鸡高频扫射场景下防止日志写满硬盘 */
@@ -393,9 +454,21 @@ export class TrafficService implements OnModuleInit {
       const clientIpGeo = geo
         ? `${geo.country}${geo.region ? ' ' + geo.region : ''}${geo.city ? ' ' + geo.city : ''}`.trim()
         : (input.clientIpGeo ?? '');
+      // 打码开关（F10.10）：调用方显式传入优先；未传时读 AppConfig（热生效）。
+      // 关=仅放宽请求/响应体，headers 无条件打码（隐私头打码永不放松）。
+      let maskBody = input.maskBody;
+      if (maskBody === undefined) {
+        try {
+          maskBody = (await this.appConfig.get()).maskSensitiveBody;
+        } catch {
+          maskBody = true;
+        }
+      }
       const reqText = input.reqBody ? input.reqBody.toString('utf8') : null;
       const reqRedacted = reqText
-        ? redactBody(input.reqContentType ?? '', reqText).slice(0, MAX_BODY_BYTES)
+        ? maskBody
+          ? redactBody(input.reqContentType ?? '', reqText).slice(0, MAX_BODY_BYTES)
+          : reqText.slice(0, MAX_BODY_BYTES)
         : null;
 
       const binary = this.isBinary(input.respContentType, input.respBody);
@@ -403,7 +476,7 @@ export class TrafficService implements OnModuleInit {
 
       let respBody: string | null = stored;
       if (!binary) {
-        respBody = redactBody(input.respContentType ?? '', stored);
+        respBody = maskBody ? redactBody(input.respContentType ?? '', stored) : stored;
         if (truncated) respBody = respBody + '\n…[truncated]';
       }
 
@@ -446,6 +519,10 @@ export class TrafficService implements OnModuleInit {
           accountKey: input.accountKey ?? null,
           deviceKey: input.deviceKey ?? null,
           tokenHash: input.tokenHash ?? null,
+          deviceIds: input.deviceIds && input.deviceIds.length > 0 ? toJsonText([...input.deviceIds]) : null,
+          timingInboundTlsMs: input.timingInboundTlsMs ?? null,
+          hitRuleIds: input.hitRuleIds && input.hitRuleIds.length > 0 ? toJsonText([...input.hitRuleIds]) : null,
+          wafHit: input.wafHit ?? null,
           kind: input.kind ?? null,
           siteId: input.siteId ?? null,
           siteName: input.siteName ?? null,
@@ -466,7 +543,7 @@ export class TrafficService implements OnModuleInit {
     return buildTrafficWhere(f);
   }
 
-  async query(f: TrafficFilter): Promise<{ items: TrafficLog[]; total: number; hasMore: boolean }> {
+  async query(f: TrafficFilter): Promise<{ items: TrafficLog[]; total: number; hasMore: boolean; matchMode: string | null }> {
     const limit = Math.min(Math.max(f.limit ?? 50, 1), 500);
     const offset = Math.max(f.offset ?? 0, 0);
     const where = this.buildWhere(f);
@@ -474,7 +551,20 @@ export class TrafficService implements OnModuleInit {
       this.prisma.trafficLog.findMany({ where, orderBy: { ts: 'desc' }, take: limit, skip: offset }),
       this.prisma.trafficLog.count({ where }),
     ]);
-    return { items, total, hasMore: offset + items.length < total };
+    return { items, total, hasMore: offset + items.length < total, matchMode: resolveMatchMode(f) };
+  }
+
+  /**
+   * 身份解析入口（F10.9 三级口径）：userId → DeviceIdentityService 解析。
+   * 失败降级为空结果（回退 userName 口径），不 throw。
+   */
+  async resolveUserIdMatch(userId: string): Promise<{ deviceIds: string[]; ips: string[] }> {
+    try {
+      const match = await this.deviceIdentity.resolveUserIdentity(userId);
+      return match ? { deviceIds: match.deviceIds, ips: match.ips } : { deviceIds: [], ips: [] };
+    } catch {
+      return { deviceIds: [], ips: [] };
+    }
   }
 
   async findById(id: string): Promise<TrafficLog> {

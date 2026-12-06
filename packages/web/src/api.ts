@@ -6,13 +6,18 @@ import type {
   ClearTrafficInput,
   ConfigDiff,
   ConfigModel,
+  DeviceIdentity,
+  DeviceLookupResult,
+  DeviceUserInput,
   DnsRecord,
   DnsRecordInput,
   DnsZone,
   ExportResult,
   GenerateStepInput,
+  IpIdentityFilter,
   IpIdentityRange,
   IpIdentityRow,
+  IpIdentitySort,
   CrawlerPathMark,
   HostHtmlInput,
   JsonSample,
@@ -25,6 +30,8 @@ import type {
   RewritePreview,
   Rule,
   RuleAssetUploadResult,
+  RuleDryRunInput,
+  RuleDryRunResult,
   RuleGroup,
   RuleGroupInput,
   StepPreview,
@@ -32,6 +39,9 @@ import type {
   TrafficNear,
   TrafficPage,
   TrafficRow,
+  WafAccessRule,
+  WafAccessRuleInput,
+  WafImportResult,
 } from './types';
 
 /**
@@ -420,17 +430,23 @@ export function downloadText(filename: string, content: string, type = 'applicat
 
 /* ---------------------------- IP 身份 ---------------------------- */
 
-/** IP 身份列表（聚合在后端完成，前端只负责展示） */
+/** IP 身份列表（F10.3 筛选/排序在服务端完成；F10.9 行内带多用户绑定全集） */
 export async function fetchIpIdentities(params: {
   range?: IpIdentityRange;
   keyword?: string;
   onlyBound?: boolean;
   take?: number;
+  filter?: IpIdentityFilter;
+  sort?: IpIdentitySort;
 }): Promise<IpIdentityRow[]> {
   const data = await gql<{ ipIdentities: IpIdentityRow[] }>(
-    `query IpIdentities($range: String, $keyword: String, $onlyBound: Boolean, $take: Int) {
-      ipIdentities(range: $range, keyword: $keyword, onlyBound: $onlyBound, take: $take) {
-        ip count lastSeen geo userName accountKey banned banExpiresAt
+    `query IpIdentities(
+        $range: String, $keyword: String, $onlyBound: Boolean, $take: Int,
+        $filter: IpIdentityFilterInput, $sort: IpIdentitySortInput
+      ) {
+      ipIdentities(range: $range, keyword: $keyword, onlyBound: $onlyBound, take: $take, filter: $filter, sort: $sort) {
+        ip count lastSeen geo userName accountKey banned banExpiresAt whitelisted
+        users { userName accountKey lastSeen }
       }
     }`,
     {
@@ -438,6 +454,8 @@ export async function fetchIpIdentities(params: {
       keyword: params.keyword && params.keyword.trim() ? params.keyword.trim() : null,
       onlyBound: params.onlyBound === true,
       take: typeof params.take === 'number' ? params.take : null,
+      filter: params.filter ?? null,
+      sort: params.sort ?? null,
     },
   );
   return data.ipIdentities;
@@ -591,18 +609,46 @@ const TRAFFIC_CORE_FIELDS = `id ts method path query status
   timingRuleMs timingUpstreamMs timingBodyMs reqSize respSize errorType errorMessage
   clientIp clientIpGeo upstreamIp upstreamPort httpVersion tlsVersion
   timingDnsMs timingTcpMs timingTlsMs timingTtfbMs timingDownloadMs
-  reqContentType userName accountKey deviceKey tokenHash kind siteName siteId note`;
+  reqContentType userName accountKey deviceKey tokenHash kind siteName siteId note
+  deviceIds timingInboundTlsMs hitRuleIds wafHit`;
 const TRAFFIC_CRAWLER_FIELDS = 'crawlerScore crawlerLabel crawlerHits crawlerManualFlag';
 const TRAFFIC_DETAIL_FIELDS = `${TRAFFIC_CORE_FIELDS} reqHeaders reqBody respHeaders respBody ${TRAFFIC_CRAWLER_FIELDS}`;
 
-/** 流量列表（F9.4 的 filter 直接透传，含 statusPattern / fuzzyFields / fuzzyText） */
+/** 流量列表（F9.4 的 filter 直接透传，含 statusPattern / fuzzyFields / fuzzyText / deviceId / userId / hitRuleId） */
 export async function fetchTrafficPage(filter: TrafficFilter, withCrawler = false): Promise<TrafficPage> {
   const fields = withCrawler ? `${TRAFFIC_CORE_FIELDS} crawlerScore crawlerLabel` : TRAFFIC_CORE_FIELDS;
   const data = await gql<{ traffic: TrafficPage }>(
-    `query Traffic($filter: TrafficFilterInput) { traffic(filter: $filter) { total hasMore items { ${fields} } } }`,
+    `query Traffic($filter: TrafficFilterInput) { traffic(filter: $filter) { total hasMore matchMode items { ${fields} } } }`,
     { filter },
   );
   return data.traffic;
+}
+
+/** F10.9：按设备号查身份（出现过哪些 IP / 绑定过哪些用户） */
+export async function fetchDeviceIdentity(deviceId: string): Promise<DeviceIdentity | null> {
+  const data = await gql<{ deviceIdentity: DeviceIdentity | null }>(
+    `query DeviceIdentity($deviceId: String!) {
+      deviceIdentity(deviceId: $deviceId) {
+        id deviceId firstSeenAt lastSeenAt hitCount ips users lastGeo
+      }
+    }`,
+    { deviceId },
+  );
+  return data.deviceIdentity;
+}
+
+/** F10.6：规则过滤前置 dry-run（按条件在近期样本上试算匹配，不落库） */
+export async function ruleDryRun(input: RuleDryRunInput): Promise<RuleDryRunResult> {
+  const data = await gql<{ ruleDryRun: RuleDryRunResult }>(
+    `query RuleDryRun($input: RuleDryRunInput!) {
+      ruleDryRun(input: $input) {
+        total matchedCount matchedIds
+        samples { ${TRAFFIC_CORE_FIELDS} }
+      }
+    }`,
+    { input },
+  );
+  return data.ruleDryRun;
 }
 
 /** 单条详情：按需拉取头/体与实时爬虫评分 */
@@ -663,9 +709,10 @@ export async function createTrafficInterceptRule(row: TrafficRow): Promise<Rule>
 
 const CONFIG_FIELDS = `upstreamBase loginExpiredStatus loginExpiredMessage consolePath consoleEnabled
   consolePort defaultProxy theme minErrorSamples bannedDefaultMethod otaBaseUrl otaShareCode
-  otaFullUrl cookieSecure corsOrigins trustedProxies`;
+  otaFullUrl cookieSecure corsOrigins trustedProxies maskSensitiveBody
+  wafTrustedIps deviceLookupEnabled deviceLookupUrl deviceLookupParamTemplate deviceLookupUserFields`;
 const CONFIG_DIFF_FIELDS = 'version exportedAt changes { field current incoming changed }';
-const RULE_GROUP_FIELDS = 'id name description color defaultParams createdAt';
+const RULE_GROUP_FIELDS = 'id name description color defaultParams priority matchCountSum execCountSum createdAt';
 
 /** 读取完整配置（含 otaFullUrl 计算字段） */
 export async function fetchConfig(): Promise<ConfigModel> {
@@ -897,4 +944,145 @@ export async function setGroupRulesEnabled(groupId: string, enabled: boolean): P
     { groupId, enabled },
   );
   return data.setGroupRulesEnabled;
+}
+
+/** F10.16：规则组拖拽排序（按列表顺序重排 priority） */
+export async function reorderRuleGroups(items: Array<{ id: string; priority: number }>): Promise<boolean> {
+  const data = await gql<{ reorderRuleGroups: boolean }>(
+    `mutation($items: [PriorityInput!]!) { reorderRuleGroups(items: $items) }`,
+    { items },
+  );
+  return data.reorderRuleGroups;
+}
+
+/* ---------------------------- v0.9.0 T07 增量 ---------------------------- */
+
+/** WAF 访问控制黑白名单（F10.22） */
+export async function fetchWafAccessRules(list?: string, kind?: string): Promise<WafAccessRule[]> {
+  const data = await gql<{ wafAccessRules: WafAccessRule[] }>(
+    `query WafAccessRules($list: String, $kind: String) {
+      wafAccessRules(list: $list, kind: $kind) {
+        id list kind pattern country region method note enabled createdAt updatedAt
+      }
+    }`,
+    { list: list ?? null, kind: kind ?? null },
+  );
+  return data.wafAccessRules;
+}
+
+/** 受保护 IP 可见入口：活跃管理会话 IP + wafTrustedIps + 本机 */
+export async function fetchWafProtectedIps(): Promise<string[]> {
+  const data = await gql<{ wafProtectedIps: string[] }>(`query WafProtectedIps { wafProtectedIps }`);
+  return data.wafProtectedIps;
+}
+
+export async function createWafAccessRule(input: WafAccessRuleInput): Promise<WafAccessRule> {
+  const data = await gql<{ createWafAccessRule: WafAccessRule }>(
+    `mutation CreateWafAccessRule($input: WafAccessRuleInput!) {
+      createWafAccessRule(input: $input) { id list kind pattern country region method note enabled }
+    }`,
+    { input },
+  );
+  return data.createWafAccessRule;
+}
+
+export async function updateWafAccessRule(id: string, input: WafAccessRuleInput): Promise<WafAccessRule> {
+  const data = await gql<{ updateWafAccessRule: WafAccessRule }>(
+    `mutation UpdateWafAccessRule($id: String!, $input: WafAccessRuleInput!) {
+      updateWafAccessRule(id: $id, input: $input) { id list kind pattern country region method note enabled }
+    }`,
+    { id, input },
+  );
+  return data.updateWafAccessRule;
+}
+
+export async function toggleWafAccessRule(id: string, enabled: boolean): Promise<WafAccessRule> {
+  const data = await gql<{ toggleWafAccessRule: WafAccessRule }>(
+    `mutation ToggleWafAccessRule($id: String!, $enabled: Boolean!) {
+      toggleWafAccessRule(id: $id, enabled: $enabled) { id list kind pattern country region method note enabled }
+    }`,
+    { id, enabled },
+  );
+  return data.toggleWafAccessRule;
+}
+
+export async function deleteWafAccessRule(id: string): Promise<boolean> {
+  const data = await gql<{ deleteWafAccessRule: boolean }>(
+    `mutation DeleteWafAccessRule($id: String!) { deleteWafAccessRule(id: $id) }`,
+    { id },
+  );
+  return data.deleteWafAccessRule;
+}
+
+/** 批量导入（每行一条 CIDR/地域项，非法行 skipped 不中断） */
+export async function importWafAccessRules(
+  list: string,
+  kind: string,
+  lines: string[],
+): Promise<WafImportResult> {
+  const data = await gql<{ importWafAccessRules: WafImportResult }>(
+    `mutation ImportWafAccessRules($list: String!, $kind: String!, $lines: [String!]!) {
+      importWafAccessRules(list: $list, kind: $kind, lines: $lines) { imported skipped }
+    }`,
+    { list, kind, lines },
+  );
+  return data.importWafAccessRules;
+}
+
+/** 原文下载一次性 token（60s / jti 用后即焚 / tid 绑定；F10.28） */
+export async function createRawDownloadToken(id: string): Promise<string> {
+  const data = await gql<{ createRawDownloadToken: string }>(
+    `mutation CreateRawDownloadToken($id: ID!) { createRawDownloadToken(id: $id) }`,
+    { id },
+  );
+  return data.createRawDownloadToken;
+}
+
+/** 原文查看审计（打开查看弹窗时记录；F10.28） */
+export async function markRawViewed(id: string): Promise<void> {
+  await gql(`mutation MarkRawViewed($id: ID!) { markRawViewed(id: $id) }`, { id }).catch(() => undefined);
+}
+
+/** 原文 Blob 直下（携带控制台凭据；文本/小文件首选，F10.28） */
+export async function downloadRaw(id: string): Promise<{ blob: Blob; filename: string; contentType: string }> {
+  const res = await authFetch(`/raw/${encodeURIComponent(id)}`);
+  if (!res.ok) throw new ApiError(`HTTP ${res.status}`, res.status);
+  const disposition = res.headers.get('content-disposition') ?? '';
+  const m = /filename="([^"]+)"/.exec(disposition);
+  return {
+    blob: await res.blob(),
+    filename: m?.[1] ?? `traffic-${id}.bin`,
+    contentType: res.headers.get('content-type') ?? 'application/octet-stream',
+  };
+}
+
+/** 生成一次性下载短链（供「复制链接」；60s 有效、单次使用，裸 URL 已废除） */
+export async function rawDownloadUrl(id: string): Promise<string> {
+  const token = await createRawDownloadToken(id);
+  return `${location.origin}${withBase(`/raw/${encodeURIComponent(id)}?token=${encodeURIComponent(token)}`)}`;
+}
+
+/** deviceId 反查绑定用户（仅 query 类接口，严禁登录；F10.27） */
+export async function lookupDeviceUsers(deviceId: string): Promise<DeviceLookupResult> {
+  const data = await gql<{ lookupDeviceUsers: DeviceLookupResult }>(
+    `mutation LookupDeviceUsers($deviceId: String!) { lookupDeviceUsers(deviceId: $deviceId) { ok message users { userName accountKey } } }`,
+    { deviceId },
+  );
+  return data.lookupDeviceUsers;
+}
+
+/** 反查预览一键写入 DeviceIdentity.users（合并去重上限 20） */
+export async function bindDeviceIdentityUsers(
+  deviceId: string,
+  users: DeviceUserInput[],
+): Promise<DeviceIdentity | null> {
+  const data = await gql<{ bindDeviceIdentityUsers: DeviceIdentity | null }>(
+    `mutation BindDeviceIdentityUsers($deviceId: String!, $users: [DeviceUserInput!]!) {
+      bindDeviceIdentityUsers(deviceId: $deviceId, users: $users) {
+        id deviceId firstSeenAt lastSeenAt hitCount ips users lastGeo
+      }
+    }`,
+    { deviceId, users },
+  );
+  return data.bindDeviceIdentityUsers;
 }

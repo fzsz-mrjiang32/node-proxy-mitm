@@ -4,7 +4,6 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import { authFetch, gql } from '../api';
 import { t } from '../i18n';
 import PageHeader from '../components/PageHeader.vue';
-import SectionTabs from '../components/SectionTabs.vue';
 import { CONSOLE_BASE } from '../base';
 import { APP_VERSION } from '../version';
 import type { VersionInfo } from '../types';
@@ -80,21 +79,12 @@ async function otaUpdate(): Promise<void> {
 
 onUnmounted(() => window.clearInterval(healthTimer));
 
-const SETTINGS_TABS = [
-  { to: '/settings', key: 'nav.settings' },
-  { to: '/settings/plugins', key: 'nav.plugins' },
-  { to: '/settings/logs', key: 'nav.logs' },
-  { to: '/settings/about', key: 'nav.about' },
-];
-
 onMounted(() => void load());
 </script>
 
 <template>
   <div>
     <PageHeader :title="t('about.title')" :subtitle="t('about.subtitle')" />
-
-    <SectionTabs :items="SETTINGS_TABS" />
 
     <div class="about-grid">
       <section class="card">

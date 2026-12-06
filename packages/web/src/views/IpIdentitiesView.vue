@@ -1,14 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { Refresh } from '@element-plus/icons-vue';
+import { Refresh, Search } from '@element-plus/icons-vue';
 import PageHeader from '../components/PageHeader.vue';
-import SectionTabs from '../components/SectionTabs.vue';
-import { banIp, banIps, gqlBatch, tagIps, unbanIp, unbanIps, whitelistIps } from '../api';
+import { banIp, banIps, gqlBatch, lookupDeviceUsers, bindDeviceIdentityUsers, tagIps, unbanIp, unbanIps, whitelistIps } from '../api';
 import { t } from '../i18n';
 import { useMediaQuery } from '../composables/useMedia';
 import { formatRelative, formatTime } from '../utils/time';
-import type { IpIdentityRange, IpIdentityRow } from '../types';
+import type { DeviceLookupResult, IpIdentityRange, IpIdentityRow } from '../types';
 
 /** 表格在 <768px 时退化为卡片列表（比 900px 的侧栏断点更窄，平板仍用表格） */
 const isNarrow = useMediaQuery('(max-width: 767px)');
@@ -23,6 +22,13 @@ const RANGES: Array<{ value: IpIdentityRange; labelKey: string }> = [
 const range = ref<IpIdentityRange>('24h');
 const keyword = ref('');
 const onlyBound = ref(false);
+/** F10.21 地域筛选（服务端过滤）：国家多选（逗号分隔 ISO 码）+ 地区名 */
+const countriesText = ref('');
+const regionText = ref('');
+/** F10.27 反查：配置开关（未配置置灰入口） */
+const deviceLookupEnabled = ref(false);
+/** F10.3：服务端排序（lastSeen | count | ip | tag；desc）。空串=默认顺序 */
+const sortField = ref('');
 const rows = ref<IpIdentityRow[]>([]);
 /** 本机地址：封禁等于把自己锁死，按钮直接禁用（服务端仍会二次拦截） */
 const localIps = ref<string[]>([]);
@@ -41,14 +47,15 @@ const maxCount = computed(() => rows.value.reduce((m, r) => Math.max(m, r.count)
 async function load(): Promise<void> {
   loading.value = true;
   try {
-    // 合并为一次请求：身份列表 + 本机地址（用于禁用封禁按钮）
-    const [list, locals] = await gqlBatch<
-      [IpIdentityRow[], string[]]
+    // 合并为一次请求：身份列表 + 本机地址（用于禁用封禁按钮）+ 反查开关
+    const [list, locals, cfg] = await gqlBatch<
+      [IpIdentityRow[], string[], { deviceLookupEnabled: boolean }]
     >([
       {
-        query: `query IpIdentities($range: String, $keyword: String, $onlyBound: Boolean, $take: Int) {
-          ipIdentities(range: $range, keyword: $keyword, onlyBound: $onlyBound, take: $take) {
+        query: `query IpIdentities($range: String, $keyword: String, $onlyBound: Boolean, $take: Int, $filter: IpIdentityFilterInput, $sort: IpIdentitySortInput) {
+          ipIdentities(range: $range, keyword: $keyword, onlyBound: $onlyBound, take: $take, filter: $filter, sort: $sort) {
             ip count lastSeen geo userName accountKey banned banExpiresAt tag whitelisted
+            users { userName accountKey lastSeen }
           }
         }`,
         variables: {
@@ -56,12 +63,22 @@ async function load(): Promise<void> {
           keyword: keyword.value.trim() || null,
           onlyBound: onlyBound.value,
           take: 200,
+          filter: {
+            countries: countriesText.value
+              .split(',')
+              .map((s) => s.trim().toUpperCase())
+              .filter(Boolean),
+            region: regionText.value.trim() || null,
+          },
+          sort: sortField.value ? { field: sortField.value, order: 'desc' } : null,
         },
       },
       { query: `query { localMachineIps }` },
+      { query: `query { config { deviceLookupEnabled } }` },
     ]);
     rows.value = list;
     localIps.value = locals;
+    deviceLookupEnabled.value = cfg.deviceLookupEnabled === true;
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
   } finally {
@@ -81,6 +98,18 @@ function isLocal(ip: string): boolean {
 
 function isBound(row: IpIdentityRow): boolean {
   return Boolean(row.userName) || Boolean(row.accountKey);
+}
+
+/**
+ * F10.9：同 IP 多用户绑定中除最近一个（row.userName）之外的其余用户。
+ * 后端 users 按 lastSeen 新→旧排序；userName 字段即列表头，去重后返回剩余项。
+ */
+function extraUsers(row: IpIdentityRow): Array<{ userName: string | null; accountKey: string | null; lastSeen: string }> {
+  const users = row.users ?? [];
+  if (users.length <= 1) return [];
+  return users
+    .filter((u) => u.userName !== row.userName || u.accountKey !== row.accountKey)
+    .slice(0, 4);
 }
 
 /** 已绑定行加绿色左边线 + 轻微高亮；已封禁行再叠一层红色调 */
@@ -238,10 +267,64 @@ async function batchWhitelist(enabled: boolean): Promise<void> {
   await runBatch(() => whitelistIps(selectedIps.value, enabled));
 }
 
-const USERS_TABS = [
-  { to: '/users/sessions', key: 'nav.usersSessions' },
-  { to: '/users/identities', key: 'nav.usersIdentities' },
-];
+/* ---------------------------- F10.27 deviceId 反查绑定用户 ---------------------------- */
+/**
+ * 铁律：只调 query 类接口查询 + 绑定，任何情况下不发起登录动作（G.20）。
+ * 未配置（deviceLookupEnabled=false）时入口置灰。
+ * 流程：输入 deviceId → lookup 预览用户列表 → 一键写入 DeviceIdentity → 提示刷新 chips。
+ */
+const lookupDeviceId = ref('');
+const lookupResult = ref<DeviceLookupResult | null>(null);
+const lookupBusy = ref(false);
+const lookupWriting = ref(false);
+
+function deviceLookupHint(): string {
+  return deviceLookupEnabled.value ? t('deviceLookup.hint') : t('deviceLookup.notConfigured');
+}
+
+async function runLookup(): Promise<void> {
+  const id = lookupDeviceId.value.trim();
+  if (!id) {
+    ElMessage.warning(t('deviceLookup.inputRequired'));
+    return;
+  }
+  lookupBusy.value = true;
+  try {
+    const result = await lookupDeviceUsers(id);
+    lookupResult.value = result;
+    if (!result.ok) ElMessage.warning(result.message || t('deviceLookup.failed'));
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  } finally {
+    lookupBusy.value = false;
+  }
+}
+
+/** 反查用户 chips 的稳定 key（对象不能直接作 :key） */
+function userKey(u: { userName?: string | null; accountKey?: string | null }, i: number): string {
+  return `${u.accountKey ?? ''}-${u.userName ?? ''}-${i}`;
+}
+
+async function writeLookupUsers(): Promise<void> {
+  const result = lookupResult.value;
+  if (!result?.ok || result.users.length === 0) return;
+  lookupWriting.value = true;
+  try {
+    const bound = await bindDeviceIdentityUsers(lookupDeviceId.value.trim(), result.users);
+    if (bound) {
+      ElMessage.success(t('deviceLookup.writeDone', { n: result.users.length }));
+      lookupResult.value = null;
+      lookupDeviceId.value = '';
+      await load();
+    } else {
+      ElMessage.warning(t('deviceLookup.failed'));
+    }
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  } finally {
+    lookupWriting.value = false;
+  }
+}
 
 onMounted(load);
 </script>
@@ -258,9 +341,7 @@ onMounted(load);
       </template>
     </PageHeader>
 
-    <SectionTabs :items="USERS_TABS" />
-
-    <!-- 筛选栏：时间范围 chips + 搜索 + 仅看已绑定 -->
+    <!-- 筛选栏：时间范围 chips + 搜索 + 仅看已绑定 + 地域筛选（F10.21 服务端过滤） -->
     <div class="filters">
       <div class="chips">
         <button
@@ -283,11 +364,75 @@ onMounted(load);
           @keyup.enter="load"
           @clear="load"
         />
+        <el-input
+          v-model="countriesText"
+          class="geo-input mono"
+          clearable
+          :placeholder="t('ipIdentity.countriesPh')"
+          @keyup.enter="load"
+          @clear="load"
+        />
+        <el-input
+          v-model="regionText"
+          class="geo-input"
+          clearable
+          :placeholder="t('ipIdentity.regionPh')"
+          @keyup.enter="load"
+          @clear="load"
+        />
         <label class="bound-switch">
           <el-switch v-model="onlyBound" size="small" @change="load" />
           <span>{{ t('ipIdentity.onlyBound') }}</span>
         </label>
+        <!-- F10.3：服务端排序 -->
+        <el-select v-model="sortField" clearable class="sort-select" :placeholder="t('ipIdentity.sortBy')" @change="load">
+          <el-option :label="t('ipIdentity.lastSeen')" value="lastSeen" />
+          <el-option :label="t('ipIdentity.count')" value="count" />
+          <el-option label="IP" value="ip" />
+          <el-option :label="t('ipBatch.tag')" value="tag" />
+        </el-select>
       </div>
+    </div>
+
+    <!-- F10.27 deviceId 反查（仅查询接口；未配置置灰） -->
+    <div class="card lookup-card">
+      <div class="lookup-row">
+        <span class="lookup-title">{{ t('deviceLookup.title') }}</span>
+        <el-tooltip :content="deviceLookupHint()" placement="top" :disabled="deviceLookupEnabled">
+          <span class="lookup-input">
+            <el-input
+              v-model="lookupDeviceId"
+              class="mono"
+              :disabled="!deviceLookupEnabled"
+              :placeholder="t('deviceLookup.placeholder')"
+              @keyup.enter="runLookup"
+            />
+          </span>
+        </el-tooltip>
+        <el-button
+          type="primary"
+          :loading="lookupBusy"
+          :disabled="!deviceLookupEnabled"
+          @click="runLookup"
+        >
+          <el-icon v-if="!lookupBusy" :size="13" class="btn-ico"><Search /></el-icon>
+          {{ t('deviceLookup.query') }}
+        </el-button>
+      </div>
+      <div v-if="lookupResult" class="lookup-result">
+        <template v-if="lookupResult.ok && lookupResult.users.length > 0">
+          <span v-for="(u, i) in lookupResult.users" :key="userKey(u, i)" class="chip-chip mono">
+            {{ u.userName || u.accountKey }}
+          </span>
+          <span class="grow"></span>
+          <el-button type="success" :loading="lookupWriting" @click="writeLookupUsers">
+            {{ t('deviceLookup.writeIn', { n: lookupResult.users.length }) }}
+          </el-button>
+        </template>
+        <span v-else-if="lookupResult.ok" class="muted small">{{ t('deviceLookup.noUsers') }}</span>
+        <span v-else class="small lookup-err">{{ lookupResult.message || t('deviceLookup.failed') }}</span>
+      </div>
+      <p class="hint lookup-hint">{{ deviceLookupHint() }}</p>
     </div>
 
     <p class="hint">{{ t('ipIdentity.hint') }}</p>
@@ -332,7 +477,15 @@ onMounted(load);
         </div>
         <div class="cr-identity">
           <el-tag v-if="row.userName" type="success" size="small">{{ row.userName }}</el-tag>
-          <span v-else class="muted">{{ t('ipIdentity.unknown') }}</span>
+          <!-- F10.9：同 IP 多用户绑定的其余用户 -->
+          <el-tag
+            v-for="u in extraUsers(row)"
+            :key="`${u.accountKey ?? ''}-${u.userName ?? ''}`"
+            type="info"
+            size="small"
+            effect="plain"
+          >{{ u.userName || u.accountKey }}</el-tag>
+          <span v-if="!row.userName && !extraUsers(row).length" class="muted">{{ t('ipIdentity.unknown') }}</span>
           <span v-if="row.accountKey" class="mono muted small">{{ row.accountKey }}</span>
         </div>
         <div class="cr-foot">
@@ -406,6 +559,17 @@ onMounted(load);
             >
               <el-tag type="success" size="small">{{ row.userName }}</el-tag>
             </el-tooltip>
+            <!-- F10.9：同 IP 多用户绑定（userName 字段是最近绑定的那个，其余在此展示） -->
+            <template v-if="extraUsers(row).length">
+              <el-tooltip
+                v-for="u in extraUsers(row)"
+                :key="`d-${u.accountKey ?? ''}-${u.userName ?? ''}`"
+                :content="formatTime(u.lastSeen)"
+                placement="top"
+              >
+                <el-tag type="info" size="small" effect="plain" class="table-tag">{{ u.userName || u.accountKey }}</el-tag>
+              </el-tooltip>
+            </template>
             <el-tooltip
               v-else-if="row.accountKey"
               :content="t('ipIdentity.accountKeyTip', { key: row.accountKey })"
@@ -547,6 +711,59 @@ onMounted(load);
   flex-direction: column;
   gap: 8px;
   margin-top: 12px;
+}
+.sort-select {
+  width: 130px;
+}
+.geo-input {
+  width: 160px;
+}
+/* F10.27 反查卡片 */
+.lookup-card {
+  padding: 12px 14px;
+  margin-bottom: 12px;
+}
+.lookup-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.lookup-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.lookup-input {
+  flex: 1;
+  min-width: 200px;
+}
+.lookup-result {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line);
+}
+.chip-chip {
+  padding: 3px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--field);
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+.lookup-result .grow {
+  flex: 1;
+}
+.lookup-err {
+  color: var(--bad);
+}
+.lookup-hint {
+  margin: 8px 0 0;
 }
 .filters {
   display: flex;

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterView, useRoute, useRouter } from 'vue-router';
-import { Moon, MoreFilled, Sunny } from '@element-plus/icons-vue';
+import { Moon, Sunny } from '@element-plus/icons-vue';
 import LucideIcon from './LucideIcon.vue';
 import { locale, setLocale, t, type Locale } from '../i18n';
 import { APP_VERSION } from '../version';
@@ -28,9 +28,9 @@ interface NavGroup {
 }
 
 /**
- * 导航按业务域分组：
- * 网关（站点 / 端口 / DNS）、用户（会话 / IP 身份）、设置（常规 / 插件 / 日志 / 关于）。
- * 桌面侧栏展示分组标题；移动端底栏只留 5 个高频入口，其余进「更多」。
+ * v0.9.0 导航大合并（F10.1/F10.11）：dock 收敛 6 入口，
+ * 原统计/端口/插件/关于/规则组/IP 身份/DNS 等入口下沉为页内 Tab 或设置 section，
+ * 旧路径全部 redirect（router.ts）。dockMore「更多」弹层随之删除——无更多入口可收。
  */
 const navGroups: NavGroup[] = [
   {
@@ -42,61 +42,30 @@ const navGroups: NavGroup[] = [
     ],
   },
   {
-    key: 'nav.groupManage',
-    items: [
-      { path: '/files', key: 'nav.files', icon: 'file' },
-      { path: '/stats', key: 'nav.stats', icon: 'chart' },
-      { path: '/rule-groups', key: 'nav.ruleGroups', icon: 'layers' },
-    ],
-  },
-  {
     key: 'nav.groupGateway',
-    items: [
-      { path: '/gateway', key: 'nav.gatewaySites', icon: 'globe', exact: true },
-      { path: '/gateway/ports', key: 'nav.gatewayPorts', icon: 'network' },
-      { path: '/gateway/dns', key: 'nav.gatewayDns', icon: 'cloud' },
-    ],
+    items: [{ path: '/gateway', key: 'nav.gatewaySites', icon: 'globe', exact: true }],
   },
   {
     key: 'nav.groupUsers',
-    items: [
-      { path: '/users/sessions', key: 'nav.usersSessions', icon: 'users' },
-      { path: '/users/identities', key: 'nav.usersIdentities', icon: 'map-pin' },
-    ],
+    items: [{ path: '/sessions', key: 'nav.sessions', icon: 'users' }],
+  },
+  {
+    key: 'nav.groupManage',
+    items: [{ path: '/files', key: 'nav.files', icon: 'file' }],
   },
   {
     key: 'nav.groupSettings',
-    items: [
-      { path: '/settings', key: 'nav.settings', icon: 'settings', exact: true },
-      { path: '/settings/plugins', key: 'nav.plugins', icon: 'puzzle' },
-      { path: '/settings/logs', key: 'nav.logs', icon: 'scroll-text' },
-      { path: '/settings/about', key: 'nav.about', icon: 'info' },
-    ],
+    items: [{ path: '/settings', key: 'nav.settings', icon: 'settings', exact: true }],
   },
 ];
 
 const navItems = navGroups.flatMap((g) => g.items);
 
-/**
- * 移动端底栏 5 个高频入口 + 更多。
- * 按路径挑选而不是按数组下标：T04 在总览与网关之间插入了「管理」分组，
- * 下标会随插入位移，路径不会（文件/统计/规则组都落在「更多」分组里）。
- */
-const DOCK_PRIMARY_PATHS = ['/', '/traffic', '/rules', '/gateway', '/users/sessions'];
+/** 移动端底栏恰好 6 入口 + 主题切换（F10.1 验收：≤6 个核心入口） */
+const DOCK_PRIMARY_PATHS = ['/', '/traffic', '/rules', '/sessions', '/gateway', '/settings'];
 const dockPrimary: NavItem[] = DOCK_PRIMARY_PATHS.map(
   (path) => navItems.find((item) => item.path === path),
 ).filter((item): item is NavItem => Boolean(item));
-const dockMore: NavItem[] = navItems.filter((i) => !dockPrimary.includes(i));
-const moreOpen = ref(false);
-
-function isMoreActive(): boolean {
-  return dockMore.some((item) => isActive(item.path));
-}
-
-function goMore(path: string): void {
-  moreOpen.value = false;
-  void router.push(path);
-}
 
 const locales: Locale[] = ['zh', 'en'];
 
@@ -299,40 +268,6 @@ onUnmounted(() => observer?.disconnect());
           <LucideIcon :name="item.icon" :size="19" />
           <span class="dock-label">{{ t(item.key) }}</span>
         </RouterLink>
-
-        <!-- 低频入口收进「更多」，避免 9 项在 390px 宽度下被截断 -->
-        <el-popover
-          v-model:visible="moreOpen"
-          placement="top"
-          :width="186"
-          trigger="click"
-          popper-class="dock-more-pop"
-        >
-          <template #reference>
-            <button
-              class="dock-item dock-item--more"
-              type="button"
-              :class="{ active: isMoreActive() }"
-              @click="onDockNav"
-            >
-              <el-icon :size="19"><MoreFilled /></el-icon>
-              <span class="dock-label">{{ t('nav.more') }}</span>
-            </button>
-          </template>
-          <div class="more-list">
-            <button
-              v-for="item in dockMore"
-              :key="item.path"
-              type="button"
-              class="more-item"
-              :class="{ active: isActive(item.path) }"
-              @click="goMore(item.path)"
-            >
-              <LucideIcon :name="item.icon" :size="15" />
-              <span>{{ t(item.key) }}</span>
-            </button>
-          </div>
-        </el-popover>
 
         <span class="dock-sep" aria-hidden="true"></span>
 
@@ -622,47 +557,6 @@ onUnmounted(() => observer?.disconnect());
 }
 .dock-item--theme {
   color: var(--ink-2);
-}
-.dock-item--more {
-  color: var(--muted);
-  font-family: inherit;
-  font-size: 9.5px;
-  font-weight: 600;
-}
-
-/* 「更多」气泡列表：teleport 到 body，样式必须走 :global */
-:global(.dock-more-pop) {
-  padding: 6px !important;
-  border-radius: 14px !important;
-}
-:global(.dock-more-pop .more-list) {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-:global(.dock-more-pop .more-item) {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  height: 38px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: 9px;
-  background: transparent;
-  color: var(--ink-2);
-  font-family: inherit;
-  font-size: 13px;
-  font-weight: 500;
-  text-align: left;
-  cursor: pointer;
-}
-:global(.dock-more-pop .more-item:hover) {
-  background: var(--field);
-}
-:global(.dock-more-pop .more-item.active) {
-  background: var(--accent-8, rgba(47, 92, 246, 0.08));
-  color: var(--accent);
-  font-weight: 600;
 }
 
 /* 收起状态下的唤出把手 */

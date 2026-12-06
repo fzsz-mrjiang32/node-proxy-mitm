@@ -51,6 +51,14 @@ export interface TrafficRow {
   siteName?: string | null;
   siteId?: string | null;
   kind: string | null;
+  /** F10.9：本次请求提取到的业务设备号（JSON 数组文本，≤5 个） */
+  deviceIds?: string | null;
+  /** F10.15：入站 TLS 握手耗时（ms）；仅 HTTPS 且网关已打点时有值 */
+  timingInboundTlsMs?: number | null;
+  /** F10.19：地址匹配到的规则 id 全集（JSON 数组文本）；执行子集见 matchedRules */
+  hitRuleIds?: string | null;
+  /** F10.22：WAF 访问控制命中说明（JSON 文本 {list,kind,ruleId,method,action,...}） */
+  wafHit?: string | null;
   /** 以下四项由后端 @ResolveField 实时计算；列表未请求时为 undefined */
   crawlerScore?: number;
   crawlerLabel?: string;
@@ -99,6 +107,20 @@ export interface Rule {
   responseFileType: string | null;
   /** 是否按扩展名智能推断 content-type */
   smartContentType: boolean;
+  /** F10.17：透传模式 inherit=走站点配置｜url=转发到指定上游 */
+  passthroughMode?: string;
+  /** F10.17：透传目标 URL（passthroughMode=url 时有效） */
+  passthroughUrl?: string;
+  /** F10.17：路径处理 inherit=原样｜prefix=去掉前缀｜custom=整段替换｜fixed=固定路径 */
+  passthroughPathMode?: string;
+  /** F10.17：pathMode=prefix 时要剥掉的前缀 */
+  passthroughPathPrefix?: string;
+  /** F10.19：条件评估命中次数（双口径之一，由 RuleStatsService 聚合） */
+  matchCount?: number;
+  /** F10.19：实际执行次数 */
+  execCount?: number;
+  /** F10.19：最近一次命中时间 */
+  lastMatchAt?: string | null;
 }
 
 /** 规则组（T04 扩展：描述 / 颜色 / 组内默认参数 A 组 8 项） */
@@ -109,6 +131,12 @@ export interface RuleGroup {
   color: string;
   /** JSON 文本，白名单字段见 DEFAULT_PARAM_FIELDS */
   defaultParams: string;
+  /** F10.16：组优先级（数字越小越靠前，组级先于组内规则） */
+  priority?: number;
+  /** F10.19：组内规则 matchCount 求和 */
+  matchCountSum?: number;
+  /** F10.19：组内规则 execCount 求和 */
+  execCountSum?: number;
   createdAt: string;
 }
 
@@ -255,6 +283,12 @@ export interface TrafficFilter {
   fuzzyText?: string;
   deviceKey?: string;
   deviceKeys?: string[];
+  /** F10.9：业务设备号筛选（deviceIds 数组 OR 旧 deviceKey 轴） */
+  deviceId?: string;
+  /** F10.9：用户（accountKey）筛选，ID 优先 + IP 推测回退 userName */
+  userId?: string;
+  /** F10.19：命中规则筛选（服务端带引号 contains） */
+  hitRuleId?: string;
   from?: string;
   to?: string;
   limit?: number;
@@ -266,6 +300,8 @@ export interface TrafficPage {
   total: number;
   hasMore: boolean;
   items: TrafficRow[];
+  /** F10.9：本页命中的身份匹配口径（deviceId / deviceId+ip / userName），由服务端推导 */
+  matchMode?: string | null;
 }
 
 /** 同路径历史（单点回溯） */
@@ -530,6 +566,73 @@ export interface IpIdentityRow {
   tag?: string | null;
   /** F9.2 白名单：命中封禁也放行 */
   whitelisted?: boolean;
+  /** F10.9：绑定用户全集（按 lastSeen 新→旧），由服务端合并 */
+  users?: IpUserBinding[];
+}
+
+/** F10.9：IP 绑定的单个用户（同一 IP 多用户场景） */
+export interface IpUserBinding {
+  userName: string | null;
+  accountKey: string | null;
+  /** 该 (ip, 用户) 组合最近一次出现时间 */
+  lastSeen: string;
+}
+
+/** F10.3：IP 身份筛选条件（服务端过滤） */
+export interface IpIdentityFilter {
+  ip?: string;
+  tag?: string;
+  banned?: boolean;
+  whitelisted?: boolean;
+  onlyBound?: boolean;
+  /** 国家多选（F10.21）：geo 文本 startsWith（country 恒在首位）；geo='' 恒不匹配 */
+  countries?: string[];
+  /** 省/州级单选（F10.21）：与 countries 叠加 */
+  region?: string;
+}
+
+/** F10.3：IP 身份排序（field: lastSeen | count | ip | tag） */
+export interface IpIdentitySort {
+  field: string;
+  order?: 'asc' | 'desc';
+}
+
+/* ---------------------------- 设备身份（F10.9） ---------------------------- */
+
+/** 设备身份（GraphQL DeviceIdentity，聚合由 DeviceIdentityService 维护） */
+export interface DeviceIdentity {
+  id: string;
+  deviceId: string;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  hitCount: number;
+  /** JSON 数组文本：出现过的 clientIp（≤50） */
+  ips: string;
+  /** JSON 数组文本：绑定用户 [{accountKey,userName,deviceKey,firstAt,lastAt}]（≤20） */
+  users: string;
+  lastGeo: string;
+}
+
+/** F10.6：规则 dry-run 结果 */
+export interface RuleDryRunResult {
+  /** 样本窗口内的请求总数 */
+  total: number;
+  /** 命中任意规则的样本数 */
+  matchedCount: number;
+  /** 命中的规则 id 去重集合 */
+  matchedIds: string[];
+  /** 样本列表（TrafficLog 投影） */
+  samples: TrafficRow[];
+}
+
+/** F10.6：规则 dry-run 入参 */
+export interface RuleDryRunInput {
+  path?: string;
+  clientIp?: string;
+  userName?: string;
+  deviceId?: string;
+  windowHours?: number;
+  limit?: number;
 }
 
 /* ---------------------------- DNS（Cloudflare） ---------------------------- */
@@ -624,6 +727,63 @@ export interface ConfigModel {
   cookieSecure: boolean;
   corsOrigins: string;
   trustedProxies: string;
+  /** F10.18：导出/详情读取响应体时打码（请求头恒打码） */
+  maskSensitiveBody: boolean;
+  /** WAF 持久受信管理 IP 列表（F10.22，逗号分隔 IP/CIDR） */
+  wafTrustedIps: string;
+  /** deviceId 反查总开关（F10.27） */
+  deviceLookupEnabled: boolean;
+  /** 反查查询端点；空串=未配置 */
+  deviceLookupUrl: string;
+  /** 参数模板：{deviceId} 占位符替换 */
+  deviceLookupParamTemplate: string;
+  /** 响应字段映射 JSON 文本 */
+  deviceLookupUserFields: string;
+}
+
+/* ---------------------------- v0.9.0 T07 增量类型 ---------------------------- */
+
+/** WAF 访问控制黑白名单规则（F10.22） */
+export interface WafAccessRule {
+  id: string;
+  list: 'whitelist' | 'blacklist';
+  kind: 'cidr' | 'geo';
+  pattern: string;
+  country: string;
+  region: string;
+  method: string;
+  note?: string | null;
+  enabled: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface WafAccessRuleInput {
+  list?: string;
+  kind?: string;
+  pattern?: string;
+  country?: string;
+  region?: string;
+  method?: string;
+  note?: string;
+  enabled?: boolean;
+}
+
+export interface WafImportResult {
+  imported: number;
+  skipped: string[];
+}
+
+/** deviceId 反查结果（失败 ok=false 不 throw） */
+export interface DeviceLookupResult {
+  ok: boolean;
+  message?: string | null;
+  users: Array<{ userName?: string | null; accountKey?: string | null }>;
+}
+
+export interface DeviceUserInput {
+  userName?: string | null;
+  accountKey?: string | null;
 }
 
 /** 配置差异预览中的单字段（敏感值只给类别，不泄露明文） */

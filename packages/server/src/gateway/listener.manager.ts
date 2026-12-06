@@ -6,6 +6,7 @@ import type { Site } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { SiteService, siteUsesTlsOn } from './site.service';
 import { TlsService } from './tls.service';
+import { markInboundTlsDone, markInboundTlsStart } from './inbound-tls';
 
 export interface PortStatus {
   port: number;
@@ -165,6 +166,10 @@ export class ListenerManager implements OnModuleDestroy {
 
     if (creds) {
       server = createHttpsServer({ key: creds.key, cert: creds.cert, SNICallback: this.tls.sniCallback() }, handler);
+      // 入站 TLS 握手合计打点（F10.16）：connection=TCP 建立即握手起点，
+      // secureConnection=握手完成记耗时；打点失败不影响服务。
+      server.on('connection', (socket) => markInboundTlsStart(socket));
+      server.on('secureConnection', (tlsSocket) => markInboundTlsDone(tlsSocket));
     } else {
       server = createHttpServer(handler);
     }

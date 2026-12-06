@@ -4,6 +4,7 @@ import { ElDropdown, ElDropdownItem, ElDropdownMenu } from 'element-plus';
 import { MoreFilled } from '@element-plus/icons-vue';
 import LucideIcon from '../LucideIcon.vue';
 import CopyMenu from './CopyMenu.vue';
+import RuleTrace from '../RuleTrace.vue';
 import { t } from '../../i18n';
 import { formatMs } from '../../utils/time';
 import { geoText, sizeText, statusText } from '../../utils/traffic-display';
@@ -140,6 +141,16 @@ function onMoreCommand(command: string): void {
       </button>
     </div>
 
+    <!-- F10.24：规则匹配区块移至主机详情卡下方（命中说明/标记路径/跳转规则入口不变） -->
+    <div class="ov-rules">
+      <span class="ov-rules-label">{{ t('overview.ruleMatch') }}</span>
+      <RuleTrace
+        :raw="row.matchedRules"
+        :fallback-name="row.matchedRuleName"
+        :fallback-id="row.matchedRuleId"
+      />
+    </div>
+
     <div class="ov-actions">
       <button class="btn btn--sm" type="button" @click="emit('replay')">{{ t('detail.replay') }}</button>
       <button class="btn btn--sm" type="button" @click="emit('generate')">{{ t('detail.generateRule') }}</button>
@@ -234,6 +245,23 @@ function onMoreCommand(command: string): void {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+/* F10.24：规则匹配区（主机详情卡下方） */
+.ov-rules {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  min-width: 0;
+}
+.ov-rules-label {
+  font-size: 10px;
+  color: var(--muted);
+  font-weight: 700;
+  letter-spacing: 0.05em;
 }
 .ov-hint {
   font-size: 10px;

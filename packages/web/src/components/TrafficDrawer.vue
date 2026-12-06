@@ -2,18 +2,18 @@
 import { computed, defineAsyncComponent, reactive, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { ArrowDown } from '@element-plus/icons-vue';
+import { useRouter } from 'vue-router';
 import {
   banIp,
   createTrafficInterceptRule,
+  downloadRaw as fetchRawBlob,
   fetchTrafficDetail,
   fetchTrafficNear,
   unbanIp,
 } from '../api';
-import { withBase } from '../base';
 import { t } from '../i18n';
 import { useIsMobile } from '../composables/useMedia';
 import { formatTime } from '../utils/time';
-import { scaleValue } from '../utils/scale';
 import {
   geoText,
   languageOf,
@@ -26,9 +26,10 @@ import {
 import type { HeaderPair, TrafficRow } from '../types';
 
 import ReplayPanel from './ReplayPanel.vue';
-import GenerateRuleDialog from './GenerateRuleDialog.vue';
-import RuleTrace from './RuleTrace.vue';
 import CodeEditor from './CodeEditor.vue';
+import HostRail from './HostRail.vue';
+import WaterfallPanel from './WaterfallPanel.vue';
+import RawBodyViewer from './RawBodyViewer.vue';
 import OverviewPanel from './traffic/OverviewPanel.vue';
 import CrawlerScoreBar from './traffic/CrawlerScoreBar.vue';
 import HeaderBlock from './traffic/HeaderBlock.vue';
@@ -62,9 +63,30 @@ watch(
 );
 
 const replayOpen = ref(false);
-const ruleOpen = ref(false);
 const hostHtmlOpen = ref(false);
+/** F10.4：当前选中主体（总览 / 客户端 / 源站），由 HostRail 切换 */
 const activeTab = ref<'overview' | 'client' | 'origin'>('overview');
+/** F10.28 原文查看弹窗 */
+const rawOpen = ref(false);
+
+const router = useRouter();
+
+/**
+ * F10.5：「生成规则」改为跳规则页预填（替代原弹窗式 GenerateRuleDialog）。
+ * 打包匹配侧信息为 prefill JSON，规则页 openCreate 后按字段回填。
+ */
+function jumpToRulesPrefill(): void {
+  const row = props.row;
+  if (!row) return;
+  const payload = {
+    name: `${row.method} /${row.path}`.slice(0, 120),
+    matchMethod: row.kind === 'auth' ? '*' : row.method,
+    matchPath: row.path.replace(/^\/+/, ''),
+    note: `由流量详情预填（${formatTime(row.ts)} · ${row.clientIp || '-'}）`.slice(0, 500),
+  };
+  void router.push({ path: '/rules', query: { prefill: JSON.stringify(payload) } });
+  visible.value = false;
+}
 
 type HopKey = 'client' | 'origin';
 type BlockKey = 'reqHeaders' | 'reqBody' | 'respHeaders' | 'respBody';
@@ -252,7 +274,21 @@ const replayDraft = computed(() => ({
 
 function downloadRaw(): void {
   if (!props.row) return;
-  window.open(withBase(`/raw/${props.row.id}`), '_blank');
+  // F10.28：裸 URL 直下废除——改为前端认证通道 Blob 直下
+  void (async () => {
+    try {
+      const { blob, filename } = await fetchRawBlob(props.row!.id);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+      ElMessage.success(t('raw.downloadDone'));
+    } catch (e) {
+      ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+    }
+  })();
 }
 
 /* ------------------------------ IP 封禁（保留原交互） ------------------------------ */
@@ -347,50 +383,8 @@ const upstreamHost = computed(() => {
     return url;
   }
 });
-
-/* ------------------------------ 时间线（复用原 UI） ------------------------------ */
-interface Segment {
-  key: string;
-  label: string;
-  startMs: number;
-  endMs: number;
-  ms: number;
-  color: string;
-}
-
-const scale = ref<'linear' | 'log'>('linear');
-
-const segments = computed<Segment[]>(() => {
-  const row = props.row;
-  if (!row) return [];
-  const out: Segment[] = [];
-  let cursor = 0;
-  const push = (key: string, label: string, ms: number, color: string): void => {
-    const startMs = cursor;
-    cursor += Math.max(0, ms);
-    out.push({ key, label, startMs, endMs: cursor, ms: Math.max(0, ms), color });
-  };
-  if ((row.timingDnsMs ?? 0) > 0) push('dns', t('detail.dns'), row.timingDnsMs ?? 0, 'var(--accent)');
-  if ((row.timingTcpMs ?? 0) > 0) push('tcp', t('detail.tcp'), row.timingTcpMs ?? 0, 'var(--ok)');
-  if ((row.timingTlsMs ?? 0) > 0) push('tls', t('detail.tls'), row.timingTlsMs ?? 0, 'var(--warn)');
-  const ttfb = row.timingTtfbMs ?? 0;
-  if (ttfb > 0 || out.length === 0) push('ttfb', t('detail.ttfb'), ttfb, 'var(--bad)');
-  const download = row.timingDownloadMs ?? 0;
-  if (download > 0 || row.upstreamUrl) push('download', t('detail.downloadPhase'), download, 'var(--ink-2)');
-  return out;
-});
-
-const totalMs = computed(() => Math.max(1, props.row?.durationMs ?? 1, segments.value.at(-1)?.endMs ?? 0));
-
-function barStyle(segment: Segment): Record<string, string> {
-  const left = scaleValue(segment.startMs, 0, totalMs.value, scale.value) * 100;
-  const right = scaleValue(segment.endMs, 0, totalMs.value, scale.value) * 100;
-  return { left: `${left}%`, width: `${Math.max(right - left, 1.2)}%`, background: segment.color };
-}
-
-function segmentTitle(segment: Segment): string {
-  return `${segment.label} · ${segment.startMs}ms → ${segment.endMs}ms`;
-}
+// F10.16/F10.23：时间线已迁入 WaterfallPanel（分侧独立数据 + scaleSegmentWidths 对数刻度），
+// TrafficDrawer 不再自带 barStyle/segments/log 映射逻辑。
 </script>
 
 <template>
@@ -417,30 +411,11 @@ function segmentTitle(segment: Segment): string {
     <div v-if="row" class="drawer-body">
       <CrawlerScoreBar :row="row" @changed="refreshDetail" />
 
-      <!-- 三面板 Tab：移动端吸顶，无源站时只渲染两栏 -->
-      <div class="panel-tabs">
-        <button
-          class="panel-tab"
-          :class="{ on: activeTab === 'overview' }"
-          type="button"
-          @click="activeTab = 'overview'"
-        >
-          {{ t('detail.tabOverview') }}
-        </button>
-        <button class="panel-tab" :class="{ on: activeTab === 'client' }" type="button" @click="activeTab = 'client'">
-          {{ t('detail.tabClient') }}
-        </button>
-        <button
-          v-if="hasUpstream"
-          class="panel-tab"
-          :class="{ on: activeTab === 'origin' }"
-          type="button"
-          @click="activeTab = 'origin'"
-        >
-          {{ t('detail.tabOrigin') }}
-        </button>
-      </div>
+      <!-- F10.4：左侧主机图标竖排 + 右侧详情（替代三个 Tab 按钮） -->
+      <div class="hop-layout">
+        <HostRail v-model="activeTab" :has-upstream="hasUpstream" />
 
+        <div class="hop-pane">
       <!-- ------------------------------ 总览 ------------------------------ -->
       <div v-if="activeTab === 'overview'" class="tab-pane">
         <OverviewPanel
@@ -451,7 +426,7 @@ function segmentTitle(segment: Segment): string {
           :body-override="drafts.client.reqBody || null"
           @replay="replayOpen = true"
           @replay-draft="openReplayDraft"
-          @generate="ruleOpen = true"
+          @generate="jumpToRulesPrefill"
           @block="permanentBlock"
           @compare="openCompare"
           @host-html="hostHtmlOpen = true"
@@ -506,15 +481,11 @@ function segmentTitle(segment: Segment): string {
               <span class="muted"> · {{ sizeText(row.respSize) }}</span>
             </span>
           </div>
-          <div v-if="hop === 'client'" class="conn-cell conn-cell--wide">
-            <span class="label">{{ t('detail.rule') }}</span>
-            <RuleTrace
-              :raw="row.matchedRules"
-              :fallback-name="row.matchedRuleName"
-              :fallback-id="row.matchedRuleId"
-            />
-          </div>
+          <!-- F10.24：规则匹配区块移至总览面板主机详情卡下方（conn 内不再重复渲染） -->
         </section>
+
+        <!-- F10.16：分侧 waterfall（客户端侧含入站 TLS；源站侧 DNS/TCP/TLS 合计/等待/下载） -->
+        <WaterfallPanel :row="row" :side="hop === 'origin' ? 'origin' : 'client'" />
 
         <div v-if="row.errorType" class="error-bar">
           <div class="row">
@@ -523,32 +494,6 @@ function segmentTitle(segment: Segment): string {
           </div>
           <div class="mono err-msg">{{ row.errorMessage }}</div>
         </div>
-
-        <section class="card--tight block">
-          <div class="block-head">
-            <span class="label">{{ t('detail.timeline') }}</span>
-            <span class="mono muted">{{ segments.length ? t('detail.total') : t('common.none') }}</span>
-            <span class="grow"></span>
-            <div class="seg">
-              <button :class="{ on: scale === 'linear' }" @click="scale = 'linear'">{{ t('detail.linear') }}</button>
-              <button :class="{ on: scale === 'log' }" @click="scale = 'log'">{{ t('detail.log') }}</button>
-            </div>
-          </div>
-          <div class="wf">
-            <div v-for="segment in segments" :key="segment.key" class="wf-row" :title="segmentTitle(segment)">
-              <span class="wf-label">{{ segment.label }}</span>
-              <div class="wf-track"><div class="wf-bar" :style="barStyle(segment)"></div></div>
-              <span class="wf-ms mono">{{ segment.ms }}</span>
-            </div>
-            <div class="wf-row wf-total">
-              <span class="wf-label">{{ t('detail.total') }}</span>
-              <div class="wf-track wf-track--total"></div>
-              <span class="wf-ms mono">{{ row.durationMs }}</span>
-            </div>
-          </div>
-        </section>
-
-        <div v-if="hop === 'origin'" class="mono muted upstream-note">{{ t('detail.upstreamNote') }}</div>
 
         <!-- 四部分默认折叠：头用 HeaderBlock（掩码/raw-JSON），体用可编辑 CodeEditor -->
         <section v-for="block in BLOCK_DEFS" :key="block.key" class="block-block">
@@ -592,7 +537,8 @@ function segmentTitle(segment: Segment): string {
               <div class="mono muted edit-hint">{{ t('detail.editHint') }}</div>
               <div class="body-actions">
                 <button class="btn btn--sm" type="button" @click="openReplayDraft">{{ t('detail.useDraftReplay') }}</button>
-                <button class="btn btn--sm" type="button" @click="downloadRaw">{{ t('detail.download') }}</button>
+                <button class="btn btn--sm" type="button" @click="rawOpen = true">{{ t('raw.view') }}</button>
+                <button class="btn btn--sm" type="button" @click="downloadRaw">{{ t('raw.download') }}</button>
               </div>
             </template>
           </div>
@@ -627,10 +573,12 @@ function segmentTitle(segment: Segment): string {
           </div>
         </section>
       </div>
+        </div>
+      </div>
     </div>
 
     <ReplayPanel v-model="replayOpen" :row="row" :draft="replayDraft" />
-    <GenerateRuleDialog v-model="ruleOpen" :row="row" />
+    <RawBodyViewer v-model="rawOpen" :row="row" />
     <HostHtmlDialog v-model="hostHtmlOpen" />
 
     <!-- 请求对比：当前请求 vs 同路径历史（复用 trafficNear） -->
@@ -707,38 +655,16 @@ function segmentTitle(segment: Segment): string {
   white-space: nowrap;
 }
 
-/* Tab 吸顶：长内容滚动时仍能切换面板 */
-.panel-tabs {
-  position: sticky;
-  top: 0;
-  z-index: 3;
+/* F10.4：左 rail + 右详情（rail 34px，间距 10px）；移动端 rail 收窄 */
+.hop-layout {
   display: flex;
-  gap: 6px;
-  padding: 6px 0;
-  background: var(--bg);
-  border-bottom: 1px solid var(--line-soft);
+  gap: 10px;
+  align-items: flex-start;
+  min-width: 0;
 }
-.panel-tab {
-  appearance: none;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--surface);
-  color: var(--muted);
-  font-family: inherit;
-  font-size: 11.5px;
-  font-weight: 600;
-  padding: 5px 12px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.panel-tab:hover {
-  color: var(--ink);
-  background: var(--hover-bg);
-}
-.panel-tab.on {
-  color: var(--accent);
-  border-color: var(--accent-24);
-  background: var(--accent-8);
+.hop-pane {
+  flex: 1;
+  min-width: 0;
 }
 .tab-pane {
   display: flex;
@@ -785,87 +711,7 @@ function segmentTitle(segment: Segment): string {
   word-break: break-all;
 }
 
-/* 时间线 */
-.block {
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 16px;
-  padding: 12px 14px;
-}
-.block-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 12px;
-}
-.wf {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-.wf-row {
-  display: grid;
-  grid-template-columns: 76px minmax(0, 1fr) 56px;
-  align-items: center;
-  gap: 10px;
-}
-.wf-label {
-  font-size: 11.5px;
-  color: var(--muted);
-  text-align: right;
-}
-.wf-track {
-  position: relative;
-  height: 16px;
-  border-radius: 5px;
-  background: var(--field);
-  overflow: hidden;
-}
-.wf-track--total {
-  height: 1px;
-  background: var(--line);
-}
-.wf-bar {
-  position: absolute;
-  top: 0;
-  height: 100%;
-  border-radius: 5px;
-  transition: left 0.2s ease, width 0.2s ease;
-}
-.wf-ms {
-  font-size: 11px;
-  color: var(--ink-2);
-  text-align: right;
-}
-.wf-total .wf-label,
-.wf-total .wf-ms {
-  color: var(--ink);
-  font-weight: 600;
-}
-.seg {
-  display: inline-flex;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  overflow: hidden;
-}
-.seg button {
-  appearance: none;
-  border: 0;
-  background: var(--surface);
-  color: var(--muted);
-  font-family: inherit;
-  font-size: 10.5px;
-  padding: 3px 9px;
-  cursor: pointer;
-}
-.seg button.on {
-  background: var(--accent-16);
-  color: var(--accent);
-}
-.upstream-note {
-  font-size: 10.5px;
-  padding: 0 4px;
-}
+/* 时间线已迁入 WaterfallPanel（F10.16/F10.23） */
 
 /* 四块折叠 */
 .block-block {
@@ -1091,9 +937,6 @@ function segmentTitle(segment: Segment): string {
   }
   .dpath {
     max-width: 60vw;
-  }
-  .wf-row {
-    grid-template-columns: 62px minmax(0, 1fr) 48px;
   }
   .compare-grid {
     grid-template-columns: 1fr;

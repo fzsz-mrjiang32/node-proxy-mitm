@@ -1,10 +1,12 @@
 import type { Request } from 'express';
+import { ipv4ToBigInt, ipv6ToBigInt, stripMappedIpv4 as cidrStripMappedIpv4 } from './cidr';
 
 /**
  * 客户端 IP 提取：唯一权威实现。
  *
  * 只有可信代理（本机 / 私网 / IPv6 ULA）才会被信任 X-Forwarded-For / X-Real-Ip，
  * 否则直接取 socket 对端地址，避免外部客户端伪造来源 IP 影响审计与封禁。
+ * CIDR 解析统一复用 common/cidr.ts（G.13：禁止内联第二份 bigint 解析）。
  */
 
 /**
@@ -33,42 +35,6 @@ export function setTrustedProxies(raw: string | undefined | null): void {
   // 强制重新解析：设成不可能与 trim 后字符串相等的值（空串也要能清掉旧列表）
   trustedParsedFrom = '\u0000force';
   parseTrustedProxies();
-}
-
-function ipv4ToBigInt(ip: string): bigint | null {
-  const parts = ip.split('.');
-  if (parts.length !== 4) return null;
-  let out = 0n;
-  for (const p of parts) {
-    const n = Number(p);
-    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
-    out = (out << 8n) | BigInt(n);
-  }
-  return out;
-}
-
-function ipv6ToBigInt(ip: string): bigint | null {
-  // 处理 :: 缩写与 IPv4-mapped
-  const s = stripMappedIpv4(ip);
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(s)) {
-    const v = ipv4ToBigInt(s);
-    return v === null ? null : v; // 映射段精确匹配即可
-  }
-  const halves = s.split('::');
-  if (halves.length > 2) return null;
-  const parseGroups = (part: string): Array<number | null> => part.split(':').map((g) => (/^[0-9a-fA-F]{1,4}$/.test(g) ? parseInt(g, 16) : null));
-  const head = parseGroups(halves[0] ?? '');
-  const tail = parseGroups(halves[1] ?? '');
-  if (head.some((g) => g === null) || tail.some((g) => g === null)) return null;
-  const groups = [...head];
-  if (halves.length === 2) {
-    while (groups.length + tail.length < 8) groups.push(0);
-  }
-  groups.push(...tail);
-  if (groups.length !== 8) return null;
-  let out = 0n;
-  for (const g of groups) out = (out << 16n) | BigInt(g as number);
-  return out;
 }
 
 function parseTrustedProxies(): void {
@@ -149,10 +115,8 @@ export function isTrustedPeer(raw: string | null | undefined): boolean {
   return false;
 }
 
-/** 去掉 ::ffff: 前缀，返回裸 IPv4 */
-export function stripMappedIpv4(raw: string): string {
-  return raw.replace(/^::ffff:/i, '');
-}
+/** 去掉 ::ffff: 前缀，返回裸 IPv4（re-export cidr.ts 唯一实现，保持既有 import 路径兼容） */
+export const stripMappedIpv4 = cidrStripMappedIpv4;
 
 /**
  * 从请求中取客户端 IP。

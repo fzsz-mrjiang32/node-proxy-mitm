@@ -23,7 +23,7 @@ function makeService(): { service: TrafficService; db: FakePrisma } {
     },
   };
   // TrafficService 的 protocol 只在 record() 里用，清空/导出路径不触碰
-  const service = new TrafficService(db as unknown as PrismaService, {} as never);
+  const service = new TrafficService(db as unknown as PrismaService, {} as never, {} as never, {} as never);
   return { service, db };
 }
 

@@ -2,15 +2,21 @@
 import { computed, defineAsyncComponent, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { ArrowDown, ArrowUp, Plus } from '@element-plus/icons-vue';
+import { Plus } from '@element-plus/icons-vue';
 import PageHeader from '../components/PageHeader.vue';
+import SectionTabs from '../components/SectionTabs.vue';
+import RuleGroupsView from './RuleGroupsView.vue';
+import WafAccessTab from '../components/WafAccessTab.vue';
 // Monaco 按需加载（打开规则弹窗时才拉取编辑器 chunk）
 const CodeEditor = defineAsyncComponent(() => import('../components/CodeEditor.vue'));
 import ConditionEditor from '../components/rewrite/ConditionEditor.vue';
 import RewriteToolsPanel from '../components/rewrite/RewriteToolsPanel.vue';
-import { formatBytes, gql, uploadRuleAsset } from '../api';
+import { formatBytes, gql, uploadRuleAsset, ruleDryRun } from '../api';
 import { t } from '../i18n';
 import { useIsCoarsePointer, useIsMobile } from '../composables/useMedia';
+import { useQueryTab } from '../composables/useQueryTab';
+import { useLongPressDragSort } from '../composables/useDragSort';
+import { formatTime } from '../utils/time';
 import type { BatchResult, ExportResult, Rule, RuleGroup, UserGroup } from '../types';
 
 const allRules = ref<Rule[]>([]);
@@ -32,9 +38,13 @@ const saving = ref(false);
 const dialogOpen = ref(false);
 const editingId = ref<string | null>(null);
 
-/** 移动端排序模式：进入后卡片左侧出现 ↑↓（全站唯一的优先级控件） */
-const sortMode = ref(false);
+/**
+ * F10.1 页内 Tab：规则 / 规则组 / WAF 访问控制，状态走 ?tab=（可直达可分享）。
+ * 旧 /rule-groups 路由由 router redirect 到 /rules?tab=groups。
+ */
+const pageTab = useQueryTab('tab', ['rules', 'groups', 'waf'], 'rules');
 
+/** 移动端 ↑↓ 排序按钮已删除（F10.2）：触屏统一长按 300ms 拖拽 */
 const isMobile = useIsMobile();
 const coarse = useIsCoarsePointer();
 const touchUI = computed(() => isMobile.value || coarse.value);
@@ -42,7 +52,9 @@ const touchUI = computed(() => isMobile.value || coarse.value);
 const RULE_FIELDS = `id name enabled priority matchMethod matchPath action mockStatus mockBody
   rewritePatch rewriteJsonPatch rewriteReqBody delayMs note scopeSiteIds
   rewriteMode rewriteResHeaders rewriteReqHeaders rewriteSteps rewriteVariables ruleGroupId userGroupScope
-  dropMode redirectTo redirectStatus overrideStatus condition responseFile responseFileType smartContentType`;
+  dropMode redirectTo redirectStatus overrideStatus condition responseFile responseFileType smartContentType
+  passthroughMode passthroughUrl passthroughPathMode passthroughPathPrefix
+  matchCount execCount lastMatchAt`;
 
 /** 站点列表：作用域下拉用 */
 const sites = ref<Array<{ id: string; name: string; listenPort: number }>>([]);
@@ -83,6 +95,11 @@ const form = reactive({
   responseFile: '',
   responseFileType: '',
   smartContentType: true,
+  // ---- F10.17 透传字段（action=passthrough 时生效） ----
+  passthroughMode: 'inherit',
+  passthroughUrl: '',
+  passthroughPathMode: 'inherit',
+  passthroughPathPrefix: '',
 });
 
 const isMock = computed(() => form.action === 'mock');
@@ -97,6 +114,8 @@ const isRewrite = computed(() => form.action === 'rewrite');
 const isDrop = computed(() => form.action === 'drop');
 const isRedirect = computed(() => form.action === 'redirect');
 const isBlock = computed(() => form.action === 'block');
+/** F10.17：透传动作（转发到站点上游或指定 URL） */
+const isPassthrough = computed(() => form.action === 'passthrough');
 /** 响应文件只对 mock / rewrite 有意义 */
 const showFile = computed(() => isMock.value || isRewrite.value);
 
@@ -212,6 +231,10 @@ function openCreate(): void {
     responseFile: '',
     responseFileType: '',
     smartContentType: true,
+    passthroughMode: 'inherit',
+    passthroughUrl: '',
+    passthroughPathMode: 'inherit',
+    passthroughPathPrefix: '',
   });
   // 从规则组页跳来时，新建规则默认归入该组并带入默认参数
   if (groupFilter.value) form.ruleGroupId = groupFilter.value;
@@ -225,7 +248,6 @@ function openCreate(): void {
 }
 
 function openEdit(rule: Rule): void {
-  if (sortMode.value) return;
   editingId.value = rule.id;
   Object.assign(form, {
     name: rule.name,
@@ -256,6 +278,10 @@ function openEdit(rule: Rule): void {
     responseFile: rule.responseFile ?? '',
     responseFileType: rule.responseFileType ?? '',
     smartContentType: rule.smartContentType !== false,
+    passthroughMode: rule.passthroughMode || 'inherit',
+    passthroughUrl: rule.passthroughUrl ?? '',
+    passthroughPathMode: rule.passthroughPathMode || 'inherit',
+    passthroughPathPrefix: rule.passthroughPathPrefix ?? '',
   });
   defaultsApplied.value = false;
   priorityOverride.value = null;
@@ -328,6 +354,14 @@ async function save(): Promise<void> {
     responseFile: showFile.value ? form.responseFile || null : null,
     responseFileType: showFile.value && !form.smartContentType ? form.responseFileType.trim() || null : null,
     smartContentType: form.smartContentType,
+    // F10.17：透传字段仅 passthrough 动作提交，其余动作清空
+    passthroughMode: isPassthrough.value ? form.passthroughMode || 'inherit' : null,
+    passthroughUrl: isPassthrough.value && form.passthroughMode === 'url' ? form.passthroughUrl.trim() || null : null,
+    passthroughPathMode: isPassthrough.value ? form.passthroughPathMode || 'inherit' : null,
+    passthroughPathPrefix:
+      isPassthrough.value && form.passthroughPathMode === 'prefix'
+        ? form.passthroughPathPrefix.trim().replace(/^\/+/, '')
+        : null,
   };
 
   try {
@@ -475,13 +509,30 @@ async function onDrop(i: number): Promise<void> {
   await persistOrder(next);
 }
 
-async function moveRule(i: number, dir: -1 | 1): Promise<void> {
-  const j = i + dir;
-  if (j < 0 || j >= rules.value.length) return;
+/* ---------------------------- F10.2 移动端长按拖拽 ---------------------------- */
+/** 刚拖完的 500ms 内吞掉 click（touchend 后浏览器仍会补发 click，避免拖完弹编辑框） */
+let lastReorderAt = 0;
+
+async function reorderRules(from: number, to: number): Promise<void> {
+  lastReorderAt = Date.now();
   const next = [...rules.value];
-  [next[i], next[j]] = [next[j], next[i]];
+  const [moved] = next.splice(from, 1);
+  next.splice(to, 0, moved);
   await persistOrder(next);
 }
+
+const {
+  armed: lpArmed,
+  dragIndex: lpDragIndex,
+  overIndex: lpOverIndex,
+  onTouchStart: onLpStart,
+  onTouchMove: onLpMove,
+  onTouchEnd: onLpEnd,
+} = useLongPressDragSort({
+  enabled: () => touchUI.value && !batchMode.value && pageTab.value === 'rules',
+  count: () => rules.value.length,
+  onReorder: reorderRules,
+});
 
 /* ---------------------------- 批量操作 ---------------------------- */
 function toggleBatchMode(): void {
@@ -500,7 +551,8 @@ function onCardClick(rule: Rule): void {
     toggleSelect(rule.id);
     return;
   }
-  if (sortMode.value) return;
+  // 长按拖拽刚结束：吞掉补发的 click，避免拖完直接打开编辑弹窗
+  if (Date.now() - lastReorderAt < 500) return;
   openEdit(rule);
 }
 
@@ -641,22 +693,96 @@ function syncGroupFilter(): void {
 
 watch(() => route.query.groupId, syncGroupFilter);
 
+/**
+ * F10.5：流量详情「生成规则」跳转（/rules?prefill=...）。
+ * prefill 是 traffic drawer 打包的 JSON：method / path / name / note / query。
+ * 只预填匹配侧与备注，动作仍由用户选择。
+ */
+function applyPrefill(): void {
+  const raw = route.query.prefill;
+  if (typeof raw !== 'string' || !raw.trim()) return;
+  let data: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    data = parsed as Record<string, unknown>;
+  } catch {
+    return;
+  }
+  openCreate();
+  if (typeof data.name === 'string' && data.name.trim()) form.name = data.name.trim().slice(0, 120);
+  if (typeof data.matchMethod === 'string' && data.matchMethod.trim()) form.matchMethod = data.matchMethod.trim();
+  if (typeof data.matchPath === 'string' && data.matchPath.trim()) {
+    form.matchPath = data.matchPath.trim().replace(/^\/+/, '');
+  }
+  if (typeof data.note === 'string' && data.note.trim()) form.note = data.note.trim().slice(0, 500);
+  // 生成规则后清掉 query，刷新不会重复弹窗
+  void router.replace({ path: '/rules' });
+}
+
+/* ---------------------------- F10.6 dry-run ---------------------------- */
+const dryRunOpen = ref(false);
+const dryRunPath = ref('');
+const dryRunIp = ref('');
+const dryRunUser = ref('');
+const dryRunDevice = ref('');
+const dryRunning = ref(false);
+const dryRunResult = ref<{ total: number; matchedCount: number; samples: Array<{ ts: string; method: string; path: string; status: number }> } | null>(null);
+
+async function runDryRun(): Promise<void> {
+  dryRunning.value = true;
+  try {
+    const input: {
+      path?: string;
+      clientIp?: string;
+      userName?: string;
+      deviceId?: string;
+      windowHours: number;
+      limit: number;
+    } = { windowHours: 24, limit: 200 };
+    if (dryRunPath.value.trim()) input.path = dryRunPath.value.trim();
+    if (dryRunIp.value.trim()) input.clientIp = dryRunIp.value.trim();
+    if (dryRunUser.value.trim()) input.userName = dryRunUser.value.trim();
+    if (dryRunDevice.value.trim()) input.deviceId = dryRunDevice.value.trim();
+    const result = await ruleDryRun(input);
+    dryRunResult.value = {
+      total: result.total,
+      matchedCount: result.matchedCount,
+      samples: result.samples.slice(0, 20).map((s) => ({
+        ts: s.ts,
+        method: s.method,
+        path: s.path,
+        status: s.status,
+      })),
+    };
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  } finally {
+    dryRunning.value = false;
+  }
+}
+
+const RULE_TABS = [
+  { to: '/rules?tab=rules', key: 'nav.rules' },
+  { to: '/rules?tab=groups', key: 'nav.ruleGroups' },
+  { to: '/rules?tab=waf', key: 'nav.wafAccess' },
+];
+
 onMounted(() => {
   syncGroupFilter();
   void load();
+  applyPrefill();
 });
 </script>
 
 <template>
   <div>
     <PageHeader
+      v-if="pageTab === 'rules'"
       :title="t('rules.title')"
       :subtitle="touchUI ? t('rules.priorityHintMobile') : t('rules.priorityHintDesktop')"
     >
       <template #actions>
-        <button v-if="touchUI && !batchMode" class="btn" @click="sortMode = !sortMode">
-          {{ sortMode ? t('rules.exitSort') : t('rules.sortMode') }}
-        </button>
         <button class="btn" :class="{ 'btn--primary': batchMode }" @click="toggleBatchMode">
           {{ batchMode ? t('batch.exit') : t('batch.enter') }}
         </button>
@@ -667,6 +793,10 @@ onMounted(() => {
       </template>
     </PageHeader>
 
+    <SectionTabs :items="RULE_TABS" :active="`/rules?tab=${pageTab}`" />
+
+    <!-- ============ Tab 1：规则列表 ============ -->
+    <template v-if="pageTab === 'rules'">
     <div v-if="groupFilter" class="group-filter-banner">
       <span>{{ t('ruleFilter.active', { name: groupFilterName }) }}</span>
       <span class="grow"></span>
@@ -677,23 +807,73 @@ onMounted(() => {
 
     <div v-if="rules.length === 0 && !loading" class="card card--tight empty">{{ t('rules.empty') }}</div>
 
+    <!-- F10.6 dry-run：按条件在最近 24h 样本上试算匹配，不落库 -->
+    <details class="cat-group dry-run" :open="dryRunOpen">
+      <summary @click.prevent="dryRunOpen = !dryRunOpen">{{ t('rules.dryRun.title') }}</summary>
+      <div v-if="dryRunOpen" class="form">
+        <div class="grid-2">
+          <div class="field">
+            <div class="label">{{ t('rules.dryRun.path') }}</div>
+            <el-input v-model="dryRunPath" :placeholder="t('rules.dryRun.pathPh')" clearable />
+          </div>
+          <div class="field">
+            <div class="label">{{ t('rules.dryRun.ip') }}</div>
+            <el-input v-model="dryRunIp" clearable />
+          </div>
+          <div class="field">
+            <div class="label">{{ t('rules.dryRun.user') }}</div>
+            <el-input v-model="dryRunUser" clearable />
+          </div>
+          <div class="field">
+            <div class="label">{{ t('rules.dryRun.device') }}</div>
+            <el-input v-model="dryRunDevice" clearable />
+          </div>
+        </div>
+        <div class="row">
+          <span class="hint">{{ t('rules.dryRun.hint') }}</span>
+          <span class="grow"></span>
+          <button class="btn btn--sm btn--primary" :disabled="dryRunning" @click="runDryRun">
+            {{ dryRunning ? t('common.loading') : t('rules.dryRun.run') }}
+          </button>
+        </div>
+        <div v-if="dryRunResult" class="dry-run-result">
+          <span class="pill">{{ t('rules.dryRun.total', { n: dryRunResult.total }) }}</span>
+          <span class="pill pill--accent">{{ t('rules.dryRun.matched', { n: dryRunResult.matchedCount }) }}</span>
+          <div v-if="dryRunResult.samples.length" class="dry-samples">
+            <div v-for="(s, i) in dryRunResult.samples" :key="i" class="dry-sample mono">
+              <span class="muted">{{ formatTime(s.ts) }}</span>
+              <span class="pill pill--mono">{{ s.method }}</span>
+              <span class="dry-path ellipsis">/{{ s.path }}</span>
+              <span class="pill" :class="s.status >= 400 ? 'pill--bad' : 'pill--ok'">{{ s.status }}</span>
+            </div>
+          </div>
+          <div v-else class="hint">{{ t('rules.dryRun.empty') }}</div>
+        </div>
+      </div>
+    </details>
+
     <div class="rule-list">
       <article
         v-for="(rule, i) in rules"
         :key="rule.id"
         class="rule-card"
         :class="{
-          dragging: dragIndex === i,
-          'drag-over': overIndex === i,
-          sorting: sortMode,
+          dragging: dragIndex === i || lpDragIndex === i,
+          'drag-over': overIndex === i || lpOverIndex === i,
+          'lp-armed': lpArmed,
           selecting: batchMode,
           picked: selectedIds.includes(rule.id),
         }"
-        :draggable="!touchUI && !sortMode && !batchMode"
+        :data-drag-index="i"
+        :draggable="!touchUI && !batchMode"
         @dragstart="onDragStart(i)"
         @dragover.prevent="onDragOver(i)"
         @drop.prevent="onDrop(i)"
         @dragend="dragIndex = null; overIndex = null"
+        @touchstart="onLpStart($event, i)"
+        @touchmove="onLpMove"
+        @touchend="onLpEnd"
+        @touchcancel="onLpEnd"
         @click="onCardClick(rule)"
       >
         <label v-if="batchMode" class="rule-check" @click.stop>
@@ -703,20 +883,7 @@ onMounted(() => {
             @change="toggleSelect(rule.id)"
           />
         </label>
-        <div v-if="sortMode && !batchMode" class="sort-btns" @click.stop>
-          <button class="sort-btn" :disabled="i === 0" :title="t('rules.moveUp')" @click="moveRule(i, -1)">
-            <el-icon :size="13"><ArrowUp /></el-icon>
-          </button>
-          <button
-            class="sort-btn"
-            :disabled="i === rules.length - 1"
-            :title="t('rules.moveDown')"
-            @click="moveRule(i, 1)"
-          >
-            <el-icon :size="13"><ArrowDown /></el-icon>
-          </button>
-        </div>
-        <div v-else-if="!touchUI && !batchMode" class="drag-handle" :title="t('rules.dragHint')" aria-hidden="true">⠿</div>
+        <div v-if="!touchUI && !batchMode" class="drag-handle" :title="t('rules.dragHint')" aria-hidden="true">⠿</div>
 
         <div class="rule-main">
           <div class="rule-name-row">
@@ -724,6 +891,11 @@ onMounted(() => {
             <span class="pill" :class="actionClass(rule.action)">{{ actionLabel(rule.action) }}</span>
             <span class="pill">{{ rule.enabled ? t('rules.enabled') : t('rules.disabled') }}</span>
             <span v-if="rule.condition" class="pill pill--mono" :title="rule.condition">{{ t('condition.title') }}</span>
+            <!-- F10.19 统计列：匹配 / 执行双口径 -->
+            <span v-if="(rule.matchCount ?? 0) > 0 || (rule.execCount ?? 0) > 0" class="pill pill--mono rule-stat"
+              :title="t('rules.statHint', { m: rule.matchCount ?? 0, e: rule.execCount ?? 0 })">
+              {{ t('rules.statShort', { m: rule.matchCount ?? 0, e: rule.execCount ?? 0 }) }}
+            </span>
           </div>
           <div class="rule-meta">
             <span class="mono rule-path">{{ rule.matchMethod || '*' }} /{{ rule.matchPath }}</span>
@@ -734,9 +906,6 @@ onMounted(() => {
         <div v-if="!batchMode" class="rule-side" @click.stop>
           <el-switch v-model="rule.enabled" @change="toggle(rule)" />
           <button class="btn btn--sm" @click="openEdit(rule)">{{ t('common.edit') }}</button>
-          <button v-if="touchUI && !sortMode" class="btn btn--sm" @click="sortMode = true">
-            {{ t('rules.sortMode') }}
-          </button>
         </div>
       </article>
     </div>
@@ -910,6 +1079,37 @@ onMounted(() => {
             <!-- block：固定 403，无额外字段 -->
             <p v-else-if="isBlock" class="hint block-hint">{{ t('rules.blockHint') }}</p>
 
+            <!-- F10.17：透传（inherit=站点上游 / url=指定上游 + 路径处理） -->
+            <template v-else-if="isPassthrough">
+              <div class="field">
+                <div class="label">{{ t('rules.passthroughMode') }}</div>
+                <el-radio-group v-model="form.passthroughMode">
+                  <el-radio value="inherit">{{ t('rules.ptInherit') }}</el-radio>
+                  <el-radio value="url">{{ t('rules.ptUrl') }}</el-radio>
+                </el-radio-group>
+                <div class="hint">{{ form.passthroughMode === 'url' ? t('rules.ptUrlHint') : t('rules.ptInheritHint') }}</div>
+              </div>
+              <div v-if="form.passthroughMode === 'url'" class="field">
+                <div class="label">{{ t('rules.ptUrlLabel') }}</div>
+                <el-input v-model="form.passthroughUrl" :placeholder="t('rules.ptUrlPh')" />
+                <div class="hint">{{ t('rules.ptUrlSecHint') }}</div>
+              </div>
+              <div v-if="form.passthroughMode === 'url'" class="field">
+                <div class="label">{{ t('rules.ptPathMode') }}</div>
+                <el-select v-model="form.passthroughPathMode">
+                  <el-option :label="t('rules.ptPathInherit')" value="inherit" />
+                  <el-option :label="t('rules.ptPathPrefixOpt')" value="prefix" />
+                  <el-option :label="t('rules.ptPathCustom')" value="custom" />
+                  <el-option :label="t('rules.ptPathFixed')" value="fixed" />
+                </el-select>
+                <div class="hint">{{ t('rules.ptPathHint') }}</div>
+              </div>
+              <div v-if="form.passthroughMode === 'url' && form.passthroughPathMode === 'prefix'" class="field">
+                <div class="label">{{ t('rules.ptPathPrefix') }}</div>
+                <el-input v-model="form.passthroughPathPrefix" placeholder="api/v2" />
+              </div>
+            </template>
+
             <!-- 任意动作通用：覆盖响应码 -->
             <div class="field">
               <div class="label">{{ t('rules.overrideStatus') }}</div>
@@ -1070,6 +1270,13 @@ onMounted(() => {
         </div>
       </template>
     </el-dialog>
+    </template>
+
+    <!-- ============ Tab 2：规则组（原 /rule-groups 独立页下沉，旧路径 redirect） ============ -->
+    <RuleGroupsView v-else-if="pageTab === 'groups'" />
+
+    <!-- ============ Tab 3：WAF 访问控制（F10.20/F10.21） ============ -->
+    <WafAccessTab v-else />
   </div>
 </template>
 
@@ -1190,11 +1397,14 @@ onMounted(() => {
 .rule-card:hover {
   border-color: var(--hover-line);
 }
-.rule-card.sorting {
-  cursor: default;
-}
 .rule-card.dragging {
   opacity: 0.45;
+}
+/* 长按武装态：卡片微微抬起，提示用户已进入拖拽 */
+.rule-card.lp-armed {
+  opacity: 0.75;
+  transform: scale(1.015);
+  box-shadow: 0 10px 26px -12px rgba(16, 24, 40, 0.4);
 }
 .rule-card.drag-over {
   border-color: var(--accent);
@@ -1207,26 +1417,6 @@ onMounted(() => {
   cursor: grab;
   user-select: none;
   padding: 0 2px;
-}
-.sort-btns {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.sort-btn {
-  width: 24px;
-  height: 22px;
-  display: grid;
-  place-items: center;
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  background: var(--surface);
-  color: var(--ink-2);
-  cursor: pointer;
-}
-.sort-btn:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
 }
 .rule-main {
   flex: 1;
@@ -1328,6 +1518,45 @@ onMounted(() => {
 }
 .hint--ok {
   color: var(--ok);
+}
+.rule-stat {
+  font-variant-numeric: tabular-nums;
+}
+.dry-run {
+  margin-bottom: 14px;
+}
+.dry-run .form {
+  padding-top: 4px;
+}
+.dry-run-result {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dry-samples {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.dry-sample {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--ink-2);
+  min-width: 0;
+}
+.dry-path {
+  flex: 1;
+  min-width: 0;
+}
+.row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 .form {
   display: flex;
