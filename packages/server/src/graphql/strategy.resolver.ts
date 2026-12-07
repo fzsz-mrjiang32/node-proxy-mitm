@@ -2,6 +2,8 @@ import { Args, Field, ID, InputType, Int, Mutation, ObjectType, Query, Resolver 
 import { UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { StrategyService, type StrategyIssue } from '../strategy/strategy.service';
+import { AppConfigService } from '../config/app-config.service';
+import { lookupStrategyOwner } from '../strategy/strategy-lookup';
 
 /** 校验问题（编辑器右侧"问题"面板） */
 @ObjectType('StrategyIssue')
@@ -65,8 +67,26 @@ export class StrategyDiffResultModel {
 
 @ObjectType('StrategyCatalog')
 export class StrategyCatalogModel {
-  /** 字段目录 + 组件码表，整体 JSON（前端按需渲染，避免几十个 ObjectType） */
+  /** 字段目录 + 三块专用编辑器码表，整体 JSON（前端按需渲染，避免几十个 ObjectType） */
   @Field() json!: string;
+}
+
+/** 反查命中的身份（token 已丢弃，accountKey 才是主键） */
+@ObjectType('StrategyIdentity')
+export class StrategyIdentityModel {
+  @Field() accountKey!: string;
+  @Field(() => String, { nullable: true }) displayName?: string | null;
+  @Field(() => String, { nullable: true }) name?: string | null;
+  @Field(() => String, { nullable: true }) organName?: string | null;
+}
+
+@ObjectType('StrategyLookupResult')
+export class StrategyLookupResultModel {
+  @Field() ok!: boolean;
+  @Field(() => String, { nullable: true }) message?: string | null;
+  @Field(() => [StrategyIdentityModel]) identities!: StrategyIdentityModel[];
+  @Field() deviceId!: string;
+  @Field() cached!: boolean;
 }
 
 @InputType()
@@ -86,6 +106,13 @@ export class UpdateStrategyTemplateInput {
   @Field(() => String, { nullable: true }) note?: string | null;
 }
 
+@InputType()
+export class StrategyLookupInput {
+  /** 16 位设备号，或用户粘贴的一段文本 */
+  @Field(() => String, { nullable: true }) raw?: string | null;
+  @Field(() => String, { nullable: true }) deviceId?: string | null;
+}
+
 function toIssueModel(i: StrategyIssue): StrategyIssueModel {
   return { level: i.level, path: i.path, message: i.message };
 }
@@ -100,11 +127,46 @@ function toIssueModel(i: StrategyIssue): StrategyIssueModel {
 @Resolver()
 @UseGuards(JwtAuthGuard)
 export class StrategyResolver {
-  constructor(private readonly strategy: StrategyService) {}
+  constructor(
+    private readonly strategy: StrategyService,
+    private readonly config: AppConfigService,
+  ) {}
 
   @Query(() => StrategyCatalogModel)
   strategyCatalog(): StrategyCatalogModel {
     return { json: JSON.stringify(this.strategy.catalog()) };
+  }
+
+  /**
+   * 反查设备归属（F12.3）：输入 16 位设备号，输出 uid/displayName/organName。
+   * 端点只从服务端配置取，不接受前端传入（避免把 GraphQL 变成 SSRF 代理）。
+   */
+  @Query(() => StrategyLookupResultModel)
+  async lookupStrategyOwner(
+    @Args('input', { nullable: true }) input?: StrategyLookupInput,
+  ): Promise<StrategyLookupResultModel> {
+    const cfg = await this.config.get();
+    if (!cfg.deviceLookupEnabled) {
+      return {
+        ok: false,
+        message: '设备反查未启用：请先在「设置 → 安全」开启 deviceLookupEnabled。',
+        identities: [],
+        deviceId: '',
+        cached: false,
+      };
+    }
+    const r = await lookupStrategyOwner({
+      raw: input?.raw,
+      deviceId: input?.deviceId,
+      endpoint: cfg.deviceLookupUrl || undefined,
+    });
+    return {
+      ok: r.ok,
+      message: r.message,
+      identities: r.identities,
+      deviceId: r.deviceId,
+      cached: r.cached,
+    };
   }
 
   @Query(() => StrategyParseResultModel)

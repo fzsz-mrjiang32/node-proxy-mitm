@@ -15,6 +15,10 @@
  *   3. softwareTime 既可能是对象，也可能是单元素数组。
  */
 
+import { DEVICE_INTERFACE_COUNT } from './device-interface';
+import { PREFERENCE_FIELD_COUNT } from './preference-schema';
+import { COMPONENT_MODE_LABELS } from './component-switch';
+
 /** 字段类型（只用于校验/表单渲染，不影响序列化） */
 export type FieldType = 'string' | 'int' | 'long' | 'bool' | 'string[]' | 'object' | 'object[]';
 
@@ -104,7 +108,16 @@ const STRATEGY_SOFTWARE_RULE: FieldDef = {
     { key: 'bluetoothWhiteList', label: '蓝牙白名单', type: 'string', fallback: '' },
     { key: 'whiteWifiMacList', label: 'WiFi MAC 白名单', type: 'string', fallback: '' },
     { key: 'systemBrowserUrlWhiteList', label: '系统浏览器 URL 白名单', type: 'string', fallback: '' },
-    { key: 'preferenceCustom', label: '偏好自定义', type: 'string', fallback: '' },
+    {
+      key: 'preferenceCustom',
+      label: '偏好自定义（总配置）',
+      type: 'string',
+      fallback: '',
+      // 这是整包设备管控配置的 JSON 文本，客户端 makePreference 解析成 PreferenceSettings。
+      // 208 个字段（109 布尔 / 49 字符串 / 21 数值 / 6 列表 / 3 Map / 20 嵌套对象），
+      // 分组表单见 preference-schema.ts；这里保留原始字符串类型，序列化不做任何改写。
+      hint: `JSON 文本，${PREFERENCE_FIELD_COUNT} 个字段。表单见 preference-schema.ts，字段名错一个就不生效且不报错。`,
+    },
     { key: 'networkMode', label: '网络模式', type: 'int', fallback: 1, hint: '客户端 Integer，缺省会拿到 null' },
   ],
 };
@@ -167,12 +180,25 @@ const STRATEGY_COMPONENTS: FieldDef = {
   key: 'strategyComponents',
   label: '组件开关',
   type: 'object[]',
-  hint: '微信/QQ/钉钉的二级功能开关；客户端按 disabledComs 处理，state=1 为禁用',
+  hint: '微信/QQ/钉钉的二级功能开关；state 三态：0=恢复 1=整包禁用 2=精确禁用（见 component-switch.ts）',
   fields: [
     { key: 'StrategyComponentId', label: '组件 ID', type: 'int', fallback: 0, aliases: ['strategyComponentId'] },
     { key: 'appName', label: '应用', type: 'string', fallback: '', options: ['微信', 'QQ', '钉钉'] },
-    { key: 'componentCode', label: '组件码', type: 'string', fallback: '', hint: '该应用下启用的组件 id 逗号串' },
-    { key: 'state', label: '状态', type: 'string', fallback: '0', options: ['1', '0'], hint: '1=禁用，0=启用' },
+    {
+      key: 'componentCode',
+      label: '组件码',
+      type: 'string',
+      fallback: '',
+      hint: 'state=2 时生效：要禁用的组件 id 逗号串（须属于该 appName）',
+    },
+    {
+      key: 'state',
+      label: '状态',
+      type: 'string',
+      fallback: '0',
+      options: ['0', '1', '2'],
+      hint: `0=${COMPONENT_MODE_LABELS[0]}；1=${COMPONENT_MODE_LABELS[1]}；2=${COMPONENT_MODE_LABELS[2]}`,
+    },
   ],
 };
 
@@ -183,10 +209,13 @@ const STRATEGY_DEVICE_INTERFACE: FieldDef = {
   fields: [
     {
       key: 'deviceInterfaceFlagList',
-      label: '接口开关串',
+      label: '设备接口白名单',
       type: 'string',
       fallback: '',
-      hint: '客户端按位解析，改动前先抓一条线上样例比对',
+      // 语义见 device-interface.ts：这是「允许使用」的 id 清单，不是位开关。
+      // 空串 = 72 项全部禁用（客户端 updateSafeSwitchList 先把 map 全置 true=禁用，
+      // 再把清单内的置 false=可用）；缺失字段同样是全禁用。
+      hint: `允许使用的接口 id 逗号串（1000-1071 共 ${DEVICE_INTERFACE_COUNT} 项）。空 = 全部禁用。`,
     },
   ],
 };
@@ -418,8 +447,14 @@ function allTopFields(): FieldDef[] {
 export const STRATEGY_TOP_LEVEL_KEYS: string[] = allTopFields().map((f) => f.key);
 
 /**
- * 组件开关码表（ComSwitch 静态表，1001-3004）。
+ * 组件开关码表（ComSwitch.comMap，实测 23 项）。
  * appName 是客户端 `getAppIdByAppName` 认的三个中文名，改一个字就匹配不上。
+ *
+ * ⚠️ 修正记录（v0.9.8）：
+ *   - 1009 原标「购物」，实测 comMap 里是 AppBrandUI00 → 小程序（页面）；
+ *   - 1011 原标「小程序」，实测是 AppBrandLauncherUI → 小程序（入口）；
+ *   - ID_WX_SHOPPING 常量存在但未进 comMap，即"购物"没有对应组件码。
+ * 权威表在 component-switch.ts（含 Activity 数校验），此处保留向后兼容的扁平结构。
  */
 export const STRATEGY_COMPONENTS_CATALOG: StrategyComponentMeta[] = [
   { id: 1001, appId: 'com.tencent.mm', appName: '微信', label: '朋友圈' },
@@ -430,9 +465,9 @@ export const STRATEGY_COMPONENTS_CATALOG: StrategyComponentMeta[] = [
   { id: 1006, appId: 'com.tencent.mm', appName: '微信', label: '看一看' },
   { id: 1007, appId: 'com.tencent.mm', appName: '微信', label: '搜一搜' },
   { id: 1008, appId: 'com.tencent.mm', appName: '微信', label: '附近' },
-  { id: 1009, appId: 'com.tencent.mm', appName: '微信', label: '购物' },
+  { id: 1009, appId: 'com.tencent.mm', appName: '微信', label: '小程序（页面）' },
   { id: 1010, appId: 'com.tencent.mm', appName: '微信', label: '游戏' },
-  { id: 1011, appId: 'com.tencent.mm', appName: '微信', label: '小程序' },
+  { id: 1011, appId: 'com.tencent.mm', appName: '微信', label: '小程序（入口）' },
   { id: 2001, appId: 'com.tencent.mobileqq', appName: 'QQ', label: '空间好友动态' },
   { id: 2002, appId: 'com.tencent.mobileqq', appName: 'QQ', label: '近场快传' },
   { id: 2003, appId: 'com.tencent.mobileqq', appName: 'QQ', label: '直播' },

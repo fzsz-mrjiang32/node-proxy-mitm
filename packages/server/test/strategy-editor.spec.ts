@@ -44,7 +44,7 @@ const envelope = {
       { StrategyComponentId: 1001, appName: '微信', componentCode: '1001,1002', state: '1' },
       { StrategyComponentId: 2001, appName: 'QQ', componentCode: '2001', state: '0' },
     ],
-    strategyDeviceInterface: { deviceInterfaceFlagList: '1,1,0' },
+    strategyDeviceInterface: { deviceInterfaceFlagList: '1000,1001,1002' },
     orderTask: { orderTaskDetails: [] },
     repeatTimeTask: { timeTaskId: 't1', repeatDay: '1,2', repeatTimeTaskDetails: [] },
     softwareTime: { softwareTimeName: '默认', details: [] },

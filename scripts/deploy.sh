@@ -6,8 +6,8 @@
 #   curl -fsSL https://raw.githubusercontent.com/fzsz-mrjiang32/node-proxy-mitm/main/scripts/deploy.sh | bash
 #
 #   想固定版本（推荐，避免 main 变动带来意外）：
-#   curl -fsSL https://github.com/fzsz-mrjiang32/node-proxy-mitm/releases/download/v0.9.7/deploy.sh \
-#     | OTA_BASE='https://github.com/fzsz-mrjiang32/node-proxy-mitm/releases/download/v0.9.7' bash
+#   curl -fsSL https://github.com/fzsz-mrjiang32/node-proxy-mitm/releases/download/v0.9.8/deploy.sh \
+#     | OTA_BASE='https://github.com/fzsz-mrjiang32/node-proxy-mitm/releases/download/v0.9.8' bash
 #
 # 环境变量（可选）：
 #   OTA_BASE      更新源根地址（默认指向 v0.9.7 的 Release 目录）
@@ -22,7 +22,7 @@
 # =============================================================================
 set -euo pipefail
 
-OTA_BASE="${OTA_BASE:-https://github.com/fzsz-mrjiang32/node-proxy-mitm/releases/download/v0.9.7}"
+OTA_BASE="${OTA_BASE:-https://github.com/fzsz-mrjiang32/node-proxy-mitm/releases/download/v0.9.8}"
 
 # OTA 签名公钥环（ed25519 SPKI base64；与 packages/server 内嵌一致）
 #   第 1 把：v0.7.x 起的历史密钥

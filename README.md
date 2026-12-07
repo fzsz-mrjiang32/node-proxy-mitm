@@ -47,11 +47,16 @@
 - 原稿 / 草稿分离：原 JSON 永不改写，随时能"以原稿为基底重新生成"
 - 表单与 JSON 双视图：改字段同步到 JSON，改 JSON 回写表单
 - 字段目录来自 APK 逆向（15 个顶层字段、6 层嵌套），不是手抄的
-- 组件开关矩阵：微信 1001-1011、QQ 2001-2008、钉钉 3001-3004，按应用分组
+- 组件开关三态：0=恢复 / 1=整包禁用 / 2=按组件码精确禁用，按应用分组，选 2 才展开组件码
+- 设备接口白名单：72 项（1000-1071）按 21 组渲染，勾选=放行，空串=全锁（醒目警告）
+- preferenceCustom：208 字段分组表单 + 原始 JSON 双视图，未知键/类型不符行内提示
+- 设备号反查归属：走服务端 ygk 协议，命中后展示 displayName + uid，token 不落库
 - 生成时自动换 `randomNum`（不换设备不会重新应用）、补 `networkMode` 缺省、去重组件、重排桌面图标 `order`
 - 差异视图只列真正变化的字段；问题面板分 `ERR` / `WARN` 两档
 
-字段依据见 [docs/strategy-schema.md](docs/strategy-schema.md)。
+字段依据见 [docs/strategy-schema.md](docs/strategy-schema.md)；v0.9.8 的四处逆向纠正与改动清单见 [docs/strategy-v0.9.8.md](docs/strategy-v0.9.8.md)。
+
+历史策略排查（只读）：`pnpm --filter server audit:strategy`，重点找 `state=1` 却带 `componentCode` 的记录。
 
 **网关**
 

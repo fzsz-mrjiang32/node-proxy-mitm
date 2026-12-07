@@ -947,6 +947,41 @@ export interface StrategyCatalog {
   misc: StrategyFieldDef[];
   components: StrategyComponentMeta[];
   topLevelKeys: string[];
+  deviceInterface: {
+    count: number;
+    idMin: number;
+    idMax: number;
+    groups: Array<{ key: string; label: string; switches: Array<{ id: number; label: string }> }>;
+  };
+  preference: {
+    count: number;
+    groups: Array<{
+      key: string;
+      label: string;
+      fields: Array<{ key: string; label: string; type: string }>;
+    }>;
+    nestedObjects: Record<string, string[]>;
+    mapFields: readonly string[];
+    listFields: readonly string[];
+    nullableBoolFields: readonly string[];
+  };
+  componentModes: Array<{ value: string; label: string }>;
+  componentApps: Array<{ appName: string; appId: string; items: StrategyComponentMeta[] }>;
+  originalInterfaceHint: string;
+}
+
+/** 反查设备归属（v0.9.8）：token 不落前端，只保留身份展示字段 */
+export interface StrategyLookupResult {
+  ok: boolean;
+  message: string | null;
+  identities: Array<{
+    accountKey: string;
+    displayName: string | null;
+    name: string | null;
+    organName: string | null;
+  }>;
+  deviceId: string;
+  cached: boolean;
 }
 
 export interface StrategyIssue {

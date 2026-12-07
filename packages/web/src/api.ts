@@ -41,6 +41,7 @@ import type {
   StrategyCatalog,
   StrategyDiffResult,
   StrategyGenerateResult,
+  StrategyLookupResult,
   StrategyParseResult,
   StrategyTemplate,
   TrafficFilter,
@@ -1201,6 +1202,20 @@ const STRATEGY_ISSUE_FIELDS = 'level path message';
 export async function fetchStrategyCatalog(): Promise<StrategyCatalog> {
   const data = await gql<{ strategyCatalog: { json: string } }>(`{ strategyCatalog { json } }`);
   return JSON.parse(data.strategyCatalog.json) as StrategyCatalog;
+}
+
+/** 反查设备号归属（服务端复用 ygk 协议，前端只传设备号，不传端点） */
+export async function lookupStrategyOwner(deviceId: string): Promise<StrategyLookupResult> {
+  const data = await gql<{ lookupStrategyOwner: StrategyLookupResult }>(
+    `query LookupStrategyOwner($input: StrategyLookupInput) {
+      lookupStrategyOwner(input: $input) {
+        ok message deviceId cached
+        identities { accountKey displayName name organName }
+      }
+    }`,
+    { input: { deviceId } },
+  );
+  return data.lookupStrategyOwner;
 }
 
 /** 解析一段策略 JSON（完整信封 / 裸 data / 双重编码都能吃） */

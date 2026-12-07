@@ -9,6 +9,25 @@ import {
   STRATEGY_TOP_LEVEL_KEYS,
   type FieldDef,
 } from './strategy-schema';
+import {
+  DEVICE_INTERFACE_ID_MIN,
+  DEVICE_INTERFACE_ID_MAX,
+  DEVICE_INTERFACE_COUNT,
+  DEVICE_INTERFACE_GROUPS,
+  DEVICE_INTERFACE_SWITCHES,
+  isValidDeviceInterfaceId,
+  parseDeviceInterfaceFlagList,
+} from './device-interface';
+import {
+  PREFERENCE_FIELD_COUNT,
+  PREFERENCE_GROUPS,
+  PREFERENCE_LIST_FIELDS,
+  PREFERENCE_MAP_FIELDS,
+  PREFERENCE_NESTED_OBJECTS,
+  PREFERENCE_NULLABLE_BOOL_FIELDS,
+  parsePreferenceCustom,
+} from './preference-schema';
+import { COMPONENT_MODE_LABELS, componentsByApp } from './component-switch';
 
 /** 校验/生成过程中发现的一条问题 */
 export interface StrategyIssue {
@@ -114,15 +133,29 @@ function toStrArray(v: unknown, fallback: string[]): string[] {
   return fallback;
 }
 
-/** 组件 state 归一：客户端按字符串比较，"true"/"1" 都表示禁用 */
+/**
+ * 组件 state 归一：客户端是**三态**（SafeController$42.run 的 switch(mode)）。
+ *
+ *   0 → restoreAppCom(pkg)                       恢复该应用全部二级功能
+ *   1 → disableThirdCom(comp)                    整包禁用（comList 被忽略）
+ *   2 → restoreAppCom(pkg) + 按 comList 逐项禁用  精确禁用
+ *
+ * ⚠️ v0.9.7 及以前这里把所有值压成 '0'/'1'，线上一条 state=2 的策略读入再生成
+ * 会变成 '1'，语义从"精确禁用某几项"放大成"整包禁用"——静默扩大管控范围。
+ * 现在 '2' 原样保留；无法识别的值退回 '0'（与客户端 stringToInt(state, 0) 一致）。
+ */
 function normalizeComponentState(v: unknown): string {
   if (typeof v === 'string') {
     const s = v.trim().toLowerCase();
+    if (s === '2') return '2';
     if (['1', 'true', 'yes', 'on'].includes(s)) return '1';
     if (['0', 'false', 'no', 'off', ''].includes(s)) return '0';
     return v;
   }
-  if (typeof v === 'number') return v !== 0 ? '1' : '0';
+  if (typeof v === 'number') {
+    if (v === 2) return '2';
+    return v !== 0 ? '1' : '0';
+  }
   if (typeof v === 'boolean') return v ? '1' : '0';
   return '0';
 }
@@ -370,6 +403,73 @@ export function validatePolicy(policy: Record<string, unknown>): StrategyIssue[]
     });
   }
 
+  // ---- 设备接口白名单（72 项，语义见 device-interface.ts）----
+  const iface = isPlainObject(policy.strategyDeviceInterface) ? policy.strategyDeviceInterface : null;
+  if (iface) {
+    const rawFlag = iface.deviceInterfaceFlagList;
+    const text =
+      typeof rawFlag === 'string'
+        ? rawFlag.trim()
+        : rawFlag === undefined || rawFlag === null
+          ? ''
+          : String(rawFlag).trim();
+    if (!text) {
+      issues.push({
+        level: 'warn',
+        path: 'strategyDeviceInterface.deviceInterfaceFlagList',
+        message: '白名单为空 → 客户端会把 72 项设备接口全部禁用（空串=全锁，不是"不限制"）',
+      });
+    } else {
+      const parts = text.split(',').map((x) => x.trim()).filter(Boolean);
+      for (const part of parts) {
+        const n = Number.parseInt(part, 10);
+        if (!Number.isFinite(n) || !isValidDeviceInterfaceId(n)) {
+          issues.push({
+            level: 'error',
+            path: 'strategyDeviceInterface.deviceInterfaceFlagList',
+            message: `"${part}" 不是合法接口 id（有效范围 ${DEVICE_INTERFACE_ID_MIN}-${DEVICE_INTERFACE_ID_MAX}），客户端会忽略该项`,
+          });
+        }
+      }
+      const parsed = parseDeviceInterfaceFlagList(text);
+      if (parsed && parsed.size !== parts.length) {
+        issues.push({
+          level: 'warn',
+          path: 'strategyDeviceInterface.deviceInterfaceFlagList',
+          message: `存在重复 id，已按去重处理（${parts.length} → ${parsed.size}）`,
+        });
+      }
+    }
+  }
+
+  // ---- preferenceCustom（208 字段总配置）----
+  const rule = isPlainObject(policy.strategySoftwareRule) ? policy.strategySoftwareRule : null;
+  if (rule && rule.preferenceCustom !== undefined && rule.preferenceCustom !== null) {
+    const parsedPref = parsePreferenceCustom(rule.preferenceCustom);
+    if (parsedPref.error) {
+      issues.push({
+        level: 'error',
+        path: 'strategySoftwareRule.preferenceCustom',
+        message: parsedPref.error,
+      });
+    } else if (parsedPref.value) {
+      for (const k of parsedPref.unknownKeys) {
+        issues.push({
+          level: 'warn',
+          path: `strategySoftwareRule.preferenceCustom.${k}`,
+          message: `未知字段 "${k}"：不在客户端 PreferenceSettings 的 ${PREFERENCE_FIELD_COUNT} 个字段内，写下去不生效且不报错`,
+        });
+      }
+      for (const m of parsedPref.typeMismatches) {
+        issues.push({
+          level: 'error',
+          path: `strategySoftwareRule.preferenceCustom.${m.key}`,
+          message: `类型不符：客户端要 ${m.expected}，实际是 ${m.actual}`,
+        });
+      }
+    }
+  }
+
   return issues;
 }
 
@@ -432,6 +532,35 @@ export class StrategyService {
       misc: STRATEGY_MISC_FIELDS,
       components: STRATEGY_COMPONENTS_CATALOG,
       topLevelKeys: STRATEGY_TOP_LEVEL_KEYS,
+      // v0.9.8：三块专用编辑器的目录也走服务端下发，前端不复制码表。
+      // deviceInterfaceFlagList 是「允许白名单」，空串=全锁；这份目录带分组与中文名。
+      deviceInterface: {
+        count: DEVICE_INTERFACE_COUNT,
+        idMin: DEVICE_INTERFACE_ID_MIN,
+        idMax: DEVICE_INTERFACE_ID_MAX,
+        groups: DEVICE_INTERFACE_GROUPS.map((g) => ({
+          key: g.key,
+          label: g.label,
+          switches: DEVICE_INTERFACE_SWITCHES.filter((s) => s.group === g.key).map((s) => ({
+            id: s.id,
+            label: s.label,
+          })),
+        })),
+      },
+      // preferenceCustom 是 208 字段的 JSON 文本，这里给前端分组表单用。
+      preference: {
+        count: PREFERENCE_FIELD_COUNT,
+        groups: PREFERENCE_GROUPS,
+        nestedObjects: PREFERENCE_NESTED_OBJECTS,
+        mapFields: PREFERENCE_MAP_FIELDS,
+        listFields: PREFERENCE_LIST_FIELDS,
+        nullableBoolFields: PREFERENCE_NULLABLE_BOOL_FIELDS,
+      },
+      // state 三态：0=恢复 / 1=整包禁用 / 2=精确禁用。
+      componentModes: ([0, 1, 2] as const).map((mode) => ({ value: String(mode), label: COMPONENT_MODE_LABELS[mode] })),
+      componentApps: componentsByApp(),
+      // originalInterfaceList 解析成 originalSafeSwitches，推测为出厂白名单，只读展示。
+      originalInterfaceHint: 'originalInterfaceList 是厂商出厂接口白名单（originalSafeSwitches），当前版本只读展示，不提供写入。',
     };
   }
 

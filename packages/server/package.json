@@ -1,6 +1,6 @@
 {
   "name": "server",
-  "version": "0.9.7",
+  "version": "0.9.8",
   "private": true,
   "description": "阶段二：NestJS 规则引擎 + 反向代理 + GraphQL 控制台",
   "scripts": {
@@ -13,7 +13,8 @@
     "prisma:migrate": "dotenv -e ../../.env -- prisma migrate dev",
     "prisma:deploy": "prisma migrate deploy",
     "prisma:seed": "dotenv -e ../../.env -- tsx prisma/seed.ts",
-    "mitm2rules": "tsx src/tools/mitm2rules.ts"
+    "mitm2rules": "tsx src/tools/mitm2rules.ts",
+    "audit:strategy": "tsx scripts/audit-strategy-state.ts"
   },
   "prisma": {
     "schema": "prisma/schema.prisma",

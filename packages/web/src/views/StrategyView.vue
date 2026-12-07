@@ -16,10 +16,13 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { CopyDocument, Delete, Download, Plus, Refresh, Upload } from '@element-plus/icons-vue';
+import { CopyDocument, Delete, Download, Plus, Refresh, Search, Upload } from '@element-plus/icons-vue';
 import PageHeader from '../components/PageHeader.vue';
 import CodeEditor from '../components/CodeEditor.vue';
 import StrategyField from '../components/strategy/StrategyField.vue';
+import DeviceInterfacePanel from '../components/strategy/DeviceInterfacePanel.vue';
+import PreferenceCustomPanel from '../components/strategy/PreferenceCustomPanel.vue';
+import ComponentSwitchPanel from '../components/strategy/ComponentSwitchPanel.vue';
 import {
   ApiError,
   createStrategyTemplate,
@@ -27,6 +30,7 @@ import {
   fetchStrategyCatalog,
   fetchStrategyTemplates,
   generateStrategy,
+  lookupStrategyOwner,
   parseStrategy,
   strategyFromTraffic,
   updateStrategyTemplate,
@@ -34,8 +38,9 @@ import {
 import { t } from '../i18n';
 import type {
   StrategyCatalog,
-  StrategyComponentMeta,
+  StrategyFieldDef,
   StrategyIssue,
+  StrategyLookupResult,
   StrategyParseResult,
   StrategyTemplate,
 } from '../types';
@@ -63,23 +68,55 @@ const generated = ref('');
 const issues = ref<StrategyIssue[]>([]);
 const changedPaths = ref<string[]>([]);
 const notes = ref<string[]>([]);
-const tab = ref<'form' | 'components' | 'json' | 'diff'>('form');
+const tab = ref<'form' | 'components' | 'interfaces' | 'preference' | 'json' | 'diff'>('form');
 /** JSON 视图正在输入时，别让 draft 的 watch 把光标顶回去 */
 const editingJson = ref(false);
 
-const appGroups = computed(() => {
-  const groups = new Map<string, StrategyComponentMeta[]>();
-  for (const c of catalog.value?.components ?? []) {
-    const list = groups.get(c.appName) ?? [];
-    list.push(c);
-    groups.set(c.appName, list);
-  }
-  return [...groups.entries()].map(([appName, items]) => ({ appName, items }));
+// ---------- v0.9.8：三块专用编辑器 ----------
+const deviceInterfaceText = computed<string>({
+  get: () => {
+    const rule = draft.strategyDeviceInterface;
+    return rule && typeof rule === 'object' ? String((rule as Record<string, unknown>).deviceInterfaceFlagList ?? '') : '';
+  },
+  set: (v) => {
+    const rule = (draft.strategyDeviceInterface ?? {}) as Record<string, unknown>;
+    rule.deviceInterfaceFlagList = v;
+    draft.strategyDeviceInterface = rule;
+  },
 });
 
-const componentEntries = computed<Record<string, unknown>[]>(() =>
-  Array.isArray(draft.strategyComponents) ? (draft.strategyComponents as Record<string, unknown>[]) : [],
-);
+const preferenceText = computed<string>({
+  get: () => {
+    const rule = draft.strategySoftwareRule;
+    return rule && typeof rule === 'object' ? String((rule as Record<string, unknown>).preferenceCustom ?? '') : '';
+  },
+  set: (v) => {
+    const rule = (draft.strategySoftwareRule ?? {}) as Record<string, unknown>;
+    rule.preferenceCustom = v;
+    draft.strategySoftwareRule = rule;
+  },
+});
+
+const componentEntries = computed<Record<string, unknown>[]>({
+  get: () =>
+    Array.isArray(draft.strategyComponents) ? (draft.strategyComponents as Record<string, unknown>[]) : [],
+  set: (v) => {
+    draft.strategyComponents = v;
+  },
+});
+
+// ---------- 反查归属（F12.3） ----------
+const lookupOpen = ref(false);
+const lookupDeviceId = ref('');
+const lookupBusy = ref(false);
+const lookupResult = ref<StrategyLookupResult | null>(null);
+const ownerHint = ref<StrategyLookupResult['identities'][number] | null>(null);
+
+/** 专用字段不在通用表单里重复渲染，避免同一份数据两个入口互相覆盖 */
+function visibleFormFields(groupKey: string, defs: StrategyFieldDef[]): StrategyFieldDef[] {
+  void groupKey;
+  return defs.filter((d) => d.key !== 'preferenceCustom' && d.key !== 'deviceInterfaceFlagList');
+}
 
 const errorCount = computed(() => issues.value.filter((i) => i.level === 'error').length);
 const warnCount = computed(() => issues.value.filter((i) => i.level === 'warn').length);
@@ -363,29 +400,37 @@ async function removeTemplate(row: StrategyTemplate): Promise<void> {
   }
 }
 
-// ---------- 组件开关矩阵 ----------
+// ---------- 反查归属 ----------
 
-function findComponent(id: number): Record<string, unknown> | undefined {
-  return componentEntries.value.find((c) => Number(c.StrategyComponentId) === id);
-}
-
-/** 开关状态：'1' = 禁用（客户端按 disabledComs 处理） */
-function componentState(id: number): string {
-  const hit = findComponent(id);
-  return hit ? String(hit.state ?? '0') : '0';
-}
-
-function toggleComponent(meta: StrategyComponentMeta, disabled: boolean): void {
-  if (!Array.isArray(draft.strategyComponents)) draft.strategyComponents = [];
-  const list = draft.strategyComponents as Record<string, unknown>[];
-  const idx = list.findIndex((c) => Number(c.StrategyComponentId) === meta.id);
-  if (disabled) {
-    const entry = { StrategyComponentId: meta.id, appName: meta.appName, componentCode: String(meta.id), state: '1' };
-    if (idx >= 0) list[idx] = { ...list[idx], state: '1', appName: meta.appName };
-    else list.push(entry);
+async function runLookup(): Promise<void> {
+  const did = lookupDeviceId.value.trim();
+  if (!did) {
+    ElMessage.warning(t('strategy.lookupNeedDevice'));
     return;
   }
-  if (idx >= 0) list.splice(idx, 1);
+  lookupBusy.value = true;
+  lookupResult.value = null;
+  try {
+    const r = await lookupStrategyOwner(did);
+    lookupResult.value = r;
+    if (r.ok && r.identities.length) ownerHint.value = r.identities[0];
+    if (r.ok) ElMessage.success(t('strategy.lookupOk'));
+  } catch (e) {
+    handleError(e);
+  } finally {
+    lookupBusy.value = false;
+  }
+}
+
+/** 命中后把展示名挂到策略草稿的 dependentName（客户端认的字段），不写入 uid/token */
+function attachOwner(): void {
+  const identity = ownerHint.value;
+  if (!identity) return;
+  const s = (draft.strategy ?? {}) as Record<string, unknown>;
+  s.dependentName = identity.displayName || identity.name || identity.accountKey;
+  draft.strategy = s;
+  lookupOpen.value = false;
+  ElMessage.success(t('strategy.lookupAttached'));
 }
 
 onMounted(load);
@@ -410,6 +455,10 @@ onMounted(load);
         <button class="btn" @click="newDraft">
           <el-icon :size="14"><Plus /></el-icon>
           {{ t('strategy.new') }}
+        </button>
+        <button class="btn" @click="lookupOpen = true">
+          <el-icon :size="14"><Search /></el-icon>
+          {{ t('strategy.lookupOwner') }}
         </button>
       </template>
     </PageHeader>
@@ -451,6 +500,9 @@ onMounted(load);
             <span v-if="errorCount" class="badge badge--err">{{ t('strategy.errCount', { n: errorCount }) }}</span>
             <span v-if="warnCount" class="badge badge--warn">{{ t('strategy.warnCount', { n: warnCount }) }}</span>
             <span v-if="changedPaths.length" class="badge badge--ok">{{ t('strategy.changedCount', { n: changedPaths.length }) }}</span>
+            <span v-if="ownerHint" class="badge badge--owner" :title="ownerHint.accountKey">
+              {{ ownerHint.displayName || ownerHint.name || ownerHint.accountKey }}
+            </span>
           </div>
         </div>
 
@@ -459,52 +511,56 @@ onMounted(load);
           <el-tab-pane :label="t('strategy.tabForm')" name="form">
             <div class="form-scroll">
               <template v-if="catalog">
+                <p class="form-tip">{{ t('strategy.specialTabsTip') }}</p>
                 <div v-for="group in catalog.groups" :key="group.key" class="form-group">
                   <div class="form-group-head">
                     <span class="form-group-title">{{ group.label }}</span>
                     <span class="form-group-hint">{{ group.hint }}</span>
                   </div>
-                  <StrategyField v-for="def in group.fields" :key="def.key" :def="def" :target="draft" :depth="0" />
+                  <StrategyField
+                    v-for="def in visibleFormFields(group.key, group.fields)"
+                    :key="def.key"
+                    :def="def"
+                    :target="draft"
+                    :depth="0"
+                  />
                 </div>
                 <div class="form-group">
                   <div class="form-group-head">
                     <span class="form-group-title">{{ t('strategy.miscGroup') }}</span>
                     <span class="form-group-hint">{{ t('strategy.miscHint') }}</span>
                   </div>
-                  <StrategyField v-for="def in catalog.misc" :key="def.key" :def="def" :target="draft" :depth="0" />
+                  <StrategyField
+                    v-for="def in visibleFormFields('misc', catalog.misc)"
+                    :key="def.key"
+                    :def="def"
+                    :target="draft"
+                    :depth="0"
+                  />
                 </div>
               </template>
               <div v-else class="form-loading">{{ t('common.loading') }}</div>
             </div>
           </el-tab-pane>
 
-          <!-- 组件开关矩阵 -->
+          <!-- 组件开关：三态 -->
           <el-tab-pane :label="t('strategy.tabComponents')" name="components">
             <div class="comp-scroll">
-              <p class="comp-tip">{{ t('strategy.componentsTip') }}</p>
-              <div v-for="g in appGroups" :key="g.appName" class="comp-app">
-                <div class="comp-app-head">
-                  <span class="comp-app-name">{{ g.appName }}</span>
-                  <span class="comp-app-count">
-                    {{ g.items.filter((i) => componentState(i.id) === '1').length }} / {{ g.items.length }}
-                  </span>
-                </div>
-                <div class="comp-grid">
-                  <label v-for="c in g.items" :key="c.id" class="comp-cell" :class="{ on: componentState(c.id) === '1' }">
-                    <el-switch
-                      :model-value="componentState(c.id) === '1'"
-                      size="small"
-                      @update:model-value="(v: string | number | boolean) => toggleComponent(c, Boolean(v))"
-                    />
-                    <span class="comp-label">{{ c.label }}</span>
-                    <span class="comp-id">{{ c.id }}</span>
-                  </label>
-                </div>
-              </div>
-              <div v-if="componentEntries.length" class="comp-extra">
-                <div class="comp-extra-head">{{ t('strategy.componentsRaw') }}</div>
-                <pre class="comp-extra-body">{{ JSON.stringify(componentEntries, null, 2) }}</pre>
-              </div>
+              <ComponentSwitchPanel :catalog="catalog" v-model="componentEntries" />
+            </div>
+          </el-tab-pane>
+
+          <!-- 设备接口白名单（72 项） -->
+          <el-tab-pane :label="t('strategy.tabInterfaces')" name="interfaces">
+            <div class="comp-scroll">
+              <DeviceInterfacePanel :catalog="catalog?.deviceInterface ?? null" v-model="deviceInterfaceText" />
+            </div>
+          </el-tab-pane>
+
+          <!-- preferenceCustom（208 字段） -->
+          <el-tab-pane :label="t('strategy.tabPreference')" name="preference">
+            <div class="comp-scroll">
+              <PreferenceCustomPanel :catalog="catalog?.preference ?? null" v-model="preferenceText" />
             </div>
           </el-tab-pane>
 
@@ -558,6 +614,43 @@ onMounted(load);
         </footer>
       </div>
     </div>
+
+    <!-- 反查归属（F12.3）：只输入设备号，端点由服务端配置决定 -->
+    <el-dialog v-model="lookupOpen" :title="t('strategy.lookupOwner')" width="520px">
+      <p class="lookup-tip">{{ t('strategy.lookupTip') }}</p>
+      <el-input
+        v-model="lookupDeviceId"
+        size="small"
+        :placeholder="t('strategy.lookupPlaceholder')"
+        clearable
+        @keyup.enter="runLookup"
+      />
+      <div v-if="lookupResult" class="lookup-result">
+        <el-alert
+          v-if="!lookupResult.ok"
+          type="warning"
+          :closable="false"
+          :title="lookupResult.message || t('strategy.lookupFailed')"
+        />
+        <template v-else>
+          <div v-for="u in lookupResult.identities" :key="u.accountKey" class="lookup-row">
+            <div class="lookup-name">{{ u.displayName || u.name || u.accountKey }}</div>
+            <div class="lookup-meta">
+              <span>uid: {{ u.accountKey }}</span>
+              <span v-if="u.organName">{{ u.organName }}</span>
+              <span v-if="lookupResult.cached">{{ t('strategy.lookupCached') }}</span>
+            </div>
+          </div>
+        </template>
+      </div>
+      <template #footer>
+        <el-button size="small" @click="lookupOpen = false">{{ t('common.cancel') }}</el-button>
+        <el-button size="small" type="primary" :loading="lookupBusy" @click="runLookup">
+          {{ t('strategy.lookup') }}
+        </el-button>
+        <el-button size="small" :disabled="!ownerHint" @click="attachOwner">{{ t('strategy.lookupAttach') }}</el-button>
+      </template>
+    </el-dialog>
   </section>
 </template>
 
@@ -716,6 +809,15 @@ onMounted(load);
   border-color: #c6e7d8;
   background: #f1faf6;
 }
+.badge--owner {
+  color: #1d4ed8;
+  border-color: #c7d7fe;
+  background: #eff4ff;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .editor-tabs {
   margin-top: 4px;
 }
@@ -726,6 +828,12 @@ onMounted(load);
   max-height: calc(100vh - 380px);
   overflow: auto;
   padding-right: 4px;
+}
+.form-tip {
+  font-size: 12px;
+  color: var(--text-2);
+  margin: 0 0 10px;
+  line-height: 1.6;
 }
 .form-group {
   border: 1px solid var(--line-soft);
@@ -906,6 +1014,35 @@ onMounted(load);
 }
 .issue-msg {
   color: var(--text-2);
+}
+.lookup-tip {
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.6;
+  margin: 0 0 8px;
+}
+.lookup-result {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.lookup-row {
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+.lookup-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+.lookup-meta {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--text-3);
+  margin-top: 3px;
 }
 .editor-foot {
   display: flex;

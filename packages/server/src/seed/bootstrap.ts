@@ -2,6 +2,7 @@ import type { PrismaClient } from '@prisma/client';
 import { readFileSync } from 'node:fs';
 import yaml from 'js-yaml';
 import { resolveRepoPath, tryResolveRepoPath } from '../common/paths';
+import { DEVICE_INTERFACE_ID_MAX, DEVICE_INTERFACE_ID_MIN, serializeDeviceInterfaceFlagList } from '../strategy/device-interface';
 
 interface ProtocolYaml {
   envelope: { success: { status: number; msg: string; data: unknown } };
@@ -109,16 +110,18 @@ export function buildPresetRules(): PresetRule[] {
       note: '透传后改写策略 JSON：networkMode 改为 2（全局网络连接）',
     },
     {
-      name: '全功能（flagList 1001-1099）',
+      name: '全功能（白名单 1000-1071）',
       priority: 90,
       matchMethod: 'POST',
       matchPath: 'user/user/getUserStrategy',
       action: 'rewrite',
       enabled: false,
       rewriteJsonPatch: JSON.stringify({
-        'data.strategyDeviceInterface.deviceInterfaceFlagList': Array.from({ length: 99 }, (_, i) => String(1001 + i)).join(','),
+        'data.strategyDeviceInterface.deviceInterfaceFlagList': serializeDeviceInterfaceFlagList(
+          Array.from({ length: DEVICE_INTERFACE_ID_MAX - DEVICE_INTERFACE_ID_MIN + 1 }, (_, i) => DEVICE_INTERFACE_ID_MIN + i),
+        ),
       }),
-      note: '透传后覆写 flagList 为 1001-1099 全功能',
+      note: '透传后覆写 flagList 为真实 1000-1071 共 72 项全放行',
     },
     {
       name: '蓝牙连接（追加 flag 1004）',
