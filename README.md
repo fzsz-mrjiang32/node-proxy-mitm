@@ -202,6 +202,30 @@ pnpm build && pnpm release:ota            # 产物在 dist/ota/<version>/
 
 `update.sh` 的执行顺序：下载 → 校验哈希 → 备份 → 解包到暂存目录 → 覆盖（保留 `.env` 与 `prisma/data`）→ 装依赖 → 迁移 → 重启 → 健康检查，任一步失败自动回滚。
 
+#### 下载源与镜像（v0.9.9）
+
+GitHub Release 直连在国内经常超时，而 OTA 一旦下载失败就整轮回滚，所以下载环节做了三层：
+
+| 方式 | 用法 | 说明 |
+| --- | --- | --- |
+| 交互选择 | 终端里直接 `bash deploy.sh`，或 `curl … | bash` | 列出「直连 / 各镜像 / 自定义」让你选；没有终端就跳过提问 |
+| 自动切换 | 默认开启 | 直连失败（连不上/超时/5xx）依次换镜像重试 |
+| 强制指定 | `OTA_DOWNLOAD_HOST=https://gh-proxy.com` | 跳过提问，直接用该主机；自动镜像仍作兜底 |
+| 调整镜像表 | `OTA_MIRROR='https://gh-proxy.com/,https://ghfast.top/'` | 逗号分隔；`off` 关闭自动切换 |
+| 关闭提问 | `OTA_INTERACTIVE=0` | 服务端后台 OTA 自动注入，不会卡在等输入 |
+
+```bash
+# 脚本本身走镜像（curl 拉不动 raw.githubusercontent 时）
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/fzsz-mrjiang32/node-proxy-mitm/main/scripts/deploy.sh | bash
+
+# 非交互 + 指定镜像
+curl -fsSL …/deploy.sh | OTA_DOWNLOAD_HOST=https://gh-proxy.com bash
+```
+
+镜像**不改变信任链**：manifest 用内嵌公钥环验签，`project.b64` 用已验签 manifest 里的 sha256 校验；
+镜像返回错误页（HTTP 200 的 HTML）会因 sha256 不符被拦下并自动换源。镜像地址进 `curl` 前过白名单
+（只允许 `http(s)://` + 字母数字与 `. _ ~ : / -`），不允许 shell 元字符。
+
 ## 架构
 
 ```mermaid

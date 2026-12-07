@@ -46,6 +46,8 @@ export OTA_PROJECT_SHA256='${projectSha}'
 export OTA_EXPECTED_VERSION='${version}'
 export OTA_SOURCE_URL='${sourceUrl}'
 export OTA_SHARE_CODE='${shareCode}'
+# 后台进程没有终端：关掉下载源交互，直接走「直连 → 镜像」自动切换
+export OTA_INTERACTIVE='0'
 
 bash '${updateShPath}'
 

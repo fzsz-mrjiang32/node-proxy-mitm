@@ -14,6 +14,12 @@
 #   OTA_EXPECTED_VERSION 目标版本（仅用于日志）
 #   CLOUDCTL_DIR         部署根目录（默认 /opt/cloudctl-lab）
 #
+# 下载源（v0.9.9）：
+#   OTA_MIRROR           直连失败时自动尝试的镜像前缀，逗号分隔；
+#                        默认 'https://gh-proxy.com/,https://ghfast.top/'；设为 off 关闭自动切换
+#   OTA_DOWNLOAD_HOST    强制使用的下载主机（形如 https://gh-proxy.com，会拼在原始 URL 前）
+#   OTA_INTERACTIVE      1=允许交互式提问（默认：终端且非无人值守时自动开启）
+#
 # 行为：下载 project.b64（base64 的 tar.gz）→ sha256 校验 → 【mv 原目录】→ 解压新包到新目录 →
 #       【mv 回 node_modules / .env / 数据目录】→ 依赖/构建 → 迁移 → 重启；
 #       任一步失败【mv 原目录回来】瞬时回滚（v0.9.6 快路径：不再 tar.gz 压缩整个代码树，
@@ -42,13 +48,222 @@ BASE="${OTA_SOURCE_URL%/}"
 
 log "=== OTA $(date) 目标版本=${OTA_EXPECTED_VERSION:-unknown} 部署目录=$INSTALL_DIR ==="
 
+# =============================================================================
+# 下载源选择（v0.9.9）
+#
+# 背景：GitHub Release 直连在国内经常超时，而 OTA 是一次性、不可中断的更新流程，
+# 下载失败就整轮回滚。这里提供三层：
+#   1. 自动镜像：直连失败（连不上 / 超时 / 5xx）自动换镜像重试，不改信任链——
+#      project.b64 的 sha256 来自已验签的 manifest，镜像只能让下载失败，无法让内容变假；
+#   2. 交互式选择：有终端时先把可用源列出来让人挑（或输入自定义镜像）；
+#   3. 手动指定：OTA_DOWNLOAD_HOST / OTA_MIRROR 环境变量，供无人值守脚本使用。
+# =============================================================================
+
+# 镜像前缀白名单字符：与配置侧同一套（禁止 ; & $ ` ' " \ | < > 空格 %），
+# 因为前缀会被拼进 curl 的参数与日志
+is_safe_url() { printf '%s' "$1" | grep -qE '^https?://[A-Za-z0-9._~:/-]+$'; }
+
+# 默认自动镜像（用逗号分隔；off/none/0 表示关闭）
+OTA_MIRROR="${OTA_MIRROR:-https://gh-proxy.com/,https://ghfast.top/}"
+case "$OTA_MIRROR" in
+  off|none|0|'') AUTO_MIRRORS=() ;;
+  *) IFS=',' read -r -a AUTO_MIRRORS <<< "$OTA_MIRROR" ;;
+esac
+
+# 本次会话实际使用的镜像前缀（空 = 直连）
+HOST_PREFIX=""
+if [ -n "${OTA_DOWNLOAD_HOST:-}" ]; then
+  if is_safe_url "${OTA_DOWNLOAD_HOST%/}"; then
+    HOST_PREFIX="${OTA_DOWNLOAD_HOST%/}"
+    log "按 OTA_DOWNLOAD_HOST 指定下载主机：$HOST_PREFIX"
+  else
+    log "警告：OTA_DOWNLOAD_HOST 不是合法的 http(s) 地址，忽略"
+  fi
+fi
+
+# 镜像前缀 + 原始 URL（镜像约定：前缀/完整原始URL）
+wrap_url() {
+  local prefix="$1" url="$2"
+  if [ -z "$prefix" ]; then printf '%s' "$url"; else printf '%s/%s' "$prefix" "$url"; fi
+}
+
+host_label() {
+  if [ -z "$1" ]; then printf '直连'; else printf '%s' "$(printf '%s' "$1" | sed -E 's#^https?://##; s#/+$##')"; fi
+}
+
+# 判断某个源是否可达（只探 manifest.json，HEAD 不被支持时退化为小范围 GET）
+probe_source() {
+  local prefix="$1" url code
+  url="$(wrap_url "$prefix" "$BASE/manifest.json${QS}")"
+  code="$(curl -o /dev/null -sSL --max-time 8 -w '%{http_code}' -r 0-0 "$url" 2>/dev/null || true)"
+  case "$code" in
+    2*|3*|416) return 0 ;;   # 206/200 正常；416 = 服务器不认 Range 但文件存在
+    *) return 1 ;;
+  esac
+}
+
+# 交互式选择下载源：仅当有终端、且未显式关闭时启用
+#   - 服务端 wrapper 注入 OTA_INTERACTIVE=0（日志重定向，问了也没人答）；
+#   - 手动 bash update.sh：stdin 就是终端，直接读；
+#   - curl … | bash：stdin 被脚本自身占用，改从 /dev/tty 读（用动态 fd，避免 3<&- 的坑）。
+TTY_FD=""
+open_tty() { exec {TTY_FD}<>/dev/tty 2>/dev/null; }
+
+interactive_ok() {
+  [ "${OTA_INTERACTIVE:-}" = "1" ] && return 0
+  [ "${OTA_INTERACTIVE:-}" = "0" ] && return 1
+  [ -t 0 ] && [ -t 1 ] && return 0
+  open_tty && { exec {TTY_FD}>&-; return 0; }
+  return 1
+}
+
+# 读取一行：优先 stdin，否则 /dev/tty
+read_answer() {
+  local var="$1" ans=""
+  if [ -t 0 ]; then
+    IFS= read -r ans || ans=""
+  elif open_tty; then
+    IFS= read -r ans <&"$TTY_FD" || ans=""
+    exec {TTY_FD}>&-
+  fi
+  eval "$var=\$ans"
+}
+
+# 输出提示：有 tty 时直接写终端，避免 `curl|bash` 下提示混进脚本流
+print_prompt() {
+  if [ -t 1 ]; then printf '%s' "$1"; elif open_tty; then printf '%s' "$1" >&"$TTY_FD"; exec {TTY_FD}>&-; else printf '%s' "$1" >&2; fi
+}
+
+choose_download_host() {
+  # 已由环境变量指定就不再打扰
+  [ -n "$HOST_PREFIX" ] && return 0
+  interactive_ok || return 0
+  # 非交互但显式关掉，直接走自动镜像
+  [ "${OTA_MIRROR}" = "off" ] && [ ${#AUTO_MIRRORS[@]} -eq 0 ] && return 0
+
+  local candidates=() labels=() i choice custom orig_host
+  orig_host="$(printf '%s' "$BASE" | sed -E 's#^https?://##; s#/.*##')"
+  candidates+=("")
+  labels+=("直连 GitHub（$orig_host）")
+  for m in "${AUTO_MIRRORS[@]}"; do
+    m="${m%/}"
+    is_safe_url "$m" || { log "警告：忽略非法镜像地址：$m"; continue; }
+    candidates+=("$m")
+    labels+=("镜像 $(host_label "$m")")
+  done
+  candidates+=("__custom__")
+  labels+=("手动输入镜像地址（例如 https://gh-proxy.com）")
+
+  echo
+  log "请选择下载源（GitHub 直连超时或较慢时，可换镜像加速）："
+  for i in "${!labels[@]}"; do
+    printf '  %2d) %s\n' "$((i + 1))" "${labels[$i]}"
+  done
+  printf '  %2d) 跳过选择，自动尝试（直连失败依次换镜像）\n' "$(( ${#labels[@]} + 1 ))"
+
+  local total=$(( ${#labels[@]} + 1 ))
+  for _ in $(seq 1 3); do
+    print_prompt "$(printf '请输入编号 [默认 %d]: ' "$total")"
+    read_answer choice
+    choice="${choice:-$total}"
+    if ! printf '%s' "$choice" | grep -qE '^[0-9]+$'; then
+      log "请输入数字编号"
+      continue
+    fi
+    if [ "$choice" -lt 1 ] || [ "$choice" -gt "$total" ]; then
+      log "编号超出范围（1-$total）"
+      continue
+    fi
+    if [ "$choice" = "$total" ]; then
+      log "跳过选择，使用自动切换"
+      return 0
+    fi
+    local picked="${candidates[$((choice - 1))]}"
+    if [ "$picked" = "__custom__" ]; then
+      print_prompt '请输入镜像前缀（形如 https://gh-proxy.com，留空取消）: '
+      read_answer custom
+      custom="${custom%/}"
+      if [ -z "$custom" ]; then
+        log "已取消自定义，改为自动切换"
+        return 0
+      fi
+      if ! is_safe_url "$custom"; then
+        log "地址不合法（只允许 http/https、字母数字与 . _ ~ : / -），请重新输入"
+        continue
+      fi
+      picked="$custom"
+    fi
+    if [ -n "$picked" ] && ! probe_source "$picked"; then
+      log "⚠️ $(host_label "$picked") 探测失败（8s 内无响应），仍将尝试使用"
+    fi
+    HOST_PREFIX="$picked"
+    log "已选择下载源：$(host_label "$HOST_PREFIX")"
+    return 0
+  done
+  log "多次输入无效，改用自动切换"
+  return 0
+}
+
+# 逐个候选源下载；成功即返回 0。失败返回 1（调用方决定是否致命）
+#   用法：download_file <远程相对路径> <本地目标> <最大秒数> <描述>
+download_file() {
+  local rel="$1" dst="$2" maxsec="$3" desc="${4:-$1}"
+  local prefixes=()
+  local mm
+  if [ -n "$HOST_PREFIX" ]; then
+    prefixes+=("$HOST_PREFIX")
+    # 手动指定后仍然兜底：把自动镜像排在后面，避免一个镜像挂掉就整轮失败
+    for mm in "${AUTO_MIRRORS[@]}"; do
+      mm="${mm%/}"
+      is_safe_url "$mm" || continue
+      [ "$mm" = "$HOST_PREFIX" ] && continue
+      prefixes+=("$mm")
+    done
+  else
+    prefixes+=("")
+    for mm in "${AUTO_MIRRORS[@]}"; do
+      mm="${mm%/}"
+      is_safe_url "$mm" || continue
+      prefixes+=("$mm")
+    done
+  fi
+
+  local prefix url attempt=0
+  for prefix in "${prefixes[@]}"; do
+    attempt=$((attempt + 1))
+    url="$(wrap_url "$prefix" "$BASE/$rel")$QS"
+    if [ "$attempt" -gt 1 ]; then
+      log "  换源重试：$(host_label "$prefix")"
+    fi
+    if curl -fL --retry 1 --retry-delay 1 --connect-timeout 10 --max-time "$maxsec" \
+        --speed-time 20 --speed-limit 1024 -o "$dst" "$url" 2>/dev/null; then
+      # 镜像可能返回 200 的错误页（HTML），大小/类型明显不对就当失败
+      if [ -s "$dst" ]; then
+        [ "$attempt" -gt 1 ] && log "  ✓ 已通过 $(host_label "$prefix") 下载 $desc"
+        return 0
+      fi
+      log "  ✗ $(host_label "$prefix") 返回空文件"
+    else
+      log "  ✗ $(host_label "$prefix") 下载失败（$(basename "$rel")）"
+    fi
+  done
+  return 1
+}
+
+choose_download_host
+
 # ---- 0. 前置检查 ----
 # 兼容路径：v0.7.5 及更早的客户端 wrapper 不带 OTA_PROJECT_SHA256。
 # 此时回退为「自行拉取 manifest.json 并取其 sha」——完整性与防损坏仍有，
 # 但真实性依赖 v0.7.5 侧本身没有验签（与升级前安全水平一致）。升级到 v0.7.6 后走完整信任链。
 if [ -z "${OTA_PROJECT_SHA256:-}" ]; then
   log "警告：未注入 OTA_PROJECT_SHA256（旧版客户端），回退为从 manifest.json 读取 sha256"
-  MANIFEST_JSON="$(curl -fsSL --max-time 60 "$BASE/manifest.json${QS}" 2>/dev/null || echo '')"
+  MANIFEST_JSON="$(curl -fsSL --max-time 60 "$(wrap_url "$HOST_PREFIX" "$BASE/manifest.json")${QS}" 2>/dev/null || echo '')"
+  if [ -z "$MANIFEST_JSON" ] && [ -n "$HOST_PREFIX" ]; then
+    log "警告：指定源未取到 manifest.json，回退直连/自动镜像"
+    HOST_PREFIX=""
+    MANIFEST_JSON="$(curl -fsSL --max-time 60 "$BASE/manifest.json${QS}" 2>/dev/null || echo '')"
+  fi
   OTA_PROJECT_SHA256="$(printf '%s' "$MANIFEST_JSON" | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{try{const m=JSON.parse(d);console.log(m.files&&m.files['project.b64']||'')}catch{console.log('')}})")"
   if [ -z "$OTA_PROJECT_SHA256" ]; then
     log "错误：无法从 manifest.json 获取 sha256，拒绝更新"
@@ -66,12 +281,30 @@ fi
 mkdir -p "$WORK"
 
 # ---- 1. 下载 ----
-log "下载 project.b64 …"
-curl -fsSL --max-time 300 "$BASE/project.b64${QS}" -o "$WORK/project.b64"
+log "下载 project.b64 …（源：$(host_label "$HOST_PREFIX")，失败会自动换源）"
+if ! download_file project.b64 "$WORK/project.b64" 600 project.b64; then
+  log "错误：所有下载源都失败（已试：$(host_label "$HOST_PREFIX") + 自动镜像）。"
+  log "      可指定镜像后重试：OTA_DOWNLOAD_HOST=https://gh-proxy.com bash update.sh"
+  log "      或调整镜像列表：OTA_MIRROR='https://gh-proxy.com/,https://ghfast.top/'"
+  exit 1
+fi
 
 # ---- 2. 完整性校验（防下载损坏/被替换） ----
 log "校验 sha256 …"
-echo "${OTA_PROJECT_SHA256}  $WORK/project.b64" | sha256sum -c - >/dev/null
+if ! echo "${OTA_PROJECT_SHA256}  $WORK/project.b64" | sha256sum -c - >/dev/null 2>&1; then
+  # 镜像返回错误页/旧缓存时会走到这里：换源再下一次，仍然不符才判定失败
+  log "⚠️ 下载内容 sha256 与 manifest 不一致（镜像可能返回了错误页或旧缓存），换源重试 …"
+  rm -f "$WORK/project.b64"
+  HOST_PREFIX=""
+  if ! download_file project.b64 "$WORK/project.b64" 600 project.b64; then
+    log "错误：换源后仍无法下载 project.b64"
+    exit 1
+  fi
+  echo "${OTA_PROJECT_SHA256}  $WORK/project.b64" | sha256sum -c - >/dev/null || {
+    log "错误：project.b64 的 sha256 与已验签 manifest 不一致，拒绝解包（内容可能被替换或下载损坏）"
+    exit 1
+  }
+fi
 log "sha256 校验通过"
 
 # ---- 3. 快路径：mv 原目录 → 解压新包 → mv 回依赖与数据（全程瞬时，不压缩不逐文件复制） ----
