@@ -41,6 +41,8 @@ import { DnsResolver } from './graphql/dns.resolver';
 import { IpIdentityService } from './traffic/ip-identity.service';
 import { IpMetaService } from './traffic/ip-meta.service';
 import { IpBatchResolver } from './graphql/ip-batch.resolver';
+import { StrategyResolver } from './graphql/strategy.resolver';
+import { StrategyService } from './strategy/strategy.service';
 
 import { SiteService } from './gateway/site.service';
 import { TlsService } from './gateway/tls.service';
@@ -119,6 +121,8 @@ const CONSOLE_PATH = normalizeConsolePath(process.env.CONSOLE_PATH);
     DeviceLookupService,
     // v0.9.6：deviceId → 真人反查 + 历史批量归集
     IdentityMergeService,
+    // F13：getUserStrategy 策略解析/生成/模板库
+    StrategyService,
     // IP 身份视图（聚合 + 绑定 + 封禁 + 标记/白名单）
     IpIdentityService,
     IpMetaService,
@@ -154,6 +158,8 @@ const CONSOLE_PATH = normalizeConsolePath(process.env.CONSOLE_PATH);
     // IP 身份页 / DNS 页 / IP 批量管理（F9.2）
     IpIdentityResolver,
     IpBatchResolver,
+    // F13：策略编辑器（解析 / 生成 / 差异 / 模板库）
+    StrategyResolver,
     DnsResolver,
     GatewayResolver,
   ],

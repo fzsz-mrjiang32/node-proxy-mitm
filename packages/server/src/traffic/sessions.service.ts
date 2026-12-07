@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, Logger, NotFoundException } from '@nes
 import type { Session } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { redactObject } from '../common/redact';
+import { persistableDeviceKey } from '../common/identity-sanitize';
 
 /** 最近活跃写库节流：同一设备 60 秒内只写一次 */
 const TOUCH_THROTTLE_MS = 60_000;
@@ -9,25 +10,37 @@ const TOUCH_THROTTLE_MS = 60_000;
 const TOUCH_PRUNE_AT = 5_000;
 /** accountKey 解析失败时的占位值：这类行只是"观测不足"的占位，不允许覆盖已知账号 */
 const UNKNOWN_ACCOUNT_KEY = 'unknown';
-/** 同一 deviceKey 历史上可能已被写成多行，收敛时最多看这么多候选 */
-const DEVICE_MERGE_CANDIDATES = 5;
+/** 同一身份历史上可能已被写成多行，收敛时最多看这么多候选 */
+const MERGE_CANDIDATES = 5;
 
 export interface UpsertSessionInput {
   accountKey: string;
   userName?: string | null;
   deviceKey?: string | null;
+  /** 客户端 16 位 hex 设备号（非加密，辅助线索；F13） */
+  deviceId?: string | null;
   /** 调用方必须已掩码（MASK），本服务不接触明文 token */
   token?: string | null;
   source: 'cli' | 'client';
 }
 
+/** 刷新活跃时间用的身份线索：有用户名就用用户名，其余按优先级兜底 */
+export interface TouchIdentityInput {
+  userName?: string | null;
+  accountKey?: string | null;
+  deviceKey?: string | null;
+  deviceId?: string | null;
+}
+
 /**
  * 会话表仅做"观测 / 辅助"：登录响应是唯一事实来源。
  *
- * 关键语义（按使用者要求）：
+ * 关键语义（按使用者要求，F13 收敛）：
  * - 会话只能由登录响应创建：普通业务请求只允许"刷新"已存在的会话，绝不新建；
- * - 同一 deviceKey 只有一行：重复登录原地更新（保留 id / createdAt），不追加新行；
- * - 同一 accountKey 同一时刻只有一条 active（账号单会话）；
+ * - **用户名是唯一主键**：同一 userName 只有一行，重复登录原地更新（保留 id / createdAt / banned）；
+ *   没有用户名时退回 uid（accountKey）做主键，accountKey=unknown 的行只是观测占位；
+ * - **加密 deviceKey 不落库**：写入前过 persistableDeviceKey，RSA 密文直接丢弃；
+ *   明文设备号（16 位 hex deviceId / 明文 deviceKey）只作辅助线索，用于把无名请求挂到已有会话；
  * - revoke 只改本地 active=false，绝不向厂商发起任何请求；
  * - token 一律落库为掩码 "***"，从不存明文；
  * - banned 是设备/会话的独立状态，登录流程不得清除（只有 BannedService 能解封）。
@@ -35,57 +48,65 @@ export interface UpsertSessionInput {
 @Injectable()
 export class SessionsService {
   private readonly logger = new Logger(SessionsService.name);
-  /** deviceKey -> 上次写 lastSeenAt 的时间 */
+  /** 节流 key -> 上次写 lastSeenAt 的时间 */
   private readonly touchedAt = new Map<string, number>();
 
   constructor(private readonly prisma: PrismaService) {}
 
   /**
-   * 登录成功后落一条活跃会话（顶掉同账号旧的 active）。
+   * 登录成功后落一条活跃会话（顶掉同身份旧的 active）。
    *
-   * 去重顺序：
-   * 1) 同 accountKey 的其它 active 先下线；
-   * 2) deviceKey 已存在 → 原地更新（保留 id / createdAt / banned）；
-   * 3) accountKey 已存在但没有 deviceKey（CLI 场景）→ 复用该行并补上 deviceKey；
-   * 4) 确实没有可复用的行，才新建。
+   * 去重顺序（用户名优先）：
+   * 1) 同 userName / 同 accountKey 的其它 active 先下线；
+   * 2) userName 已存在 → 原地更新（保留 id / createdAt / banned）；
+   * 3) 明文 deviceId / deviceKey 命中 → 原地更新，并把用户名补上（请求先到、登录后到的场景）；
+   * 4) accountKey 已存在且没有设备号（CLI 场景）→ 复用该行；
+   * 5) 确实没有可复用的行，才新建。
    */
   async upsertActive(input: UpsertSessionInput): Promise<Session> {
     const accountKey = normalizeAccountKey(input.accountKey);
     const userName = normalizeText(input.userName);
-    const deviceKey = normalizeText(input.deviceKey);
+    const deviceKey = persistableDeviceKey(input.deviceKey);
+    const deviceId = normalizeDeviceId(input.deviceId);
     const now = new Date();
+    // 唯一主键：用户名优先，没有用户名时退回 uid
+    const primary = userName ?? (accountKey !== UNKNOWN_ACCOUNT_KEY ? accountKey : null);
 
-    // 1) 同 accountKey 的其它会话先下线（同 deviceKey 的行留给下面原地更新）
+    // 1) 同身份（用户名 / uid）的其它会话先下线；同一设备行留给下面原地更新
+    if (userName) {
+      await this.prisma.session.updateMany({
+        where: { userName, active: true, ...(deviceKey ? { NOT: { deviceKey } } : {}) },
+        data: { active: false },
+      });
+    }
     await this.prisma.session.updateMany({
       where: { accountKey, active: true, ...(deviceKey ? { NOT: { deviceKey } } : {}) },
       data: { active: false },
     });
 
-    // 2) deviceKey 已存在 → 原地更新，绝不新增行
-    if (deviceKey) {
+    // 2) 用户名已存在 → 原地更新，绝不新增行
+    if (userName) {
       const candidates = await this.prisma.session.findMany({
-        where: { deviceKey },
+        where: { userName },
         orderBy: { lastSeenAt: 'desc' },
-        take: DEVICE_MERGE_CANDIDATES,
+        take: MERGE_CANDIDATES,
       });
-      // 历史遗留可能同设备多行：优先复用账号信息最可信、且带封禁状态的那一行
-      // （banned 只能由 BannedService 解除，丢了就再也补不回来）
       const existing =
-        candidates.find((row) => row.accountKey === accountKey && row.banned) ??
         candidates.find((row) => row.banned) ??
         candidates.find((row) => row.accountKey === accountKey) ??
         candidates[0] ??
         null;
       if (existing) {
-        // 顺手把同设备的历史重复行收敛掉，避免"一次登录两条记录"
         const stale = candidates.filter((row) => row.id !== existing.id);
         const mergedAccountKey = mergeAccountKey(existing.accountKey, accountKey);
-        if (stale.length > 0) await this.dedupeSiblings(deviceKey, stale, mergedAccountKey);
+        if (stale.length > 0) await this.dedupeSiblings(`user:${userName}`, stale, mergedAccountKey);
         const session = await this.prisma.session.update({
           where: { id: existing.id },
           data: {
             accountKey: mergedAccountKey,
-            userName: userName ?? existing.userName ?? null,
+            userName,
+            deviceKey: deviceKey ?? existing.deviceKey ?? null,
+            deviceId: deviceId ?? existing.deviceId ?? null,
             token: input.token ?? existing.token ?? null,
             source: input.source,
             active: true,
@@ -94,18 +115,54 @@ export class SessionsService {
             lastSeenAt: now,
           },
         });
+        this.logger.log(`会话更新 ${session.userName} / ${deviceId ?? deviceKey ?? '-'} (${input.source})`);
+        return session;
+      }
+    }
+
+    // 3) 明文设备号命中（历史行可能还没用户名）→ 原地更新并补用户名
+    if (deviceId || deviceKey) {
+      const candidates = await this.prisma.session.findMany({
+        where: {
+          OR: [...(deviceId ? [{ deviceId }] : []), ...(deviceKey ? [{ deviceKey }] : [])],
+        },
+        orderBy: { lastSeenAt: 'desc' },
+        take: MERGE_CANDIDATES,
+      });
+      const existing =
+        candidates.find((row) => row.banned) ??
+        candidates.find((row) => row.accountKey === accountKey) ??
+        candidates[0] ??
+        null;
+      if (existing) {
+        const stale = candidates.filter((row) => row.id !== existing.id);
+        const mergedAccountKey = mergeAccountKey(existing.accountKey, accountKey);
+        if (stale.length > 0) await this.dedupeSiblings(`device:${deviceId ?? deviceKey}`, stale, mergedAccountKey);
+        const session = await this.prisma.session.update({
+          where: { id: existing.id },
+          data: {
+            accountKey: mergedAccountKey,
+            userName: userName ?? existing.userName ?? null,
+            deviceKey: deviceKey ?? existing.deviceKey ?? null,
+            deviceId: deviceId ?? existing.deviceId ?? null,
+            token: input.token ?? existing.token ?? null,
+            source: input.source,
+            active: true,
+            banned: existing.banned,
+            lastSeenAt: now,
+          },
+        });
         this.logger.log(
-          `会话更新 ${session.accountKey} / ${deviceKey} / ${session.userName ?? '-'} (${input.source})`,
+          `会话更新 ${session.userName ?? mergedAccountKey} / ${deviceId ?? deviceKey} (${input.source})`,
         );
         return session;
       }
     }
 
-    // 3) accountKey 已存在但没有 deviceKey（CLI 场景）→ 同样复用，并把设备号补上，
-    //    否则后续 touchByDevice 找不到这一行，又会多出一条新行。
+    // 4) accountKey 已存在但没有设备号（CLI 场景）→ 复用该行
     if (accountKey !== UNKNOWN_ACCOUNT_KEY) {
       const byAccount = await this.prisma.session.findFirst({
-        where: { accountKey, deviceKey: null },
+        where: { accountKey, deviceKey: null, deviceId: null },
         orderBy: { lastSeenAt: 'desc' },
       });
       if (byAccount) {
@@ -117,20 +174,22 @@ export class SessionsService {
             source: input.source,
             active: true,
             deviceKey: deviceKey ?? null,
+            deviceId: deviceId ?? null,
             lastSeenAt: now,
           },
         });
-        this.logger.log(`会话复用 ${accountKey} / ${deviceKey ?? '-'} (${input.source})`);
+        this.logger.log(`会话复用 ${userName ?? accountKey} / ${deviceId ?? deviceKey ?? '-'} (${input.source})`);
         return session;
       }
     }
 
-    // 4) 全新会话
+    // 5) 全新会话：accountKey 保留 uid（辅助线索），没有 uid 时才用用户名占位
     const session = await this.prisma.session.create({
       data: {
-        accountKey,
+        accountKey: accountKey !== UNKNOWN_ACCOUNT_KEY ? accountKey : (primary ?? accountKey),
         userName: userName ?? null,
-        deviceKey: deviceKey ?? null,
+        deviceKey,
+        deviceId,
         token: input.token ?? null,
         source: input.source,
         active: true,
@@ -138,9 +197,7 @@ export class SessionsService {
         lastSeenAt: now,
       },
     });
-    this.logger.log(
-      `新会话 ${accountKey} / ${deviceKey ?? '-'} / ${userName ?? '-'} (${input.source})`,
-    );
+    this.logger.log(`新会话 ${userName ?? accountKey} / ${deviceId ?? deviceKey ?? '-'} (${input.source})`);
     return session;
   }
 
@@ -153,51 +210,58 @@ export class SessionsService {
   }
 
   /**
-   * 代理每次看到某 deviceKey 就刷新 lastSeenAt。
+   * 代理每次看到某身份就刷新 lastSeenAt（F13：用户名优先，设备号兜底）。
    *
    * 只更新、绝不创建：普通业务请求不是会话的来源，会话只能由代理观测到的
    * 登录响应（upsertActive）创建。否则一个只带 device-key 头的策略请求就会
    * 凭空写出一条 accountKey=unknown 的假会话。
    *
-   * 节流：同一设备 60 秒内只写一次库（SQLite 单写者，没必要每个请求都写）。
+   * 节流：同一身份 60 秒内只写一次库（SQLite 单写者，没必要每个请求都写）。
    * 用户名是"已知即补写"，用于补全早期创建时还没解析到用户名的行。
    */
+  async touchByIdentity(input: TouchIdentityInput): Promise<void> {
+    const userName = normalizeText(input.userName);
+    const accountKey = normalizeText(input.accountKey);
+    const deviceKey = persistableDeviceKey(input.deviceKey);
+    const deviceId = normalizeDeviceId(input.deviceId);
+    const ors: Array<Record<string, string>> = [];
+    if (userName) ors.push({ userName });
+    if (accountKey && accountKey !== UNKNOWN_ACCOUNT_KEY) ors.push({ accountKey });
+    if (deviceId) ors.push({ deviceId });
+    if (deviceKey) ors.push({ deviceKey });
+    if (ors.length === 0) return;
+
+    const throttleKey = userName ?? deviceId ?? deviceKey ?? accountKey ?? '';
+    const now = Date.now();
+    const last = this.touchedAt.get(throttleKey) ?? 0;
+    if (now - last < TOUCH_THROTTLE_MS) return;
+    if (this.touchedAt.size > TOUCH_PRUNE_AT) this.touchedAt.clear();
+    this.touchedAt.set(throttleKey, now);
+
+    try {
+      await this.prisma.session.updateMany({
+        where: { OR: ors },
+        data: {
+          lastSeenAt: new Date(now),
+          ...(userName ? { userName } : {}),
+          ...(deviceId ? { deviceId } : {}),
+          ...(deviceKey ? { deviceKey } : {}),
+        },
+      });
+    } catch (e) {
+      // 调用方是 fire-and-forget（void），这里必须吞掉异常，否则会变成 unhandled rejection
+      this.logger.warn(`刷新会话活跃时间失败 ${throttleKey}: ${String(e)}`);
+    }
+  }
+
+  /** 兼容旧调用：只有设备号时按设备号刷新（加密 deviceKey 会被丢弃 → 直接跳过） */
   async touchByDevice(
     deviceKey: string | null | undefined,
     userName?: string | null,
     accountKey?: string | null,
+    deviceId?: string | null,
   ): Promise<void> {
-    const key = normalizeText(deviceKey);
-    if (!key) return;
-
-    const now = Date.now();
-    const last = this.touchedAt.get(key) ?? 0;
-    if (now - last < TOUCH_THROTTLE_MS) return;
-    if (this.touchedAt.size > TOUCH_PRUNE_AT) this.touchedAt.clear();
-    this.touchedAt.set(key, now);
-
-    const name = normalizeText(userName);
-    const acct = normalizeText(accountKey);
-    try {
-      await this.prisma.session.updateMany({
-        where: { deviceKey: key },
-        data: {
-          lastSeenAt: new Date(now),
-          ...(name ? { userName: name } : {}),
-        },
-      });
-
-      // 只补占位账号（历史行把 deviceKey 当 accountKey 用），绝不覆盖已知真实账号
-      if (acct && acct !== key && acct !== UNKNOWN_ACCOUNT_KEY) {
-        await this.prisma.session.updateMany({
-          where: { deviceKey: key, OR: [{ accountKey: key }, { accountKey: UNKNOWN_ACCOUNT_KEY }] },
-          data: { accountKey: acct },
-        });
-      }
-    } catch (e) {
-      // 调用方是 fire-and-forget（void），这里必须吞掉异常，否则会变成 unhandled rejection
-      this.logger.warn(`刷新会话活跃时间失败 ${key}: ${String(e)}`);
-    }
+    return this.touchByIdentity({ deviceKey, userName, accountKey, deviceId });
   }
 
   async get(id: string): Promise<Session> {
@@ -207,7 +271,7 @@ export class SessionsService {
   }
 
   /**
-   * 收敛同一 deviceKey 下的历史重复行。
+   * 收敛同一身份（用户名 / 设备号）下的历史重复行。
    *
    * - 空占位行（accountKey=unknown 且无用户名、无 token）没有任何观测价值，
    *   直接删掉——就是"普通业务请求顺手写出来的假会话"；
@@ -215,7 +279,7 @@ export class SessionsService {
    * - 其余重复行（例如换账号登录留下的旧行）保留为历史，但置为下线，
    *   保证"同一设备同一时刻只有一条 active"。
    */
-  private async dedupeSiblings(deviceKey: string, stale: Session[], mergedAccountKey: string): Promise<void> {
+  private async dedupeSiblings(scope: string, stale: Session[], mergedAccountKey: string): Promise<void> {
     const dropIds = stale
       .filter(
         (row) =>
@@ -233,7 +297,7 @@ export class SessionsService {
       await this.prisma.session.updateMany({ where: { id: { in: keepIds } }, data: { active: false } });
     }
     this.logger.warn(
-      `设备 ${deviceKey} 存在 ${stale.length} 条历史重复会话：删除 ${dropIds.length} 条、下线 ${keepIds.length} 条`,
+      `身份 ${scope} 存在 ${stale.length} 条历史重复会话：删除 ${dropIds.length} 条、下线 ${keepIds.length} 条`,
     );
   }
 
@@ -344,6 +408,14 @@ export class SessionsService {
 function normalizeAccountKey(v: string | null | undefined): string {
   const trimmed = normalizeText(v);
   return trimmed ?? UNKNOWN_ACCOUNT_KEY;
+}
+
+/** 明文设备号归一：只接受 16 位 hex（客户端 deviceId 格式），其它一律丢弃 */
+function normalizeDeviceId(v: string | null | undefined): string | null {
+  const t = normalizeText(v);
+  if (!t) return null;
+  if (!/^[0-9a-f]{16}$/i.test(t)) return null;
+  return t.toUpperCase();
 }
 
 /** 去掉首尾空白，空串归一为 null */

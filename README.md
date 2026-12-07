@@ -40,11 +40,25 @@
 - 一键生成规则、复制 cURL、重放请求、查看同路径历史
 - 按路径 / 用户 / 设备 / 站点 / 状态码 / 类型筛选，SSE 实时推送
 
+**策略编辑器**
+
+把客户端 `getUserStrategy` 下发的那份 JSON 变成可读可改可回溯的东西：
+
+- 原稿 / 草稿分离：原 JSON 永不改写，随时能"以原稿为基底重新生成"
+- 表单与 JSON 双视图：改字段同步到 JSON，改 JSON 回写表单
+- 字段目录来自 APK 逆向（15 个顶层字段、6 层嵌套），不是手抄的
+- 组件开关矩阵：微信 1001-1011、QQ 2001-2008、钉钉 3001-3004，按应用分组
+- 生成时自动换 `randomNum`（不换设备不会重新应用）、补 `networkMode` 缺省、去重组件、重排桌面图标 `order`
+- 差异视图只列真正变化的字段；问题面板分 `ERR` / `WARN` 两档
+
+字段依据见 [docs/strategy-schema.md](docs/strategy-schema.md)。
+
 **网关**
 
 - 多站点：按 `Host` 与端口分发，每站点可绑定独立上游、身份模块与证书
 - 证书：自签（首次启动自动生成）、ACME HTTP-01 自动签发与续期、Cloudflare DNS-01
 - IP 身份聚合、设备与会话追踪、IP / 设备封禁
+- 身份口径：**用户名是唯一主键**，`uid` 与 16 位 hex 设备号作辅助线索，加密 `deviceKey`（RSA 密文）一律不落库
 
 **安全**
 
@@ -161,6 +175,27 @@ WantedBy=multi-user.target
 备份就是复制一个文件：`packages/server/prisma/data/cloudctl.db`。
 
 > **不要把明文端口长期暴露到公网**。中间层需要明文 HTTP 才能让客户端跳过证书校验，因此 8080 应只对内网或 VPN 开放；确需公网访问时至少保留控制台密码并限制来源 IP。
+
+### 发布签名 OTA
+
+```bash
+pnpm build && pnpm release:ota            # 产物在 dist/ota/<version>/
+```
+
+产物三件套：`project.b64`（源码 + dist 的 tar.gz base64）、`update.sh`、`manifest.json`（ed25519 签名）。
+放到更新源根目录即可，**注意脚本要另存一份名为 `update-script`**（运行端拉的是这个路径，WAF 对 `.sh` 后缀不友好）：
+
+```
+<更新源>/
+  manifest.json
+  update-script     # = update.sh
+  project.b64
+```
+
+私钥默认取 `~/.cloudctl/ota-sign-key.pem`，不存在会自动生成（生成后会提示把公钥配到实例的 `OTA_SIGN_PUBKEY`）。
+`OTA_SIGN_PUBKEY` 支持逗号分隔多把公钥，换密钥期间新旧都能验签。
+
+`update.sh` 的执行顺序：下载 → 校验哈希 → 备份 → 解包到暂存目录 → 覆盖（保留 `.env` 与 `prisma/data`）→ 装依赖 → 迁移 → 重启 → 健康检查，任一步失败自动回滚。
 
 ## 架构
 

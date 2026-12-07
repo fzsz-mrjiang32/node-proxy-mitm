@@ -198,6 +198,13 @@ input CreateRuleInput {
   userGroupScope: String
 }
 
+input CreateStrategyTemplateInput {
+  name: String!
+  note: String
+  raw: String!
+  source: String
+}
+
 """
 A date-time string at UTC, such as 2019-12-03T09:54:33Z, compliant with the date-time format.
 """
@@ -311,6 +318,16 @@ type HourlyBucket {
   total: Int!
 }
 
+type IdentityMergeResult {
+  accountKey: String
+  deviceId: String!
+  encryptedToken: String
+  matched: Float!
+  message: String
+  ok: Boolean!
+  userName: String
+}
+
 type IdentityModule {
   config: String!
   createdAt: DateTime!
@@ -404,6 +421,7 @@ type Mutation {
   createSelfSignedCert(altNames: String, domain: String!): Certificate!
   createSite(input: SiteInput!): Site!
   createSiteFromDomain(dnsAccountId: String, domain: String!, issueCert: Boolean, listenPort: Int, protocols: String, sourcePath: String, targetHost: String!, targetPath: String, targetPort: Int!, targetScheme: String, tlsPort: Int): Site!
+  createStrategyTemplate(input: CreateStrategyTemplateInput!): StrategyTemplate!
   createUserGroup(name: String!): UserGroup!
   createWafAccessRule(input: WafAccessRuleInput!): WafAccessRule!
   deleteCertificate(id: ID!): Boolean!
@@ -415,6 +433,7 @@ type Mutation {
   deleteRule(id: ID!): Boolean!
   deleteRuleGroup(id: ID!, mode: String): Boolean!
   deleteSite(id: ID!): Boolean!
+  deleteStrategyTemplate(id: ID!): Boolean!
   deleteUserGroup(id: ID!): Boolean!
   deleteWafAccessRule(id: String!): Boolean!
   detectPublicIp: String!
@@ -441,6 +460,7 @@ type Mutation {
   reorderRuleGroups(items: [PriorityInput!]!): Boolean!
   reorderRules(items: [PriorityInput!]!): Boolean!
   restartGateway: String!
+  retryDeviceLookup(deviceId: String!): IdentityMergeResult!
   revokeSession(id: ID!): Boolean!
   saveDnsAccount(apiToken: String, autoDns: Boolean, domain: String, id: String, name: String, publicIp: String, zoneId: String): DnsAccount!
   saveGatewayPort(input: GatewayPortInput!): [GatewayPort!]!
@@ -466,6 +486,7 @@ type Mutation {
   updateRule(input: UpdateRuleInput!): Rule!
   updateRuleGroup(id: ID!, input: RuleGroupInput!): RuleGroup!
   updateSite(id: ID!, input: SiteInput!): Site!
+  updateStrategyTemplate(input: UpdateStrategyTemplateInput!): StrategyTemplate!
   updateWafAccessRule(id: String!, input: WafAccessRuleInput!): WafAccessRule!
   uploadCertificate(altNames: String, certPem: String!, domain: String!, keyPem: String!): Certificate!
   upsertDnsRecord(accountId: String!, input: DnsRecordInput!, zoneId: String!): DnsRecord!
@@ -515,14 +536,17 @@ type Query {
   countTrafficToClear(input: ClearTrafficInput!): Int!
   crawlerPathMarks: [CrawlerPathMark!]!
   deviceIdentity(deviceId: String!): DeviceIdentity
+  diffStrategy(after: String!, before: String!): StrategyDiffResult!
   dnsAccounts: [DnsAccount!]!
   dnsRecords(accountId: String!, zoneId: String!): [DnsRecord!]!
   dnsZones(accountId: String!): [DnsZone!]!
   exportConfig(passphrase: String!): String!
   gatewayPorts: [GatewayPort!]!
+  generateStrategy(bumpRandomNum: Boolean, originalRaw: String!, overridesJson: String): StrategyGenerateResult!
   identityModules: [IdentityModule!]!
   ipIdentities(filter: IpIdentityFilterInput, keyword: String, onlyBound: Boolean, range: String, sort: IpIdentitySortInput, take: Int): [IpIdentity!]!
   localMachineIps: [String!]!
+  parseStrategy(raw: String!): StrategyParseResult!
   plugins: [Plugin!]!
   ports: [PortStatus!]!
   previewConfigImport(passphrase: String!, payload: String!): ConfigDiff!
@@ -533,6 +557,10 @@ type Query {
   sessions(limit: Int, offset: Int): SessionPage!
   sites: [Site!]!
   stats(range: Int): Stats!
+  strategyCatalog: StrategyCatalog!
+  strategyFromTraffic(trafficId: ID!): StrategyParseResult!
+  strategyTemplate(id: ID!): StrategyTemplate!
+  strategyTemplates(limit: Int, offset: Int): StrategyTemplatePage!
   traffic(filter: TrafficFilterInput): TrafficPage!
   trafficDetail(id: ID!): TrafficLog!
   trafficNear(id: ID!, radius: Int): TrafficPage!
@@ -747,6 +775,61 @@ type StepPreview {
   step: String
 }
 
+type StrategyCatalog {
+  json: String!
+}
+
+type StrategyChange {
+  afterJson: String!
+  beforeJson: String!
+  path: String!
+}
+
+type StrategyDiffResult {
+  changes: [StrategyChange!]!
+  issues: [StrategyIssue!]!
+  ok: Boolean!
+}
+
+type StrategyGenerateResult {
+  changed: [String!]!
+  issues: [StrategyIssue!]!
+  json: String!
+  notes: [String!]!
+  policyJson: String!
+}
+
+type StrategyIssue {
+  level: String!
+  message: String!
+  path: String!
+}
+
+type StrategyParseResult {
+  envelopeJson: String!
+  hadEnvelope: Boolean!
+  issues: [StrategyIssue!]!
+  ok: Boolean!
+  policyJson: String!
+}
+
+type StrategyTemplate {
+  createdAt: DateTime!
+  draftJson: String!
+  id: ID!
+  name: String!
+  note: String
+  originalJson: String!
+  source: String!
+  updatedAt: DateTime!
+}
+
+type StrategyTemplatePage {
+  hasMore: Boolean!
+  items: [StrategyTemplate!]!
+  total: Int!
+}
+
 input TrafficFilterInput {
   banned: String
   deviceId: String
@@ -781,12 +864,16 @@ type TrafficLog {
   deviceIds: String
   deviceKey: String
   durationMs: Int!
+  egressIp: String
+  egressIpGeo: String
   errorMessage: String
   errorType: String
   hitRuleIds: String
   httpVersion: String
   id: ID!
   kind: String
+  listenIp: String
+  listenPort: Int
   matchedRuleId: String
   matchedRuleName: String
   matchedRules: String
@@ -817,6 +904,7 @@ type TrafficLog {
   tokenHash: String
   ts: DateTime!
   upstreamIp: String
+  upstreamIpGeo: String
   upstreamPort: Int
   upstreamUrl: String
   userName: String
@@ -887,6 +975,13 @@ input UpdateRuleInput {
   scopeSiteIds: String
   smartContentType: Boolean
   userGroupScope: String
+}
+
+input UpdateStrategyTemplateInput {
+  draftJson: String
+  id: ID!
+  name: String
+  note: String
 }
 
 type UserGroup {

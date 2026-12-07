@@ -38,6 +38,11 @@ import type {
   RuleGroup,
   RuleGroupInput,
   StepPreview,
+  StrategyCatalog,
+  StrategyDiffResult,
+  StrategyGenerateResult,
+  StrategyParseResult,
+  StrategyTemplate,
   TrafficFilter,
   TrafficNear,
   TrafficPage,
@@ -1186,4 +1191,104 @@ export async function deleteDeviceIdentity(deviceId: string): Promise<boolean> {
     { deviceId },
   );
   return data.deleteDeviceIdentity;
+}
+
+// ---------- 策略编辑器（F13） ----------
+
+const STRATEGY_ISSUE_FIELDS = 'level path message';
+
+/** 字段目录 + 组件码表（前端按 schema 渲染表单，不硬编码字段） */
+export async function fetchStrategyCatalog(): Promise<StrategyCatalog> {
+  const data = await gql<{ strategyCatalog: { json: string } }>(`{ strategyCatalog { json } }`);
+  return JSON.parse(data.strategyCatalog.json) as StrategyCatalog;
+}
+
+/** 解析一段策略 JSON（完整信封 / 裸 data / 双重编码都能吃） */
+export async function parseStrategy(raw: string): Promise<StrategyParseResult> {
+  const data = await gql<{ parseStrategy: StrategyParseResult }>(
+    `query ParseStrategy($raw: String!) { parseStrategy(raw: $raw) { ok hadEnvelope policyJson envelopeJson issues { ${STRATEGY_ISSUE_FIELDS} } } }`,
+    { raw },
+  );
+  return data.parseStrategy;
+}
+
+/** 以原策略为基底 + 覆盖项生成新策略（自动换 randomNum） */
+export async function generateStrategy(
+  originalRaw: string,
+  overridesJson?: string,
+  bumpRandomNum?: boolean,
+): Promise<StrategyGenerateResult> {
+  const data = await gql<{ generateStrategy: StrategyGenerateResult }>(
+    `query GenerateStrategy($originalRaw: String!, $overridesJson: String, $bumpRandomNum: Boolean) {
+      generateStrategy(originalRaw: $originalRaw, overridesJson: $overridesJson, bumpRandomNum: $bumpRandomNum) {
+        json policyJson changed notes issues { ${STRATEGY_ISSUE_FIELDS} }
+      }
+    }`,
+    { originalRaw, overridesJson, bumpRandomNum },
+  );
+  return data.generateStrategy;
+}
+
+/** 两份策略 JSON 的字段级差异 */
+export async function diffStrategy(before: string, after: string): Promise<StrategyDiffResult> {
+  const data = await gql<{ diffStrategy: StrategyDiffResult }>(
+    `query DiffStrategy($before: String!, $after: String!) {
+      diffStrategy(before: $before, after: $after) { ok changes { path beforeJson afterJson } issues { ${STRATEGY_ISSUE_FIELDS} } }
+    }`,
+    { before, after },
+  );
+  return data.diffStrategy;
+}
+
+/** 从流量记录导入策略原文 */
+export async function strategyFromTraffic(trafficId: string): Promise<StrategyParseResult> {
+  const data = await gql<{ strategyFromTraffic: StrategyParseResult }>(
+    `query StrategyFromTraffic($trafficId: ID!) { strategyFromTraffic(trafficId: $trafficId) { ok hadEnvelope policyJson envelopeJson issues { ${STRATEGY_ISSUE_FIELDS} } } }`,
+    { trafficId },
+  );
+  return data.strategyFromTraffic;
+}
+
+const STRATEGY_TEMPLATE_FIELDS = 'id name source originalJson draftJson note createdAt updatedAt';
+
+export async function fetchStrategyTemplates(limit = 50, offset = 0): Promise<{ items: StrategyTemplate[]; total: number; hasMore: boolean }> {
+  const data = await gql<{ strategyTemplates: { items: StrategyTemplate[]; total: number; hasMore: boolean } }>(
+    `query StrategyTemplates($limit: Int, $offset: Int) { strategyTemplates(limit: $limit, offset: $offset) { items { ${STRATEGY_TEMPLATE_FIELDS} } total hasMore } }`,
+    { limit, offset },
+  );
+  return data.strategyTemplates;
+}
+
+export async function createStrategyTemplate(input: {
+  name: string;
+  raw: string;
+  note?: string | null;
+  source?: string;
+}): Promise<StrategyTemplate> {
+  const data = await gql<{ createStrategyTemplate: StrategyTemplate }>(
+    `mutation CreateStrategyTemplate($input: CreateStrategyTemplateInput!) { createStrategyTemplate(input: $input) { ${STRATEGY_TEMPLATE_FIELDS} } }`,
+    { input },
+  );
+  return data.createStrategyTemplate;
+}
+
+export async function updateStrategyTemplate(input: {
+  id: string;
+  name?: string | null;
+  draftJson?: string | null;
+  note?: string | null;
+}): Promise<StrategyTemplate> {
+  const data = await gql<{ updateStrategyTemplate: StrategyTemplate }>(
+    `mutation UpdateStrategyTemplate($input: UpdateStrategyTemplateInput!) { updateStrategyTemplate(input: $input) { ${STRATEGY_TEMPLATE_FIELDS} } }`,
+    { input },
+  );
+  return data.updateStrategyTemplate;
+}
+
+export async function deleteStrategyTemplate(id: string): Promise<boolean> {
+  const data = await gql<{ deleteStrategyTemplate: boolean }>(
+    `mutation DeleteStrategyTemplate($id: ID!) { deleteStrategyTemplate(id: $id) }`,
+    { id },
+  );
+  return data.deleteStrategyTemplate;
 }

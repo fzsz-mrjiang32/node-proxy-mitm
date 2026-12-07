@@ -27,6 +27,8 @@ export const router = createRouter({
 
         // 规则页：页内 Tab（规则 / 规则组 / WAF 访问控制）；规则组经 ?tab=groups 直达
         { path: 'rules', name: 'rules', component: () => import('./views/RulesView.vue') },
+        // F13：策略编辑器（?traffic=<id> 从流量页直达）
+        { path: 'strategy', name: 'strategy', component: () => import('./views/StrategyView.vue') },
         { path: 'rule-groups', redirect: '/rules?tab=groups' },
 
         // 会话页：页内 Tab（会话 / IP 身份）；IP 身份经 ?tab=ip 直达

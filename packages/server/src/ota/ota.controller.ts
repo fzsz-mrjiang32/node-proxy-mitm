@@ -160,12 +160,21 @@ export class OtaController {
       throw new HttpException({ status: 502, msg: 'ota_manifest_invalid', data: null }, 502);
     }
     if (enforce) {
-      const pubkey = process.env.OTA_SIGN_PUBKEY || DEFAULT_OTA_SIGN_PUBKEY_B64;
+      // 支持多把公钥（逗号分隔）：换签名密钥时新旧实例都能验，避免"一换密钥全体失联"
+      const pubkeys = (process.env.OTA_SIGN_PUBKEY || DEFAULT_OTA_SIGN_PUBKEY_B64)
+        .split(',')
+        .map((k) => k.trim())
+        .filter(Boolean);
       let ok = false;
-      try {
-        ok = verifyManifestSignature(manifest, pubkey);
-      } catch {
-        ok = false;
+      for (const pubkey of pubkeys) {
+        try {
+          if (verifyManifestSignature(manifest, pubkey)) {
+            ok = true;
+            break;
+          }
+        } catch {
+          /* 单把钥匙格式不对不影响其它钥匙 */
+        }
       }
       if (!ok) {
         this.logger.error(`OTA manifest 验签失败（源: ${source.baseUrl}），拒绝更新`);

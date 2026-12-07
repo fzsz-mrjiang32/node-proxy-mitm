@@ -1,0 +1,932 @@
+<script setup lang="ts">
+/**
+ * 策略编辑器（F13）。
+ *
+ * 目标：把 getUserStrategy 下发的那份 JSON 变成"可读可改可回溯"的东西。
+ *
+ * 三条数据流：
+ *   1. 原稿 sourceRaw —— 从流量抓的 / 粘贴的原始信封，永不改写（重新生成的基底）；
+ *   2. 草稿 draft —— 表单与 JSON 两个视图共用的同一份对象，改哪边都同步；
+ *   3. 产物 draftText —— 点"生成"后由服务端规范化 + 换变更戳得到，可直接复制/下载。
+ *
+ * 为什么生成要走服务端：normalizePolicy 会补 networkMode 这类客户端会空指针的缺省值、
+ * 去重组件开关、重排桌面图标 order，并且必须换 randomNum（不换设备不会重新应用策略）。
+ * 这些规则只放一份，前端不重复实现。
+ */
+import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { useRoute } from 'vue-router';
+import { ElMessage, ElMessageBox } from 'element-plus';
+import { CopyDocument, Delete, Download, Plus, Refresh, Upload } from '@element-plus/icons-vue';
+import PageHeader from '../components/PageHeader.vue';
+import CodeEditor from '../components/CodeEditor.vue';
+import StrategyField from '../components/strategy/StrategyField.vue';
+import {
+  ApiError,
+  createStrategyTemplate,
+  deleteStrategyTemplate,
+  fetchStrategyCatalog,
+  fetchStrategyTemplates,
+  generateStrategy,
+  parseStrategy,
+  strategyFromTraffic,
+  updateStrategyTemplate,
+} from '../api';
+import { t } from '../i18n';
+import type {
+  StrategyCatalog,
+  StrategyComponentMeta,
+  StrategyIssue,
+  StrategyParseResult,
+  StrategyTemplate,
+} from '../types';
+
+const route = useRoute();
+
+const catalog = ref<StrategyCatalog | null>(null);
+const templates = ref<StrategyTemplate[]>([]);
+const loading = ref(false);
+const busy = ref(false);
+
+/** 当前编辑的模板 id（null = 未保存的新草稿） */
+const activeId = ref<string | null>(null);
+const templateName = ref('');
+const templateNote = ref('');
+
+/** 原稿（信封 JSON 文本，作为生成基底） */
+const sourceRaw = ref('');
+/** 草稿对象（表单双向绑定） */
+const draft = reactive<Record<string, unknown>>({});
+/** JSON 视图文本 */
+const draftText = ref('');
+/** 最近一次生成结果 */
+const generated = ref('');
+const issues = ref<StrategyIssue[]>([]);
+const changedPaths = ref<string[]>([]);
+const notes = ref<string[]>([]);
+const tab = ref<'form' | 'components' | 'json' | 'diff'>('form');
+/** JSON 视图正在输入时，别让 draft 的 watch 把光标顶回去 */
+const editingJson = ref(false);
+
+const appGroups = computed(() => {
+  const groups = new Map<string, StrategyComponentMeta[]>();
+  for (const c of catalog.value?.components ?? []) {
+    const list = groups.get(c.appName) ?? [];
+    list.push(c);
+    groups.set(c.appName, list);
+  }
+  return [...groups.entries()].map(([appName, items]) => ({ appName, items }));
+});
+
+const componentEntries = computed<Record<string, unknown>[]>(() =>
+  Array.isArray(draft.strategyComponents) ? (draft.strategyComponents as Record<string, unknown>[]) : [],
+);
+
+const errorCount = computed(() => issues.value.filter((i) => i.level === 'error').length);
+const warnCount = computed(() => issues.value.filter((i) => i.level === 'warn').length);
+
+const strategyName = computed(() => {
+  const s = draft.strategy as Record<string, unknown> | undefined;
+  return typeof s?.strategyName === 'string' ? s.strategyName : '';
+});
+
+/** 把草稿包成客户端认的信封（status/msg/data），JSON 视图显示的就是它 */
+function envelopeText(): string {
+  return JSON.stringify({ status: 200, msg: null, data: draft }, null, 2);
+}
+
+function applyParsed(r: StrategyParseResult): void {
+  const policy = JSON.parse(r.policyJson) as Record<string, unknown>;
+  for (const key of Object.keys(draft)) delete draft[key];
+  Object.assign(draft, policy);
+  sourceRaw.value = r.envelopeJson;
+  draftText.value = r.envelopeJson;
+  generated.value = '';
+  issues.value = r.issues;
+  changedPaths.value = [];
+  notes.value = r.hadEnvelope ? [] : [t('strategy.noteNoEnvelope')];
+}
+
+function handleError(e: unknown): void {
+  const msg = e instanceof ApiError ? e.message : String(e);
+  ElMessage.error(msg);
+}
+
+async function loadTemplates(): Promise<void> {
+  try {
+    const page = await fetchStrategyTemplates(100, 0);
+    templates.value = page.items;
+  } catch (e) {
+    handleError(e);
+  }
+}
+
+async function load(): Promise<void> {
+  loading.value = true;
+  try {
+    if (!catalog.value) catalog.value = await fetchStrategyCatalog();
+    await loadTemplates();
+    const trafficId = typeof route.query.traffic === 'string' ? route.query.traffic : '';
+    if (trafficId) await importFromTraffic(trafficId);
+  } catch (e) {
+    handleError(e);
+  } finally {
+    loading.value = false;
+  }
+}
+
+/** 从流量记录导入（流量页跳过来带 ?traffic=<id>） */
+async function importFromTraffic(trafficId: string): Promise<void> {
+  busy.value = true;
+  try {
+    const r = await strategyFromTraffic(trafficId);
+    applyParsed(r);
+    activeId.value = null;
+    templateName.value = strategyName.value || t('strategy.untitled');
+    ElMessage.success(t('strategy.imported'));
+  } catch (e) {
+    handleError(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function openImport(): Promise<void> {
+  try {
+    const { value } = await ElMessageBox.prompt(t('strategy.importPrompt'), t('strategy.importTraffic'), {
+      inputPlaceholder: t('strategy.importPlaceholder'),
+      confirmButtonText: t('common.confirm'),
+      cancelButtonText: t('common.cancel'),
+    });
+    const id = String(value ?? '').trim();
+    if (id) await importFromTraffic(id);
+  } catch {
+    /* 取消 */
+  }
+}
+
+/** 粘贴一段 JSON（信封或裸 data 都行） */
+async function openPaste(): Promise<void> {
+  try {
+    const { value } = await ElMessageBox.prompt(t('strategy.pastePrompt'), t('strategy.paste'), {
+      inputType: 'textarea',
+      inputPlaceholder: '{ "status": 200, "data": { ... } }',
+      confirmButtonText: t('common.confirm'),
+      cancelButtonText: t('common.cancel'),
+    });
+    const raw = String(value ?? '').trim();
+    if (!raw) return;
+    busy.value = true;
+    const r = await parseStrategy(raw);
+    applyParsed(r);
+    activeId.value = null;
+    templateName.value = strategyName.value || t('strategy.untitled');
+    if (!r.ok) ElMessage.warning(t('strategy.parseFailed'));
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') handleError(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+function newDraft(): void {
+  activeId.value = null;
+  templateName.value = t('strategy.untitled');
+  templateNote.value = '';
+  for (const key of Object.keys(draft)) delete draft[key];
+  draft.strategy = { strategyId: '', strategyName: '', strategyType: 0 };
+  draft.strategySoftwareRule = { networkMode: 1 };
+  draft.strategySoftware = [];
+  draft.strategyComponents = [];
+  draft.randomNum = 0;
+  sourceRaw.value = envelopeText();
+  draftText.value = envelopeText();
+  generated.value = '';
+  issues.value = [];
+  changedPaths.value = [];
+  notes.value = [];
+  tab.value = 'form';
+}
+
+function openTemplate(row: StrategyTemplate): void {
+  busy.value = true;
+  try {
+    activeId.value = row.id;
+    templateName.value = row.name;
+    templateNote.value = row.note ?? '';
+    sourceRaw.value = row.originalJson;
+    const parsed = JSON.parse(row.draftJson) as { data?: Record<string, unknown> };
+    const policy = (parsed.data ?? {}) as Record<string, unknown>;
+    for (const key of Object.keys(draft)) delete draft[key];
+    Object.assign(draft, policy);
+    draftText.value = row.draftJson;
+    generated.value = '';
+    issues.value = [];
+    changedPaths.value = [];
+    notes.value = [];
+  } catch (e) {
+    handleError(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+/** 表单改动 → 同步 JSON 视图（JSON 视图正在输入时不抢） */
+watch(
+  draft,
+  () => {
+    if (editingJson.value) return;
+    draftText.value = envelopeText();
+  },
+  { deep: true },
+);
+
+/** JSON 视图改动 → 解析回草稿（失焦/停止输入 600ms 后） */
+let jsonTimer: ReturnType<typeof setTimeout> | null = null;
+function onJsonInput(text: string): void {
+  editingJson.value = true;
+  draftText.value = text;
+  if (jsonTimer) clearTimeout(jsonTimer);
+  jsonTimer = setTimeout(async () => {
+    try {
+      const parsed = JSON.parse(text) as { data?: Record<string, unknown> } & Record<string, unknown>;
+      const policy = (parsed.data ?? parsed) as Record<string, unknown>;
+      for (const key of Object.keys(draft)) delete draft[key];
+      Object.assign(draft, policy);
+      issues.value = [];
+    } catch (e) {
+      issues.value = [{ level: 'error', path: '', message: `JSON 解析失败: ${String(e instanceof Error ? e.message : e)}` }];
+    } finally {
+      editingJson.value = false;
+    }
+  }, 600);
+}
+
+/** 生成：服务端规范化 + 换 randomNum + 校验 */
+async function generate(): Promise<void> {
+  if (!sourceRaw.value.trim()) {
+    ElMessage.warning(t('strategy.needSource'));
+    return;
+  }
+  busy.value = true;
+  try {
+    const r = await generateStrategy(sourceRaw.value, JSON.stringify(draft), true);
+    generated.value = r.json;
+    draftText.value = r.json;
+    changedPaths.value = r.changed;
+    notes.value = r.notes;
+    issues.value = r.issues;
+    const policy = JSON.parse(r.policyJson) as Record<string, unknown>;
+    editingJson.value = true;
+    for (const key of Object.keys(draft)) delete draft[key];
+    Object.assign(draft, policy);
+    editingJson.value = false;
+    tab.value = 'diff';
+    ElMessage.success(t('strategy.generated', { n: r.changed.length }));
+  } catch (e) {
+    handleError(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function copyResult(): Promise<void> {
+  const text = generated.value || draftText.value;
+  try {
+    await navigator.clipboard.writeText(text);
+    ElMessage.success(t('strategy.copied'));
+  } catch {
+    ElMessage.warning(t('strategy.copyFailed'));
+  }
+}
+
+function download(): void {
+  const text = generated.value || draftText.value;
+  const name = `${strategyName.value || 'strategy'}-${Date.now()}.json`.replace(/[\\/:*?"<>|\s]+/g, '_');
+  const blob = new Blob([text], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+async function save(): Promise<void> {
+  if (!sourceRaw.value.trim()) {
+    ElMessage.warning(t('strategy.needSource'));
+    return;
+  }
+  busy.value = true;
+  try {
+    if (activeId.value) {
+      const row = await updateStrategyTemplate({
+        id: activeId.value,
+        name: templateName.value,
+        draftJson: generated.value || envelopeText(),
+        note: templateNote.value,
+      });
+      const idx = templates.value.findIndex((x) => x.id === row.id);
+      if (idx >= 0) templates.value[idx] = row;
+      ElMessage.success(t('strategy.saved'));
+    } else {
+      const row = await createStrategyTemplate({
+        name: templateName.value || t('strategy.untitled'),
+        raw: sourceRaw.value,
+        note: templateNote.value,
+        source: 'paste',
+      });
+      await updateStrategyTemplate({ id: row.id, draftJson: generated.value || envelopeText() });
+      activeId.value = row.id;
+      await loadTemplates();
+      ElMessage.success(t('strategy.saved'));
+    }
+  } catch (e) {
+    handleError(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function removeTemplate(row: StrategyTemplate): Promise<void> {
+  try {
+    await ElMessageBox.confirm(t('strategy.deleteConfirm', { name: row.name }), t('common.delete'), {
+      type: 'warning',
+      confirmButtonText: t('common.delete'),
+      cancelButtonText: t('common.cancel'),
+    });
+    await deleteStrategyTemplate(row.id);
+    if (activeId.value === row.id) newDraft();
+    await loadTemplates();
+    ElMessage.success(t('common.deleted'));
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') handleError(e);
+  }
+}
+
+// ---------- 组件开关矩阵 ----------
+
+function findComponent(id: number): Record<string, unknown> | undefined {
+  return componentEntries.value.find((c) => Number(c.StrategyComponentId) === id);
+}
+
+/** 开关状态：'1' = 禁用（客户端按 disabledComs 处理） */
+function componentState(id: number): string {
+  const hit = findComponent(id);
+  return hit ? String(hit.state ?? '0') : '0';
+}
+
+function toggleComponent(meta: StrategyComponentMeta, disabled: boolean): void {
+  if (!Array.isArray(draft.strategyComponents)) draft.strategyComponents = [];
+  const list = draft.strategyComponents as Record<string, unknown>[];
+  const idx = list.findIndex((c) => Number(c.StrategyComponentId) === meta.id);
+  if (disabled) {
+    const entry = { StrategyComponentId: meta.id, appName: meta.appName, componentCode: String(meta.id), state: '1' };
+    if (idx >= 0) list[idx] = { ...list[idx], state: '1', appName: meta.appName };
+    else list.push(entry);
+    return;
+  }
+  if (idx >= 0) list.splice(idx, 1);
+}
+
+onMounted(load);
+</script>
+
+<template>
+  <section class="strategy-page">
+    <PageHeader :title="t('strategy.title')" :subtitle="t('strategy.subtitle')">
+      <template #actions>
+        <button class="btn" :disabled="loading" @click="load">
+          <el-icon :size="14" :class="{ spin: loading }"><Refresh /></el-icon>
+          {{ t('common.refresh') }}
+        </button>
+        <button class="btn" @click="openImport">
+          <el-icon :size="14"><Download /></el-icon>
+          {{ t('strategy.importTraffic') }}
+        </button>
+        <button class="btn" @click="openPaste">
+          <el-icon :size="14"><Upload /></el-icon>
+          {{ t('strategy.paste') }}
+        </button>
+        <button class="btn" @click="newDraft">
+          <el-icon :size="14"><Plus /></el-icon>
+          {{ t('strategy.new') }}
+        </button>
+      </template>
+    </PageHeader>
+
+    <div class="strategy-layout">
+      <!-- 左：模板库 -->
+      <aside class="tpl-pane">
+        <div class="tpl-head">
+          <span class="tpl-title">{{ t('strategy.templates') }}</span>
+          <span class="tpl-count">{{ templates.length }}</span>
+        </div>
+        <div v-if="templates.length === 0" class="tpl-empty">{{ t('strategy.noTemplates') }}</div>
+        <ul class="tpl-list">
+          <li
+            v-for="row in templates"
+            :key="row.id"
+            class="tpl-item"
+            :class="{ on: row.id === activeId }"
+            @click="openTemplate(row)"
+          >
+            <div class="tpl-name">{{ row.name }}</div>
+            <div class="tpl-meta">
+              <span class="tpl-src">{{ row.source }}</span>
+              <span>{{ new Date(row.updatedAt).toLocaleString() }}</span>
+            </div>
+            <button class="tpl-del" type="button" :title="t('common.delete')" @click.stop="removeTemplate(row)">
+              <el-icon :size="13"><Delete /></el-icon>
+            </button>
+          </li>
+        </ul>
+      </aside>
+
+      <!-- 右：编辑器 -->
+      <div class="editor-pane">
+        <div class="editor-head">
+          <el-input v-model="templateName" size="small" class="name-input" :placeholder="t('strategy.namePlaceholder')" />
+          <span v-if="strategyName" class="editor-strategy">{{ strategyName }}</span>
+          <div class="editor-badges">
+            <span v-if="errorCount" class="badge badge--err">{{ t('strategy.errCount', { n: errorCount }) }}</span>
+            <span v-if="warnCount" class="badge badge--warn">{{ t('strategy.warnCount', { n: warnCount }) }}</span>
+            <span v-if="changedPaths.length" class="badge badge--ok">{{ t('strategy.changedCount', { n: changedPaths.length }) }}</span>
+          </div>
+        </div>
+
+        <el-tabs v-model="tab" class="editor-tabs">
+          <!-- 表单 -->
+          <el-tab-pane :label="t('strategy.tabForm')" name="form">
+            <div class="form-scroll">
+              <template v-if="catalog">
+                <div v-for="group in catalog.groups" :key="group.key" class="form-group">
+                  <div class="form-group-head">
+                    <span class="form-group-title">{{ group.label }}</span>
+                    <span class="form-group-hint">{{ group.hint }}</span>
+                  </div>
+                  <StrategyField v-for="def in group.fields" :key="def.key" :def="def" :target="draft" :depth="0" />
+                </div>
+                <div class="form-group">
+                  <div class="form-group-head">
+                    <span class="form-group-title">{{ t('strategy.miscGroup') }}</span>
+                    <span class="form-group-hint">{{ t('strategy.miscHint') }}</span>
+                  </div>
+                  <StrategyField v-for="def in catalog.misc" :key="def.key" :def="def" :target="draft" :depth="0" />
+                </div>
+              </template>
+              <div v-else class="form-loading">{{ t('common.loading') }}</div>
+            </div>
+          </el-tab-pane>
+
+          <!-- 组件开关矩阵 -->
+          <el-tab-pane :label="t('strategy.tabComponents')" name="components">
+            <div class="comp-scroll">
+              <p class="comp-tip">{{ t('strategy.componentsTip') }}</p>
+              <div v-for="g in appGroups" :key="g.appName" class="comp-app">
+                <div class="comp-app-head">
+                  <span class="comp-app-name">{{ g.appName }}</span>
+                  <span class="comp-app-count">
+                    {{ g.items.filter((i) => componentState(i.id) === '1').length }} / {{ g.items.length }}
+                  </span>
+                </div>
+                <div class="comp-grid">
+                  <label v-for="c in g.items" :key="c.id" class="comp-cell" :class="{ on: componentState(c.id) === '1' }">
+                    <el-switch
+                      :model-value="componentState(c.id) === '1'"
+                      size="small"
+                      @update:model-value="(v: string | number | boolean) => toggleComponent(c, Boolean(v))"
+                    />
+                    <span class="comp-label">{{ c.label }}</span>
+                    <span class="comp-id">{{ c.id }}</span>
+                  </label>
+                </div>
+              </div>
+              <div v-if="componentEntries.length" class="comp-extra">
+                <div class="comp-extra-head">{{ t('strategy.componentsRaw') }}</div>
+                <pre class="comp-extra-body">{{ JSON.stringify(componentEntries, null, 2) }}</pre>
+              </div>
+            </div>
+          </el-tab-pane>
+
+          <!-- JSON -->
+          <el-tab-pane :label="t('strategy.tabJson')" name="json">
+            <div class="json-scroll">
+              <CodeEditor
+                :model-value="draftText"
+                language="json"
+                :min-height="420"
+                :max-height="640"
+                @update:model-value="onJsonInput"
+              />
+            </div>
+          </el-tab-pane>
+
+          <!-- 差异 -->
+          <el-tab-pane :label="t('strategy.tabDiff')" name="diff">
+            <div class="diff-scroll">
+              <div v-if="notes.length" class="diff-notes">
+                <div v-for="(n, i) in notes" :key="i" class="diff-note">{{ n }}</div>
+              </div>
+              <div v-if="changedPaths.length === 0" class="diff-empty">{{ t('strategy.noChanges') }}</div>
+              <ul v-else class="diff-list">
+                <li v-for="p in changedPaths" :key="p" class="diff-row">{{ p }}</li>
+              </ul>
+            </div>
+          </el-tab-pane>
+        </el-tabs>
+
+        <!-- 问题面板 -->
+        <div v-if="issues.length" class="issue-panel">
+          <div class="issue-head">{{ t('strategy.issues', { n: issues.length }) }}</div>
+          <ul class="issue-list">
+            <li v-for="(i, idx) in issues.slice(0, 30)" :key="idx" class="issue-row" :class="`issue-row--${i.level}`">
+              <span class="issue-level">{{ i.level === 'error' ? 'ERR' : 'WARN' }}</span>
+              <span class="issue-path">{{ i.path || '-' }}</span>
+              <span class="issue-msg">{{ i.message }}</span>
+            </li>
+          </ul>
+        </div>
+
+        <footer class="editor-foot">
+          <button class="btn btn--primary" :disabled="busy" @click="generate">{{ t('strategy.generate') }}</button>
+          <button class="btn" :disabled="busy" @click="save">{{ t('strategy.saveTemplate') }}</button>
+          <button class="btn" @click="copyResult">
+            <el-icon :size="14"><CopyDocument /></el-icon>
+            {{ t('strategy.copy') }}
+          </button>
+          <button class="btn" @click="download">{{ t('strategy.download') }}</button>
+        </footer>
+      </div>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.strategy-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 0;
+}
+.strategy-layout {
+  display: grid;
+  grid-template-columns: 232px minmax(0, 1fr);
+  gap: 14px;
+  min-height: 0;
+  align-items: start;
+}
+.tpl-pane {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--card);
+  padding: 10px;
+  max-height: calc(100vh - 220px);
+  overflow: auto;
+}
+.tpl-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.tpl-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+.tpl-count {
+  font-size: 11px;
+  color: var(--text-3);
+  background: var(--hover-bg);
+  border-radius: 999px;
+  padding: 0 8px;
+}
+.tpl-empty {
+  font-size: 12px;
+  color: var(--text-3);
+  padding: 10px 4px;
+  line-height: 1.6;
+}
+.tpl-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tpl-item {
+  position: relative;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 7px 26px 7px 9px;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+.tpl-item:hover {
+  background: var(--hover-bg);
+  border-color: var(--hover-line);
+}
+.tpl-item.on {
+  background: var(--hover-bg);
+  border-color: var(--hover-line-strong);
+}
+.tpl-name {
+  font-size: 12.5px;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tpl-meta {
+  display: flex;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-3);
+  margin-top: 2px;
+}
+.tpl-src {
+  text-transform: uppercase;
+}
+.tpl-del {
+  position: absolute;
+  top: 6px;
+  right: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  padding: 2px;
+  border-radius: 6px;
+  opacity: 0;
+  transition: opacity 0.16s ease, color 0.16s ease;
+}
+.tpl-item:hover .tpl-del {
+  opacity: 1;
+}
+.tpl-del:hover {
+  color: var(--danger, #e5484d);
+}
+.editor-pane {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--card);
+  padding: 10px 14px 12px;
+  min-width: 0;
+}
+.editor-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.name-input {
+  max-width: 260px;
+}
+.editor-strategy {
+  font-size: 12px;
+  color: var(--text-2);
+  background: var(--hover-bg);
+  border-radius: 999px;
+  padding: 2px 10px;
+}
+.editor-badges {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+}
+.badge {
+  font-size: 11px;
+  border-radius: 999px;
+  padding: 2px 9px;
+  border: 1px solid var(--line);
+}
+.badge--err {
+  color: #b42318;
+  border-color: #f4c7c3;
+  background: #fdf2f1;
+}
+.badge--warn {
+  color: #b54708;
+  border-color: #f5d9b8;
+  background: #fdf7ee;
+}
+.badge--ok {
+  color: #0f7b53;
+  border-color: #c6e7d8;
+  background: #f1faf6;
+}
+.editor-tabs {
+  margin-top: 4px;
+}
+.form-scroll,
+.comp-scroll,
+.json-scroll,
+.diff-scroll {
+  max-height: calc(100vh - 380px);
+  overflow: auto;
+  padding-right: 4px;
+}
+.form-group {
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  padding: 8px 12px 10px;
+  margin-bottom: 10px;
+}
+.form-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+.form-group-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+.form-group-hint {
+  font-size: 11px;
+  color: var(--text-3);
+}
+.form-loading {
+  font-size: 12px;
+  color: var(--text-3);
+  padding: 20px;
+}
+.comp-tip {
+  font-size: 12px;
+  color: var(--text-3);
+  margin: 4px 0 10px;
+  line-height: 1.6;
+}
+.comp-app {
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  padding: 8px 12px 12px;
+  margin-bottom: 10px;
+}
+.comp-app-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.comp-app-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+.comp-app-count {
+  font-size: 11px;
+  color: var(--text-3);
+}
+.comp-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 6px;
+}
+.comp-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 6px 8px;
+  cursor: pointer;
+  font-size: 12px;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+.comp-cell:hover {
+  background: var(--hover-bg);
+  border-color: var(--hover-line);
+}
+.comp-cell.on {
+  border-color: #f0c2be;
+  background: #fdf4f3;
+}
+.comp-label {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.comp-id {
+  font-size: 10px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.comp-extra {
+  margin-top: 12px;
+}
+.comp-extra-head {
+  font-size: 12px;
+  color: var(--text-2);
+  margin-bottom: 4px;
+}
+.comp-extra-body {
+  margin: 0;
+  font-size: 11px;
+  background: var(--field);
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  padding: 8px 10px;
+  max-height: 180px;
+  overflow: auto;
+}
+.diff-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+.diff-note {
+  font-size: 12px;
+  color: #0f7b53;
+  background: #f1faf6;
+  border: 1px solid #c6e7d8;
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+.diff-empty {
+  font-size: 12px;
+  color: var(--text-3);
+  padding: 12px 2px;
+}
+.diff-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.diff-row {
+  font-size: 12px;
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  color: var(--text-2);
+  padding: 4px 8px;
+  border-bottom: 1px dashed var(--line-soft);
+}
+.issue-panel {
+  border-top: 1px solid var(--line-soft);
+  margin-top: 8px;
+  padding-top: 8px;
+}
+.issue-head {
+  font-size: 12px;
+  color: var(--text-2);
+  margin-bottom: 4px;
+}
+.issue-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 132px;
+  overflow: auto;
+}
+.issue-row {
+  display: grid;
+  grid-template-columns: 44px minmax(120px, 220px) minmax(0, 1fr);
+  gap: 8px;
+  font-size: 11.5px;
+  padding: 3px 0;
+  align-items: baseline;
+}
+.issue-level {
+  font-weight: 600;
+}
+.issue-row--error .issue-level {
+  color: #b42318;
+}
+.issue-row--warn .issue-level {
+  color: #b54708;
+}
+.issue-path {
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.issue-msg {
+  color: var(--text-2);
+}
+.editor-foot {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--line-soft);
+  margin-top: 10px;
+  padding-top: 10px;
+}
+@media (max-width: 900px) {
+  .strategy-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .tpl-pane {
+    max-height: 180px;
+  }
+  .form-scroll,
+  .comp-scroll,
+  .json-scroll,
+  .diff-scroll {
+    max-height: none;
+  }
+}
+</style>

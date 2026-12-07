@@ -383,11 +383,16 @@ model TrafficLog {
 
 model Session {
   id         String   @id @default(cuid())
+  /// 主键身份：优先 userName（F13 起用户名是唯一主键），缺失时退回 uid
   accountKey String
   /// 命中的 UserGroup.id（可选）
   userGroupId String?
+  /// 用户名（F13 唯一主键；同一用户名只允许一条会话）
   userName   String?
+  /// 加密 deviceKey 不落库（写入前由 persistableDeviceKey 过滤）；仅保留客户端明文设备号
   deviceKey  String?
+  /// 客户端 16 位 hex 设备号（非加密，辅助追踪用；F13）
+  deviceId   String?
   /// 掩码后的 token（固定 "***"），从不存明文
   token      String?
   /// client / cli
@@ -399,7 +404,29 @@ model Session {
   createdAt  DateTime @default(now())
 
   @@index([deviceKey])
+  @@index([deviceId])
+  @@index([userName])
   @@index([active, lastSeenAt])
+}
+
+/// 策略模板：getUserStrategy 响应 JSON 的编辑草稿（F13 策略编辑器）
+model StrategyTemplate {
+  id           String   @id @default(cuid())
+  /// 模板名（运维自己认的名字）
+  name         String
+  /// 来源：traffic（从流量抓取）/ paste（粘贴）/ manual
+  source       String   @default("paste")
+  /// 原始 JSON（信封完整，作为"重新生成"的基底，不随编辑变化）
+  originalJson String
+  /// 当前草稿 JSON（信封完整）
+  draftJson    String
+  /// 备注
+  note         String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([updatedAt])
+  @@index([name])
 }
 
 /// 设备黑名单：代理层命中即断连（drop），不返回任何内容

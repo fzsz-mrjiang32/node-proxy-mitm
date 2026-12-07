@@ -39,6 +39,8 @@ const navGroups: NavGroup[] = [
       { path: '/', key: 'nav.overview', icon: 'layout-dashboard', exact: true },
       { path: '/traffic', key: 'nav.traffic', icon: 'activity' },
       { path: '/rules', key: 'nav.rules', icon: 'filter' },
+      // F13：getUserStrategy 策略编辑器（原稿 → 表单/JSON 双视图 → 生成新策略）
+      { path: '/strategy', key: 'nav.strategy', icon: 'braces' },
     ],
   },
   {

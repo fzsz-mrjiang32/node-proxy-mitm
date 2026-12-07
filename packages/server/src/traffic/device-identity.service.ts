@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { persistableDeviceKey } from '../common/identity-sanitize';
 import { fromJsonText, toJsonText } from '../common/json-field';
 import { normalizeIpKey } from './ip-identity.service';
 
@@ -79,7 +80,7 @@ export class DeviceIdentityService {
         users.push({
           accountKey: user.accountKey,
           userName: user.userName ?? null,
-          deviceKey: user.deviceKey ?? null,
+          deviceKey: persistableDeviceKey(user.deviceKey),
           firstAt: now.toISOString(),
           lastAt: now.toISOString(),
         });
@@ -209,12 +210,12 @@ function mergeUsers(
   const idx = list.findIndex((u) => u.accountKey === key);
   if (idx >= 0) {
     const prev = list[idx];
-    list[idx] = { ...prev, userName: user.userName ?? prev.userName, deviceKey: user.deviceKey ?? prev.deviceKey, lastAt: now.toISOString() };
+    list[idx] = { ...prev, userName: user.userName ?? prev.userName, deviceKey: persistableDeviceKey(user.deviceKey) ?? prev.deviceKey, lastAt: now.toISOString() };
   } else {
     list.push({
       accountKey: key,
       userName: user.userName ?? null,
-      deviceKey: user.deviceKey ?? null,
+      deviceKey: persistableDeviceKey(user.deviceKey),
       firstAt: now.toISOString(),
       lastAt: now.toISOString(),
     });

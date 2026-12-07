@@ -9,6 +9,7 @@ import { lookupGeo } from '../common/ip-geo';
 import { ProtocolService } from '../protocol/protocol.service';
 import { serializeTrace, type RuleTraceEntry } from '../rules/rule-trace';
 import { DeviceIdentityService } from './device-identity.service';
+import { persistableDeviceKey, sanitizeIdentityValue } from '../common/identity-sanitize';
 
 export interface RecordInput {
   method: string;
@@ -541,9 +542,11 @@ export class TrafficService implements OnModuleInit {
           timingTtfbMs: input.timingTtfbMs ?? null,
           timingDownloadMs: input.timingDownloadMs ?? null,
           reqContentType: input.reqContentType ?? null,
-          userName: input.userName ?? null,
-          accountKey: input.accountKey ?? null,
-          deviceKey: input.deviceKey ?? null,
+          // F13：加密 deviceKey 不落库（RSA 密文既不能反查又会被误当身份展示）；
+          // 用户名是唯一主键，deviceKey 只保留客户端明文设备号作辅助线索。
+          userName: sanitizeIdentityValue(input.userName) ?? null,
+          accountKey: sanitizeIdentityValue(input.accountKey) ?? null,
+          deviceKey: persistableDeviceKey(input.deviceKey),
           tokenHash: input.tokenHash ?? null,
           deviceIds: input.deviceIds && input.deviceIds.length > 0 ? toJsonText([...input.deviceIds]) : null,
           timingInboundTlsMs: input.timingInboundTlsMs ?? null,

@@ -82,3 +82,36 @@ export function sanitizeTokenValue(value: unknown): string | null {
   if (isPureBase64Blob(v)) return null;
   return v;
 }
+
+/** 明文设备号长度上限：客户端 deviceId 是 16 位 hex，任何超过 64 的值都不该当设备号存 */
+export const PLAIN_DEVICE_KEY_MAX_LENGTH = 64;
+
+/**
+ * 落库用的 deviceKey（F13：加密 deviceKey 一律不记录）。
+ *
+ * 背景：客户端 `device_key` / `deviceKey` 参数历史上出现过 RSA 密文（1024bit，~172 字符 base64），
+ * 这种值既不能反查、又会把会话表撑爆，还会被误当用户名展示。按使用者要求：
+ * 用户名是唯一主键，加密 deviceKey 不落库，只保留客户端明文设备号做辅助线索。
+ *
+ * 判定：
+ *   - 空值 / 非字符串 → null
+ *   - 加密串（isEncryptedBlob）→ null
+ *   - 长度 > 64 → null（明文设备号 16 位 hex，留足余量）
+ *   - 其余 → 原样（trim 后）
+ */
+export function persistableDeviceKey(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const v = value.trim();
+  if (!v) return null;
+  if (isEncryptedBlob(v)) return null;
+  if (v.length > PLAIN_DEVICE_KEY_MAX_LENGTH) return null;
+  return v;
+}
+
+/** 是否是被丢弃的加密 deviceKey（落库前判断用，便于日志说明"为什么没存"） */
+export function isDroppedDeviceKey(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const v = value.trim();
+  if (!v) return false;
+  return persistableDeviceKey(v) === null;
+}

@@ -131,7 +131,7 @@ function makeApp(rules: FakeRule[], assets: AssetService, record: (input: unknow
       isTextualContentType: () => true,
       envelope: { loginExpired: { msg: '登录失效' } },
     },
-    SessionsService: { touchByDevice: () => undefined, upsertActive: async () => undefined },
+    SessionsService: { touchByIdentity: () => undefined, touchByDevice: () => undefined, upsertActive: async () => undefined },
     IdentityService: {
       hashToken: () => null,
       resolve: () => null,

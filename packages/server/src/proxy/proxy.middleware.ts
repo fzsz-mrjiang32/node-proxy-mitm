@@ -561,7 +561,13 @@ export function createProxyMiddleware(app: INestApplication) {
     const accountKeyOut = knownAccountKey ?? (userKey && !isShortDeviceId(userKey) ? userKey : null);
     const deviceKeyOut = known?.deviceKey ?? hint.deviceKey ?? null;
 
-    if (deviceKeyOut) void sessions.touchByDevice(deviceKeyOut, known?.userName ?? null, accountKeyOut);
+    // F13：用户名是唯一主键——有用户名按用户名刷新，没有才退回设备号（加密 deviceKey 在服务内被丢弃）
+    void sessions.touchByIdentity({
+      userName: known?.userName ?? null,
+      accountKey: accountKeyOut,
+      deviceKey: deviceKeyOut,
+      deviceId: pendingDeviceId,
+    });
 
     // ---------- 规则（按站点作用域过滤） ----------
     let matchedRules: Rule[] = [];
@@ -1387,6 +1393,7 @@ export function createProxyMiddleware(app: INestApplication) {
           accountKey: loginSession.accountKey,
           userName: loginSession.userName,
           deviceKey: loginSession.deviceKey,
+          deviceId: pendingDeviceId,
           token: loginSession.token ? MASK : null,
           source: 'client',
         });

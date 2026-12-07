@@ -911,3 +911,85 @@ export interface ManagedFileDeleteResult {
   ok: boolean;
   referenced: boolean;
 }
+
+// ---------- 策略编辑器（F13） ----------
+
+/** 策略字段类型（与后端 strategy-schema 对齐） */
+export type StrategyFieldType = 'string' | 'int' | 'long' | 'bool' | 'string[]' | 'object' | 'object[]';
+
+export interface StrategyFieldDef {
+  key: string;
+  label: string;
+  type: StrategyFieldType;
+  fallback?: unknown;
+  hint?: string;
+  fields?: StrategyFieldDef[];
+  options?: string[];
+  aliases?: string[];
+}
+
+export interface StrategyFieldGroup {
+  key: string;
+  label: string;
+  hint: string;
+  fields: StrategyFieldDef[];
+}
+
+export interface StrategyComponentMeta {
+  id: number;
+  appId: string;
+  appName: string;
+  label: string;
+}
+
+export interface StrategyCatalog {
+  groups: StrategyFieldGroup[];
+  misc: StrategyFieldDef[];
+  components: StrategyComponentMeta[];
+  topLevelKeys: string[];
+}
+
+export interface StrategyIssue {
+  level: string;
+  path: string;
+  message: string;
+}
+
+export interface StrategyParseResult {
+  ok: boolean;
+  hadEnvelope: boolean;
+  policyJson: string;
+  envelopeJson: string;
+  issues: StrategyIssue[];
+}
+
+export interface StrategyGenerateResult {
+  json: string;
+  policyJson: string;
+  changed: string[];
+  notes: string[];
+  issues: StrategyIssue[];
+}
+
+export interface StrategyChange {
+  path: string;
+  beforeJson: string;
+  afterJson: string;
+}
+
+export interface StrategyDiffResult {
+  ok: boolean;
+  changes: StrategyChange[];
+  issues: StrategyIssue[];
+}
+
+export interface StrategyTemplate {
+  id: string;
+  name: string;
+  source: string;
+  originalJson: string;
+  draftJson: string;
+  note?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}

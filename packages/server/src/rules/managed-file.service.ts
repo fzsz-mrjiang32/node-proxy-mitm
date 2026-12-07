@@ -10,6 +10,7 @@ import {
 import { statSync } from 'node:fs';
 import path from 'node:path';
 import { PrismaService } from '../prisma/prisma.service';
+import { hasControlChar } from '../common/text-guard';
 import { AppConfigService } from '../config/app-config.service';
 import { AssetService, MAX_ASSET_BYTES } from './asset.service';
 
@@ -86,7 +87,7 @@ export function validateFolderName(raw: string): string {
   if (name.length > FOLDER_NAME_MAX) {
     throw new BadRequestException({ status: 400, msg: `文件夹名过长（上限 ${FOLDER_NAME_MAX} 字符）`, data: null });
   }
-  if (/[/\\]/.test(name) || /[\u0000-\u001f]/.test(name) || name === '.' || name === '..') {
+  if (/[/\\]/.test(name) || hasControlChar(name) || name === '.' || name === '..') {
     throw new BadRequestException({ status: 400, msg: '文件夹名不能包含路径分隔符或控制字符', data: null });
   }
   return name;
@@ -104,7 +105,7 @@ export function validateDisplayName(raw: string): string {
   if (name.length > 255) {
     throw new BadRequestException({ status: 400, msg: '文件名过长（上限 255 字符）', data: null });
   }
-  if (/[/\\]/.test(name) || /[\u0000-\u001f]/.test(name)) {
+  if (/[/\\]/.test(name) || hasControlChar(name)) {
     throw new BadRequestException({ status: 400, msg: '文件名不能包含路径分隔符或控制字符', data: null });
   }
   return name;
