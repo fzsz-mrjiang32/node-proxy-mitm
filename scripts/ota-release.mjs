@@ -25,8 +25,14 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFile
 import { homedir } from 'node:os';
 import path from 'node:path';
 
-/** 运行端内嵌的默认公钥（换钥匙时要把新公钥加进 OTA_SIGN_PUBKEY 或改这里） */
-const DEFAULT_PUBKEY_B64 = 'MCowBQYDK2VwAyEAro2arlRLmDl9coQlLlbEAe7n4O7PbS75ByxFnuCSUlg=';
+/**
+ * 运行端内嵌的默认公钥环（与 ota.controller.ts 的 DEFAULT_OTA_SIGN_PUBKEY_B64 保持一致）。
+ * 换钥匙时把新公钥追加进来，旧公钥保留，避免老实例验签失败。
+ */
+const DEFAULT_PUBKEYS_B64 = [
+  'MCowBQYDK2VwAyEAro2arlRLmDl9coQlLlbEAe7n4O7PbS75ByxFnuCSUlg=',
+  'MCowBQYDK2VwAyEAwW76yMhY/syZcNepd5lsaAlXNy+b39SjmheT33tH3QM=',
+];
 
 const root = path.resolve(import.meta.dirname, '..');
 
@@ -122,28 +128,32 @@ writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 
 // ---------- 5) 自检 ----------
 console.log('[5/5] 自检（按运行端口径复算）');
-const pubkeyForVerify = arg('pubkey') || DEFAULT_PUBKEY_B64;
-const keyPem = `-----BEGIN PUBLIC KEY-----\n${pubkeyForVerify}\n-----END PUBLIC KEY-----`;
-const ok = verify(
-  null,
-  Buffer.from(`${manifest.version}\n${manifest.generatedAt}\n${manifest.files['update.sh']}\n${manifest.files['project.b64']}`, 'utf8'),
-  createPublicKey(keyPem),
-  Buffer.from(manifest.signature, 'base64'),
+const pubkeysForVerify = arg('pubkey') ? [arg('pubkey')] : DEFAULT_PUBKEYS_B64;
+const signedPayload = Buffer.from(
+  `${manifest.version}\n${manifest.generatedAt}\n${manifest.files['update.sh']}\n${manifest.files['project.b64']}`,
+  'utf8',
 );
+const ok = pubkeysForVerify.some((k) => {
+  try {
+    return verify(null, signedPayload, createPublicKey(`-----BEGIN PUBLIC KEY-----\n${k}\n-----END PUBLIC KEY-----`), Buffer.from(manifest.signature, 'base64'));
+  } catch {
+    return false;
+  }
+});
 
-const matchesDefault = pubkeyB64 === DEFAULT_PUBKEY_B64;
+const matchesDefault = DEFAULT_PUBKEYS_B64.includes(pubkeyB64);
 const release = `# cloudctl ${version}
 
 - 产物：\`project.b64\` / \`update.sh\` / \`manifest.json\`
 - 签名公钥（base64 SPKI）：\`${pubkeyB64}\`
-- 与运行端内嵌默认公钥一致：${matchesDefault ? '是' : '**否**'}
-- 自检（对 \`${matchesDefault ? '内嵌默认' : '指定'}公钥\`验签）：${ok ? '通过' : '**失败**'}
+- 是否在运行端内嵌密钥环中：${matchesDefault ? '是' : '**否**'}
+- 自检（对 \`${matchesDefault ? '内嵌密钥环' : '指定'}公钥\`验签）：${ok ? '通过' : '**失败**'}
 
 ## 部署端配置
 
 ${
   matchesDefault
-    ? '内嵌默认公钥即可验证，无需额外配置。'
+    ? '该公钥已在运行端内嵌密钥环里，无需额外配置。'
     : `本次用的签名密钥与运行端内嵌默认公钥不同。已部署实例需要把 \`OTA_SIGN_PUBKEY\` 设为：
 
 \`\`\`

@@ -61,8 +61,16 @@ interface OtaManifest {
   signature: string;
 }
 
-/** 内嵌的 OTA 签名公钥（base64 SPKI DER）；可用 OTA_SIGN_PUBKEY 覆盖（PEM 或 base64） */
-export const DEFAULT_OTA_SIGN_PUBKEY_B64 = 'MCowBQYDK2VwAyEAro2arlRLmDl9coQlLlbEAe7n4O7PbS75ByxFnuCSUlg=';
+/**
+ * 内嵌的 OTA 签名公钥环（base64 SPKI DER，逗号分隔）；可用 OTA_SIGN_PUBKEY 覆盖（PEM 或 base64）。
+ *
+ * 第一把是 v0.7.x 起的历史密钥；第二把是 v0.9.7 起启用、由 scripts/ota-release.mjs
+ * 生成的发布密钥。保留两把是为了让"老实例"和"新实例"都能验签——密钥轮换期间
+ * 任何一把验过即通过，不会出现"换了密钥全体失联"。
+ */
+export const DEFAULT_OTA_SIGN_PUBKEY_B64 =
+  'MCowBQYDK2VwAyEAro2arlRLmDl9coQlLlbEAe7n4O7PbS75ByxFnuCSUlg=,' +
+  'MCowBQYDK2VwAyEAwW76yMhY/syZcNepd5lsaAlXNy+b39SjmheT33tH3QM=';
 
 /** 待签串：与更新源的 sign-release.mjs 逐字对齐 */
 export function buildManifestStringToSign(m: Pick<OtaManifest, 'version' | 'generatedAt' | 'files'>): string {

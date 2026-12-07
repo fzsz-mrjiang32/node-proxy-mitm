@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { createHash, generateKeyPairSync, sign as signData } from 'node:crypto';
+import { createHash, createPublicKey, generateKeyPairSync, sign as signData } from 'node:crypto';
 import { normalizeOtaBaseUrl, normalizeOtaShareCode } from '../src/config/app-config.service';
-import { buildManifestStringToSign, buildOtaWrapperScript, verifyManifestSignature } from '../src/ota/ota.controller';
+import {
+  DEFAULT_OTA_SIGN_PUBKEY_B64,
+  buildManifestStringToSign,
+  buildOtaWrapperScript,
+  verifyManifestSignature,
+} from '../src/ota/ota.controller';
 
 describe('normalizeOtaBaseUrl', () => {
   it('空输入表示关闭在线更新', () => {
@@ -128,5 +133,33 @@ describe('buildOtaWrapperScript / manifest 签名', () => {
     // 不再把更新源写死在源码里
     expect(script).not.toContain('a1662ff231508e89b');
     expect(script).not.toContain('IQFSRUZ6T3');
+  });
+});
+
+describe('OTA 公钥环（v0.9.7 密钥轮换）', () => {
+  it('内嵌默认公钥是逗号分隔的两把，且都能解析', () => {
+    const keys = DEFAULT_OTA_SIGN_PUBKEY_B64.split(',').map((k) => k.trim());
+    expect(keys.length).toBe(2);
+    for (const k of keys) {
+      expect(() => createPublicKey(`-----BEGIN PUBLIC KEY-----\n${k}\n-----END PUBLIC KEY-----`)).not.toThrow();
+    }
+  });
+
+  it('任一把钥匙验过即通过（换密钥期间新旧实例都能验）', () => {
+    const pair = generateKeyPairSync('ed25519');
+    const b64 = pair.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+    const files = { 'update.sh': 'a'.repeat(64), 'project.b64': 'b'.repeat(64) };
+    const generatedAt = new Date().toISOString();
+    const payload = buildManifestStringToSign({ version: '1.0.0', generatedAt, files });
+    const manifest = {
+      version: '1.0.0',
+      generatedAt,
+      files,
+      signature: signData(null, Buffer.from(payload, 'utf8'), pair.privateKey).toString('base64'),
+    };
+
+    const legacy = DEFAULT_OTA_SIGN_PUBKEY_B64.split(',')[0].trim();
+    expect(verifyManifestSignature(manifest, legacy)).toBe(false);
+    expect(verifyManifestSignature(manifest, b64)).toBe(true);
   });
 });
