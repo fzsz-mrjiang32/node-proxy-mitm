@@ -717,7 +717,7 @@ export async function createTrafficInterceptRule(row: TrafficRow): Promise<Rule>
 /* ---------------------------- 管理类页面（T04） ---------------------------- */
 
 const CONFIG_FIELDS = `upstreamBase loginExpiredStatus loginExpiredMessage consolePath consoleEnabled
-  consolePort defaultProxy theme minErrorSamples bannedDefaultMethod otaBaseUrl otaShareCode
+  consolePort defaultProxy theme minErrorSamples bannedDefaultMethod banScope otaBaseUrl otaShareCode
   otaFullUrl cookieSecure corsOrigins trustedProxies maskSensitiveBody
   wafTrustedIps deviceLookupEnabled deviceLookupUrl deviceLookupParamTemplate deviceLookupProtocol deviceLookupUserFields
   maxUploadBytes`;

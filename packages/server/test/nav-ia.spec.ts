@@ -58,45 +58,48 @@ function stripComments(src: string): string {
     .join('\n');
 }
 
-describe('dock 恰 7 入口（v0.9.5 反馈恢复：文件管理回到底栏；≤7 个核心入口）', () => {
-  it('DOCK_PRIMARY_PATHS 恰好 7 条、无重复', () => {
-    const m = shellSrc.match(/DOCK_PRIMARY_PATHS\s*=\s*\[([^\]]*)\]/);
-    expect(m).not.toBeNull();
-    const paths = (m![1].match(/'([^']+)'/g) ?? []).map((s) => s.slice(1, -1));
-    expect(paths).toHaveLength(7);
-    expect(new Set(paths).size).toBe(7);
-  });
+describe('v0.10.0 导航收敛：侧栏与底栏同源 5 项', () => {
+  /** 从 navGroups 声明区抽出所有带 dock:true 的 path */
+  function dockPaths(): string[] {
+    const navSrc = shellSrc.slice(shellSrc.indexOf('const navGroups'), shellSrc.indexOf('const navItems'));
+    const entries = navSrc.split(/(?=path: ')/).filter((s) => s.includes('dock: true'));
+    return entries.map((s) => /path: '([^']+)'/.exec(s)?.[1]).filter((p): p is string => !!p);
+  }
 
-  it('每条 dock 路径都是真实路由，且能在侧栏 navGroups 命中（防静默缩编）', () => {
-    const m = shellSrc.match(/DOCK_PRIMARY_PATHS\s*=\s*\[([^\]]*)\]/)!;
-    const paths = (m[1].match(/'([^']+)'/g) ?? []).map((s) => s.slice(1, -1));
-    // navGroups 声明区（navItems 定义于 navGroups 之后、DOCK 之前）
-    const navSrc = shellSrc.slice(0, shellSrc.indexOf('DOCK_PRIMARY_PATHS'));
-    for (const p of paths) {
-      expect(findRealRoute(p), `dock 路径 ${p} 必须是真实路由`).toBeDefined();
-      expect(navSrc).toContain(`path: '${p}'`);
+  it('底栏恰好 5 项、无重复（总览/流量/规则/站点/设置）', () => {
+    const paths = dockPaths();
+    expect(paths).toHaveLength(5);
+    expect(new Set(paths).size).toBe(5);
+    for (const p of ['/', '/traffic', '/rules', '/gateway', '/settings']) {
+      expect(paths).toContain(p);
     }
   });
 
-  it('dockMore「更多」弹层不复活（v0.9.0 已删除；仅允许文档注释提及）', () => {
+  it('dockPrimary 从 navItems 单一数据源过滤生成，不再有独立 DOCK_PRIMARY_PATHS', () => {
+    expect(shellSrc).toContain('navItems.filter((i) => i.dock)');
+    expect(stripComments(shellSrc)).not.toMatch(/DOCK_PRIMARY_PATHS/);
+  });
+
+  it('每条 dock 路径都是真实路由（防静默缩编）', () => {
+    for (const p of dockPaths()) {
+      expect(findRealRoute(p), `dock 路径 ${p} 必须是真实路由`).toBeDefined();
+    }
+  });
+
+  it('dockMore「更多」弹层不复活', () => {
     const code = stripComments(shellSrc);
     expect(code).not.toMatch(/dockMore/);
     expect(code).not.toMatch(/dock-more/);
   });
 
-  it('PRD §5.1 建议集：概览/流量/规则/会话/站点/设置全部在 dock 内', () => {
-    const m = shellSrc.match(/DOCK_PRIMARY_PATHS\s*=\s*\[([^\]]*)\]/)!;
-    const paths = (m[1].match(/'([^']+)'/g) ?? []).map((s) => s.slice(1, -1));
-    for (const p of ['/', '/traffic', '/rules', '/sessions', '/gateway', '/files', '/settings']) {
-      expect(paths).toContain(p);
-    }
-  });
-
-  it('v0.9.5 反馈恢复：侧栏含 端口/DNS pane 入口（/gateway?tab=ports|dns）', () => {
-    expect(shellSrc).toContain("path: '/gateway?tab=ports'");
-    expect(shellSrc).toContain("path: '/gateway?tab=dns'");
-    // isActive 按 query.tab 精确匹配（无 tab 的 /gateway 只在无 tab / tab=sites 时激活）
-    expect(shellSrc).toContain("'sites'");
+  it('下沉入口仍可达：策略在规则页 Tab、端口/DNS 在站点页 Tab、会话/文件在设置快捷入口', () => {
+    expect(shellSrc).toContain('?tab=strategy');
+    expect(shellSrc).toContain('sidebarCollapsed'); // 折叠开关存在
+    const rulesSrc = readFileSync(path.join(WEB_SRC, 'views', 'RulesView.vue'), 'utf8');
+    expect(rulesSrc).toContain("'strategy'");
+    const settingsSrc = readFileSync(path.join(WEB_SRC, 'views', 'SettingsView.vue'), 'utf8');
+    expect(settingsSrc).toContain('href="/sessions"');
+    expect(settingsSrc).toContain('href="/files"');
   });
 });
 

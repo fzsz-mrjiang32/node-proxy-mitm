@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { Refresh, Search } from '@element-plus/icons-vue';
+import { Refresh } from '@element-plus/icons-vue';
 import PageHeader from '../components/PageHeader.vue';
-import { banIp, banIps, deleteDeviceIdentity, gqlBatch, lookupDeviceUsers, bindDeviceIdentityUsers, tagIps, unbanIp, unbanIps, whitelistIps } from '../api';
+import { banIp, banIps, deleteDeviceIdentity, gqlBatch, tagIps, unbanIp, unbanIps, whitelistIps } from '../api';
 import { t } from '../i18n';
 import { useMediaQuery } from '../composables/useMedia';
 import { formatRelative, formatTime } from '../utils/time';
 import { truncateIdentity } from '../utils/identity-display';
-import type { DeviceLookupResult, IpIdentityRange, IpIdentityRow } from '../types';
+import type { IpIdentityRange, IpIdentityRow } from '../types';
 
 /** 表格在 <768px 时退化为卡片列表（比 900px 的侧栏断点更窄，平板仍用表格） */
 const isNarrow = useMediaQuery('(max-width: 767px)');
@@ -120,15 +120,25 @@ function userPrimary(u: { userName?: string | null; accountKey?: string | null }
 }
 
 /**
- * F10.9：同 IP 多用户绑定中除最近一个（row.userName）之外的其余用户。
- * 后端 users 按 lastSeen 新→旧排序；userName 字段即列表头，去重后返回剩余项。
+ * v0.10.0 D2：同 IP 的全部绑定用户都要显示，不能再「只剩一个」。
+ * 去重键用 accountKey（唯一身份），而不是 userName（多人可能同名）；
+ * 主行已显示的那个按 accountKey 排除，其余全部列出（上限 20，避免极端数据撑爆 UI）。
  */
 function extraUsers(row: IpIdentityRow): Array<{ userName: string | null; accountKey: string | null; lastSeen: string }> {
   const users = row.users ?? [];
-  if (users.length <= 1) return [];
-  return users
-    .filter((u) => u.userName !== row.userName || u.accountKey !== row.accountKey)
-    .slice(0, 4);
+  const seen = new Set<string>();
+  const out: Array<{ userName: string | null; accountKey: string | null; lastSeen: string }> = [];
+  for (const u of users) {
+    const key = u.accountKey || u.userName || '';
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    // 主行已用 accountKey/userName 展示了最近那个，这里跳过它
+    if (row.accountKey && key === row.accountKey) continue;
+    if (!row.accountKey && row.userName && key === row.userName) continue;
+    out.push(u);
+    if (out.length >= 20) break;
+  }
+  return out;
 }
 
 /** 已绑定行加绿色左边线 + 轻微高亮；已封禁行再叠一层红色调 */
@@ -286,64 +296,10 @@ async function batchWhitelist(enabled: boolean): Promise<void> {
   await runBatch(() => whitelistIps(selectedIps.value, enabled));
 }
 
-/* ---------------------------- F10.27 deviceId 反查绑定用户 ---------------------------- */
-/**
- * 铁律：只调 query 类接口查询 + 绑定，任何情况下不发起登录动作（G.20）。
- * 未配置（deviceLookupEnabled=false）时入口置灰。
- * 流程：输入 deviceId → lookup 预览用户列表 → 一键写入 DeviceIdentity → 提示刷新 chips。
- */
+/* ---------------------------- v0.10.0：deviceId 反查已自动化 ---------------------------- */
+/** 反查现已在响应发生时由服务端自动执行（identityMerge.resolve）；手动入口移除。
+ *  此处保留输入框仅为「删除设备身份记录」（F12.4）提供 deviceId。 */
 const lookupDeviceId = ref('');
-const lookupResult = ref<DeviceLookupResult | null>(null);
-const lookupBusy = ref(false);
-const lookupWriting = ref(false);
-
-function deviceLookupHint(): string {
-  return deviceLookupEnabled.value ? t('deviceLookup.hint') : t('deviceLookup.notConfigured');
-}
-
-async function runLookup(): Promise<void> {
-  const id = lookupDeviceId.value.trim();
-  if (!id) {
-    ElMessage.warning(t('deviceLookup.inputRequired'));
-    return;
-  }
-  lookupBusy.value = true;
-  try {
-    const result = await lookupDeviceUsers(id);
-    lookupResult.value = result;
-    if (!result.ok) ElMessage.warning(result.message || t('deviceLookup.failed'));
-  } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
-  } finally {
-    lookupBusy.value = false;
-  }
-}
-
-/** 反查用户 chips 的稳定 key（对象不能直接作 :key） */
-function userKey(u: { userName?: string | null; accountKey?: string | null }, i: number): string {
-  return `${u.accountKey ?? ''}-${u.userName ?? ''}-${i}`;
-}
-
-async function writeLookupUsers(): Promise<void> {
-  const result = lookupResult.value;
-  if (!result?.ok || result.users.length === 0) return;
-  lookupWriting.value = true;
-  try {
-    const bound = await bindDeviceIdentityUsers(lookupDeviceId.value.trim(), result.users);
-    if (bound) {
-      ElMessage.success(t('deviceLookup.writeDone', { n: result.users.length }));
-      lookupResult.value = null;
-      lookupDeviceId.value = '';
-      await load();
-    } else {
-      ElMessage.warning(t('deviceLookup.failed'));
-    }
-  } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
-  } finally {
-    lookupWriting.value = false;
-  }
-}
 
 /* ---------------------------- F12.4：删除设备身份记录 ---------------------------- */
 const deletingIdentity = ref(false);
@@ -369,7 +325,6 @@ async function deleteIdentityRecord(): Promise<void> {
     const ok = await deleteDeviceIdentity(id);
     if (ok) {
       ElMessage.success(t('deviceLookup.deleteDone'));
-      lookupResult.value = null;
       lookupDeviceId.value = '';
       await load();
     } else {
@@ -450,57 +405,29 @@ onMounted(load);
       </div>
     </div>
 
-    <!-- F10.27 deviceId 反查（仅查询接口；未配置置灰） -->
+    <!-- v0.10.0：deviceId 反查已改为响应发生时自动进行，移除手动反查入口。
+         此处仅保留「删除设备身份记录」（F12.4），用于清理错误绑定的身份。 -->
     <div class="card lookup-card">
       <div class="lookup-row">
-        <span class="lookup-title">{{ t('deviceLookup.title') }}</span>
-        <el-tooltip :content="deviceLookupHint()" placement="top" :disabled="deviceLookupEnabled">
-          <span class="lookup-input">
-            <el-input
-              v-model="lookupDeviceId"
-              class="mono"
-              :disabled="!deviceLookupEnabled"
-              :placeholder="t('deviceLookup.placeholder')"
-              @keyup.enter="runLookup"
-            />
-          </span>
-        </el-tooltip>
-        <el-button
-          type="primary"
-          :loading="lookupBusy"
-          :disabled="!deviceLookupEnabled"
-          @click="runLookup"
-        >
-          <el-icon v-if="!lookupBusy" :size="13" class="btn-ico"><Search /></el-icon>
-          {{ t('deviceLookup.query') }}
-        </el-button>
-        <!-- F12.4：删除该 deviceId 的设备身份记录（二次确认） -->
+        <span class="lookup-title">{{ t('deviceLookup.deleteTitle') }}</span>
+        <span class="lookup-input">
+          <el-input
+            v-model="lookupDeviceId"
+            class="mono"
+            :placeholder="t('deviceLookup.placeholder')"
+          />
+        </span>
         <el-button
           type="danger"
           plain
           :loading="deletingIdentity"
-          :disabled="!deviceLookupEnabled || !lookupDeviceId.trim()"
+          :disabled="!lookupDeviceId.trim()"
           @click="deleteIdentityRecord"
         >
           {{ t('deviceLookup.delete') }}
         </el-button>
       </div>
-      <div v-if="lookupResult" class="lookup-result">
-        <template v-if="lookupResult.ok && lookupResult.users.length > 0">
-          <!-- F12.2：UID 为主（mono 置顶），userName/name 为副行 -->
-          <span v-for="(u, i) in lookupResult.users" :key="userKey(u, i)" class="chip-chip">
-            <span class="chip-uid mono">{{ u.accountKey || u.userName }}</span>
-            <span v-if="u.userName && u.accountKey" class="chip-name">{{ u.userName }}</span>
-          </span>
-          <span class="grow"></span>
-          <el-button type="success" :loading="lookupWriting" @click="writeLookupUsers">
-            {{ t('deviceLookup.writeIn', { n: lookupResult.users.length }) }}
-          </el-button>
-        </template>
-        <span v-else-if="lookupResult.ok" class="muted small">{{ t('deviceLookup.noUsers') }}</span>
-        <span v-else class="small lookup-err">{{ lookupResult.message || t('deviceLookup.failed') }}</span>
-      </div>
-      <p class="hint lookup-hint">{{ deviceLookupHint() }}</p>
+      <p class="hint lookup-hint">{{ t('deviceLookup.deleteHint') }}</p>
     </div>
 
     <p class="hint">{{ t('ipIdentity.hint') }}</p>

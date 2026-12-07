@@ -8,6 +8,7 @@ import { BannedIpService } from '../traffic/banned-ip.service';
 import { IpMetaService, normalizeIps } from '../traffic/ip-meta.service';
 import { TrafficService } from '../traffic/traffic.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { AppConfigService } from '../config/app-config.service';
 import { AuditService } from '../audit/audit.service';
 import { auditMeta } from '../common/audit-context';
 import { pickClientIp } from '../common/client-ip';
@@ -44,6 +45,7 @@ export class SessionsResolver {
     private readonly ipMeta: IpMetaService,
     private readonly traffic: TrafficService,
     private readonly prisma: PrismaService,
+    private readonly appConfig: AppConfigService,
     private readonly audit: AuditService,
   ) {}
 
@@ -169,8 +171,9 @@ export class SessionsResolver {
   }
 
   /**
-   * 批量封禁会话关联的设备与 IP（F9.1）：
-   * 设备走 BannedService（与单条封禁语义一致），IP 从流量表一次取全后走 BannedIpService。
+   * 批量封禁会话关联的设备（F9.1，v0.10.0 口径收紧）：
+   * - 默认（banScope=user）：只封用户/设备，绝不连带封 IP；
+   * - 仅当设置-安全里把 banScope 设为 userAndIp 时，才额外从流量表取关联 IP 封禁。
    * 受保护 IP / 白名单 IP 跳过；返回处理的会话数。
    */
   @Mutation(() => BatchResultModel)
@@ -183,33 +186,39 @@ export class SessionsResolver {
     const devices = [...new Set(rows.map((r) => r.deviceKey).filter((k): k is string => !!k))];
     const deviceCount = await this.bannedService.banMany(devices, reason);
 
-    const req = ctx?.req ?? null;
-    const protectedIps = await this.bannedIps.protectedIps(req ? pickClientIp(req) : null);
-    const ipRows =
-      devices.length > 0
-        ? await this.prisma.trafficLog.findMany({
-            where: { deviceKey: { in: devices }, clientIp: { not: null } },
-            distinct: ['clientIp'],
-            select: { clientIp: true },
-          })
-        : [];
-    const ips = [...new Set(ipRows.map((r) => normalizeIps([r.clientIp ?? ''])[0]).filter((ip): ip is string => !!ip))];
-
+    // v0.10.0：默认只封用户；只有显式开启 userAndIp 才连带封 IP
+    const banScope = (await this.appConfig.get()).banScope;
     let ipCount = 0;
-    for (const ip of ips) {
-      if (protectedIps.includes(ip) || (await this.ipMeta.isWhitelisted(ip))) continue;
-      try {
-        await this.bannedIps.ban(ip, reason?.trim() || '会话关联设备封禁', null, protectedIps, 'drop');
-        ipCount += 1;
-      } catch {
-        // 单条 IP 失败（如本机保护）不影响其余目标
+    if (banScope === 'userAndIp') {
+      const req = ctx?.req ?? null;
+      const protectedIps = await this.bannedIps.protectedIps(req ? pickClientIp(req) : null);
+      const ipRows =
+        devices.length > 0
+          ? await this.prisma.trafficLog.findMany({
+              where: { deviceKey: { in: devices }, clientIp: { not: null } },
+              distinct: ['clientIp'],
+              select: { clientIp: true },
+            })
+          : [];
+      const ips = [
+        ...new Set(ipRows.map((r) => normalizeIps([r.clientIp ?? ''])[0]).filter((ip): ip is string => !!ip)),
+      ];
+
+      for (const ip of ips) {
+        if (protectedIps.includes(ip) || (await this.ipMeta.isWhitelisted(ip))) continue;
+        try {
+          await this.bannedIps.ban(ip, reason?.trim() || '会话关联设备封禁', null, protectedIps, 'drop');
+          ipCount += 1;
+        } catch {
+          // 单条 IP 失败（如本机保护）不影响其余目标
+        }
       }
     }
 
     await this.audit.record({
       action: 'session.banDevicesBatch',
       ...auditMeta(ctx),
-      detail: { ids, sessions: rows.length, devices: deviceCount, ips: ipCount, reason: reason ?? null },
+      detail: { ids, sessions: rows.length, devices: deviceCount, ips: ipCount, banScope, reason: reason ?? null },
     });
     return { count: rows.length };
   }

@@ -43,6 +43,8 @@ export interface AppConfigView {
   minErrorSamples: number;
   /** IP 封禁默认方式：drop=丢弃连接（999）/ status403=返回 403 */
   bannedDefaultMethod: string;
+  /** v0.10.0 封禁范围：user=只封用户/设备（默认）/ userAndIp=连带封禁关联 IP */
+  banScope: 'user' | 'userAndIp';
   /** OTA 更新源地址（不带 query），空串=未配置 */
   otaBaseUrl: string;
   /** OTA 更新源分享码，空串=不带 sharecode 参数 */
@@ -236,6 +238,11 @@ export function normalizeDeviceLookupProtocol(raw: string | undefined | null): s
   return String(raw ?? '').trim().toLowerCase() === 'generic' ? 'generic' : 'ygk';
 }
 
+/** 封禁范围归一：只有 userAndIp 才连带封 IP，其余一律回退 user（只封用户/设备） */
+export function normalizeBanScope(raw: string | undefined | null): 'user' | 'userAndIp' {
+  return String(raw ?? '').trim() === 'userAndIp' ? 'userAndIp' : 'user';
+}
+
 /**
  * 规范化反查响应字段映射（F10.27）：必须是 JSON 对象文本或空串。
  * 约定键：usersPath / userName / accountKey；多余键忽略。
@@ -295,13 +302,15 @@ export class AppConfigService implements OnModuleInit {
       theme: process.env.THEME === 'dark' ? 'dark' : 'light',
       minErrorSamples: Number(process.env.MIN_ERROR_SAMPLES ?? 20) || 20,
       bannedDefaultMethod: process.env.BANNED_DEFAULT_METHOD === 'status403' ? 'status403' : 'drop',
+      banScope: process.env.BAN_SCOPE === 'userAndIp' ? 'userAndIp' : 'user',
       // 环境变量仅作为「首次建库」的初值，之后以库为准（可在设置页改）
       otaBaseUrl: normalizeOtaBaseUrl(process.env.OTA_BASE_URL ?? ''),
       otaShareCode: normalizeOtaShareCode(process.env.OTA_SHARE_CODE ?? ''),
       cookieSecure: process.env.COOKIE_SECURE === '1',
       corsOrigins: normalizeCorsOrigins(process.env.CORS_ORIGINS ?? ''),
       trustedProxies: normalizeTrustedProxies(process.env.TRUSTED_PROXIES ?? ''),
-      maskSensitiveBody: process.env.MASK_SENSITIVE_BODY === '0' ? false : true,
+      // G10：脱敏为可选开关，默认关闭（体明文落库）；MASK_SENSITIVE_BODY=1 可让首次建库即为开启
+      maskSensitiveBody: process.env.MASK_SENSITIVE_BODY === '1',
       // 反查接口（F10.27）默认关闭、默认模板；启用只能在设置页配置（避免 env 误开）
       wafTrustedIps: normalizeWafTrustedIps(process.env.WAF_TRUSTED_IPS ?? ''),
       deviceLookupEnabled: false,
@@ -331,6 +340,7 @@ export class AppConfigService implements OnModuleInit {
           theme: env.theme,
           minErrorSamples: env.minErrorSamples,
           bannedDefaultMethod: env.bannedDefaultMethod,
+          banScope: env.banScope,
           otaBaseUrl: env.otaBaseUrl,
           otaShareCode: env.otaShareCode,
           cookieSecure: env.cookieSecure,
@@ -368,6 +378,7 @@ export class AppConfigService implements OnModuleInit {
           theme: row.theme,
           minErrorSamples: row.minErrorSamples ?? env.minErrorSamples,
           bannedDefaultMethod: row.bannedDefaultMethod ?? env.bannedDefaultMethod,
+          banScope: normalizeBanScope(row.banScope ?? env.banScope),
           otaBaseUrl: row.otaBaseUrl ?? env.otaBaseUrl,
           otaShareCode: row.otaShareCode ?? env.otaShareCode,
           cookieSecure: row.cookieSecure ?? env.cookieSecure,
@@ -411,6 +422,7 @@ export class AppConfigService implements OnModuleInit {
           ? current.minErrorSamples
           : Math.min(100000, Math.max(1, Math.round(patch.minErrorSamples))),
       bannedDefaultMethod: patch.bannedDefaultMethod === 'status403' ? 'status403' : patch.bannedDefaultMethod === 'drop' ? 'drop' : current.bannedDefaultMethod,
+      banScope: patch.banScope === undefined ? current.banScope : normalizeBanScope(patch.banScope),
       // 空串是合法值（= 关闭在线更新），所以用 undefined 判定而不是 || 
       otaBaseUrl: patch.otaBaseUrl === undefined ? current.otaBaseUrl : normalizeOtaBaseUrl(patch.otaBaseUrl),
       otaShareCode:
@@ -452,6 +464,7 @@ export class AppConfigService implements OnModuleInit {
         theme: next.theme,
         minErrorSamples: next.minErrorSamples,
         bannedDefaultMethod: next.bannedDefaultMethod,
+        banScope: next.banScope,
         otaBaseUrl: next.otaBaseUrl,
         otaShareCode: next.otaShareCode,
         cookieSecure: next.cookieSecure,

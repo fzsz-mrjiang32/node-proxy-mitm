@@ -4,7 +4,7 @@ import { createServer as createHttpsServer } from 'node:https';
 import type { Duplex } from 'node:stream';
 import type { Site } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { SiteService, siteUsesTlsOn } from './site.service';
+import { SiteService, sitePortBindings, siteUsesTlsOn } from './site.service';
 import { TlsService } from './tls.service';
 import { markInboundTlsDone, markInboundTlsStart } from './inbound-tls';
 
@@ -146,7 +146,10 @@ export class ListenerManager implements OnModuleDestroy {
     const tlsSites = sites.filter((s) => siteUsesTlsOn(s, port));
     if (tlsSites.length === 0) return null;
     for (const site of tlsSites) {
-      const pair = await this.tls.getByCertId(site.certificateId);
+      // v0.10.0：优先取该端口绑定上指定的证书，未指定才回退站点默认证书
+      const binding = sitePortBindings(site).find((b) => b.port === port && b.tls);
+      const certId = binding?.certificateId || site.certificateId;
+      const pair = await this.tls.getByCertId(certId);
       if (pair) return { key: pair.key, cert: pair.cert };
     }
     const self = await this.tls.ensureSelfSigned();

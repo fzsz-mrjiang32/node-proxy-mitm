@@ -359,6 +359,8 @@ export interface Site {
   tlsPort: number;
   /** both | http | https | legacy */
   protocols: string;
+  /** v0.10.0：多端口绑定 JSON 文本；空=回退旧字段 */
+  portBindings?: string | null;
   serverNames: string;
   /** 入站路径前缀，如 /fzsz */
   sourcePath: string;
@@ -750,13 +752,15 @@ export interface ConfigModel {
   theme: string;
   minErrorSamples: number;
   bannedDefaultMethod: string;
+  /** 封禁范围：user=只封用户/设备（默认）/ userAndIp=连带封禁关联 IP */
+  banScope: string;
   otaBaseUrl: string;
   otaShareCode: string;
   otaFullUrl: string;
   cookieSecure: boolean;
   corsOrigins: string;
   trustedProxies: string;
-  /** F10.18：导出/详情读取响应体时打码（请求头恒打码） */
+  /** G10：请求/响应体脱敏开关（默认关=明文落库；请求/响应头恒打码） */
   maskSensitiveBody: boolean;
   /** WAF 持久受信管理 IP 列表（F10.22，逗号分隔 IP/CIDR） */
   wafTrustedIps: string;

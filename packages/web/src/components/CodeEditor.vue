@@ -144,11 +144,57 @@ onBeforeUnmount(() => {
 
 function onInput(e: Event): void {
   emit('update:modelValue', (e.target as HTMLTextAreaElement).value);
+  updateBreadcrumb(e.target as HTMLTextAreaElement);
+}
+
+/* ---------- v0.10.0 C1：手机端嵌套层级面包屑（仿 VSCode sticky scroll） ---------- */
+const breadcrumb = ref<string>('');
+
+/** 根据光标所在行，用括号栈推断其祖先 key 路径。仅处理 JSON 结构，失败时返回空串。 */
+function pathAt(text: string, lineIndex: number): string {
+  const lines = text.split('\n');
+  const stack: Array<{ key: string | null; isArray: boolean }> = [];
+  for (let i = 0; i <= lineIndex && i < lines.length; i += 1) {
+    const line = lines[i];
+    if (i === lineIndex) {
+      // 当前行若是 "key": { 则未闭合，把 key 也视为一层
+      const m = /^\s*"([^"]+)"\s*:\s*([[{])/.exec(line);
+      const segs = stack.map((s) => s.key ?? (s.isArray ? '[]' : '{}')).filter(Boolean);
+      if (m) segs.push(m[1]);
+      return segs.join(' › ');
+    }
+    const keyMatch = /^\s*"([^"]+)"\s*:/.exec(line);
+    const closes = (line.match(/[}\]]/g) ?? []).length;
+    const opens = (line.match(/[{[]/g) ?? []).length;
+    // 先压栈（本行开启的对象/数组，key 作为该层标签）
+    for (let o = 0; o < opens - closes; o += 1) {
+      stack.push({ key: keyMatch ? keyMatch[1] : null, isArray: /\[/.test(line) });
+    }
+    // 再弹栈（本行闭合的括号，可能多于开启）
+    for (let c = 0; c < closes - opens; c += 1) stack.pop();
+  }
+  return '';
+}
+
+function updateBreadcrumb(ta: HTMLTextAreaElement): void {
+  if (props.language && props.language.toLowerCase() !== 'json') {
+    breadcrumb.value = '';
+    return;
+  }
+  const upto = ta.value.slice(0, ta.selectionStart);
+  const lineIndex = upto.split('\n').length - 1;
+  breadcrumb.value = pathAt(ta.value, lineIndex);
+}
+
+/** 光标移动/点击时更新面包屑（手机端点按定位光标） */
+function onCursor(e: Event): void {
+  updateBreadcrumb(e.target as HTMLTextAreaElement);
 }
 </script>
 
 <template>
   <div v-if="isMobile" class="code-mobile" :class="{ 'is-invalid': !!lintMessage }">
+    <div v-if="breadcrumb" class="code-breadcrumb mono" :title="breadcrumb">{{ breadcrumb }}</div>
     <div class="code-mobile-box" :style="{ height: `${mobileHeight}px` }">
       <pre ref="hlLayer" class="code-hl mono" aria-hidden="true"><code v-html="highlighted"></code></pre>
       <textarea
@@ -161,6 +207,9 @@ function onInput(e: Event): void {
         wrap="off"
         @input="onInput"
         @scroll="syncScroll"
+        @click="onCursor"
+        @keyup="onCursor"
+        @select="onCursor"
       ></textarea>
     </div>
     <div v-if="lintMessage" class="code-lint mono">{{ lintMessage }}</div>
@@ -188,6 +237,26 @@ function onInput(e: Event): void {
 }
 
 /* ---------- 手机端：高亮层 + 透明 textarea ---------- */
+/* v0.10.0 C1：固定在编辑器顶部的嵌套层级面包屑 */
+.code-breadcrumb {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  font-size: 11px;
+  line-height: 1.4;
+  padding: 5px 10px;
+  color: var(--accent, #2f5cf6);
+  background: var(--field);
+  border: 1px solid var(--line);
+  border-bottom: 0;
+  border-radius: 12px 12px 0 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.code-breadcrumb + .code-mobile-box {
+  border-radius: 0 0 12px 12px;
+}
 .code-mobile-box {
   position: relative;
   border: 1px solid var(--line);

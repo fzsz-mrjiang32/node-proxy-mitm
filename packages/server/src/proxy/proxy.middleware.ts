@@ -20,6 +20,13 @@ import { applyHeaderRewrite } from '../common/rewrite/header-rewrite';
 import { runRewriteSteps } from '../common/rewrite/steps';
 import { conditionStage, evalCondition, parseCondition, type CondSubject } from '../common/rewrite/conditions';
 import { resolveTemplate } from '../common/rewrite/variables';
+import {
+  capabilitiesOf,
+  canRewriteBody,
+  isJsonContentType,
+  isRequestStep,
+  isResponseStep,
+} from '../common/rewrite/phases';
 import type { ReqHeaderConfig, ResHeaderConfig, RewriteContext, RewriteStep, RewriteWorkspace } from '../common/rewrite/types';
 import * as liveCredentials from '../common/live-credentials';
 import { MASK } from '../common/redact';
@@ -629,7 +636,22 @@ export function createProxyMiddleware(app: INestApplication) {
     const redirectRule = requestRules.find((r) => r.action === 'redirect') ?? null;
     const blockRule = requestRules.find((r) => r.action === 'block') ?? null;
     const mockRule = requestRules.find((r) => r.action === 'mock') ?? null;
-    const rewriteRules = requestRules.filter((r) => r.action === 'rewrite');
+    // 决定性 bug 修复（v0.10.0）：rewrite 候选集不能来自 requestRules。
+    // requestRules 只含「请求阶段条件已通过」的规则；条件里引用 status/body 的 rewrite
+    // 规则在请求期就被剔除，响应期再也捞不回来 → 100% 不执行。
+    // 现在候选集只看「地址+方法命中 + action=rewrite」，条件按阶段在各自阶段单独判定。
+    const rewriteCandidates = matchedRules.filter((r) => r.action === 'rewrite');
+    // 请求期仍需判定「请求阶段条件」：响应条件的规则此刻不跑请求步骤，但保留进候选集。
+    const rewriteRules = rewriteCandidates.filter((rule) => {
+      try {
+        const node = parseCondition(rule.condition);
+        if (conditionStage(node) === 'response') return false; // 响应条件：请求期跳过
+        return evalCondition(node, reqSubject);
+      } catch (e) {
+        logger.warn(`rewrite 规则 ${rule.id} 请求期条件判定异常，按命中处理: ${String(e)}`);
+        return true;
+      }
+    });
 
     // ---------- 命中轨迹 ----------
     // 老实现只落 matchedRuleId，且写的是 matchedRules[0]（地址匹配到的第一条），
@@ -1037,9 +1059,13 @@ export function createProxyMiddleware(app: INestApplication) {
 
     // ---------- 请求改写（头 + 步骤） ----------
     // 所有改写异常一律吞掉：改写是增强能力，绝不能打断转发。
-    const allSteps = rewriteRules.flatMap((r) => parseRewriteSteps(r.rewriteSteps));
+    // rewriteMode 生效：按每条规则的模式决定跑哪些能力（legacyFields/headers/steps）。
+    const reqRewriteRules = rewriteRules.filter((r) => capabilitiesOf(r.rewriteMode).headers || capabilitiesOf(r.rewriteMode).steps || capabilitiesOf(r.rewriteMode).legacyFields);
+    const allSteps = reqRewriteRules
+      .filter((r) => capabilitiesOf(r.rewriteMode).steps)
+      .flatMap((r) => parseRewriteSteps(r.rewriteSteps));
     const initialVars: Record<string, string> = {};
-    for (const r of rewriteRules) Object.assign(initialVars, parseStringMap(r.rewriteVariables));
+    for (const r of reqRewriteRules) Object.assign(initialVars, parseStringMap(r.rewriteVariables));
     const rewriteCtx: RewriteContext = {
       clientIp,
       method,
@@ -1060,7 +1086,8 @@ export function createProxyMiddleware(app: INestApplication) {
       vars: initialVars,
     };
     try {
-      for (const rwRule of rewriteRules) {
+      for (const rwRule of reqRewriteRules) {
+        if (!capabilitiesOf(rwRule.rewriteMode).headers) continue;
         const cfg = fromJsonText<ReqHeaderConfig | null>(rwRule.rewriteReqHeaders, null);
         if (cfg && typeof cfg === 'object' && cfg.mode) {
           reqWs.reqHeaders = applyHeaderRewrite(reqWs.reqHeaders, cfg, rewriteCtx, 'req');
@@ -1077,7 +1104,9 @@ export function createProxyMiddleware(app: INestApplication) {
     fwdHeaders = reqWs.reqHeaders;
     rewriteCtx.reqHeaders = fwdHeaders;
 
-    const reqBodyRule = [...rewriteRules].reverse().find((r) => r.rewriteReqBody != null && r.rewriteReqBody !== '');
+    const reqBodyRule = [...reqRewriteRules]
+      .reverse()
+      .find((r) => capabilitiesOf(r.rewriteMode).legacyFields && r.rewriteReqBody != null && r.rewriteReqBody !== '');
     let effectiveReqBody = reqBodyBuf;
     if (reqBodyRule && reqBodyRule.rewriteReqBody) {
       effectiveReqBody = Buffer.from(reqBodyRule.rewriteReqBody, 'utf8');
@@ -1208,7 +1237,9 @@ export function createProxyMiddleware(app: INestApplication) {
     // ---------- 响应期条件 ----------
     // 引用 status / 响应头 / 响应体的规则只有到这一步才有值可判；
     // 判定异常一律 fail-open（保留该规则），绝不因条件写坏丢掉改写。
-    let responseRules = rewriteRules;
+    // 候选集来自 rewriteCandidates（与条件阶段解耦），所以带响应条件的 rewrite 规则
+    // 不会再在请求期被踢掉后无法恢复。
+    let responseRules = rewriteCandidates;
     let resSubject: CondSubject | null = null;
     try {
       resSubject = {
@@ -1225,41 +1256,49 @@ export function createProxyMiddleware(app: INestApplication) {
         vars: { ...initialVars },
       };
       const subject = resSubject;
-      responseRules = rewriteRules.filter((rule) => {
+      const requestPassed = new Set(rewriteRules.map((r) => r.id));
+      responseRules = rewriteCandidates.filter((rule) => {
         const node = parseCondition(rule.condition);
-        if (conditionStage(node) !== 'response') return true;
-        return evalCondition(node, subject);
+        if (conditionStage(node) === 'response') {
+          // 响应条件：此刻才判定，不通过就不在响应期执行
+          return evalCondition(node, subject);
+        }
+        // 请求阶段条件：沿用请求期判定结果（未通过的规则请求期已被剔除）
+        return requestPassed.has(rule.id);
       });
     } catch (e) {
       logger.warn(`响应期条件判定异常，按原样改写: ${String(e)}`);
     }
 
     // ---------- 响应改写（按 priority 链式叠加） ----------
+    // v0.10.0：不再以 content-type 为前提整体跳过。头改写永远可做；
+    // 体改写分两类：JSON patch 仍需 JSON，regex/script 的文本改写对任意文本类 content-type 生效。
     let outBuf = buf;
     let skippedNonJson = false;
-    if (responseRules.length > 0) {
-      const isJson = (respContentType ?? '').toLowerCase().includes('json');
-      if (!isJson) {
-        skippedNonJson = true;
-      } else {
-        for (const rwRule of responseRules) {
-          try {
-            let current = outBuf;
-            const jsonPatch = fromJsonText<Record<string, unknown> | null>(rwRule.rewriteJsonPatch, null);
-            if (jsonPatch && Object.keys(jsonPatch).length > 0) {
-              const patched = applyJsonPatch(current, jsonPatch);
-              if (patched) current = patched;
-            }
-            const shallowPatch = fromJsonText<Record<string, unknown>>(rwRule.rewritePatch, {});
-            if (Object.keys(shallowPatch).length > 0) {
-              const parsed = JSON.parse(current.toString('utf8')) as Record<string, unknown>;
-              current = Buffer.from(JSON.stringify({ ...parsed, ...shallowPatch }), 'utf8');
-            }
-            outBuf = current;
-          } catch (e) {
-            skippedNonJson = true;
-            logger.warn(`规则 ${rwRule.id} rewrite 解析失败: ${String(e)}`);
+    const bodyWritable = canRewriteBody(respContentType);
+    const jsonBody = isJsonContentType(respContentType);
+    if (responseRules.length > 0 && !bodyWritable) {
+      // 只有二进制体才记 skipped：头改写/步骤仍会照常执行
+      skippedNonJson = true;
+    }
+    if (responseRules.length > 0 && bodyWritable && jsonBody) {
+      for (const rwRule of responseRules) {
+        if (!capabilitiesOf(rwRule.rewriteMode).legacyFields) continue;
+        try {
+          let current = outBuf;
+          const jsonPatch = fromJsonText<Record<string, unknown> | null>(rwRule.rewriteJsonPatch, null);
+          if (jsonPatch && Object.keys(jsonPatch).length > 0) {
+            const patched = applyJsonPatch(current, jsonPatch);
+            if (patched) current = patched;
           }
+          const shallowPatch = fromJsonText<Record<string, unknown>>(rwRule.rewritePatch, {});
+          if (Object.keys(shallowPatch).length > 0) {
+            const parsed = JSON.parse(current.toString('utf8')) as Record<string, unknown>;
+            current = Buffer.from(JSON.stringify({ ...parsed, ...shallowPatch }), 'utf8');
+          }
+          outBuf = current;
+        } catch (e) {
+          logger.warn(`规则 ${rwRule.id} rewrite 解析失败: ${String(e)}`);
         }
       }
     }
@@ -1320,6 +1359,11 @@ export function createProxyMiddleware(app: INestApplication) {
     const setCookies = up.headers['set-cookie'];
     const cookieList = setCookies ? (Array.isArray(setCookies) ? setCookies : [setCookies]) : null;
 
+    // 响应期步骤必须基于 responseRules（含响应条件规则）重新计算：
+    // allSteps 是请求期基于 reqRewriteRules 算的，响应条件规则的步骤根本不在里面。
+    const resSteps = responseRules
+      .filter((r) => capabilitiesOf(r.rewriteMode).steps)
+      .flatMap((r) => parseRewriteSteps(r.rewriteSteps));
     const resWs: RewriteWorkspace = {
       reqHeaders: fwdHeaders,
       resHeaders: resHeadersRaw,
@@ -1331,12 +1375,17 @@ export function createProxyMiddleware(app: INestApplication) {
     rewriteCtx.vars = resWs.vars;
     try {
       for (const rwRule of responseRules) {
+        if (!capabilitiesOf(rwRule.rewriteMode).headers) continue;
         const cfg = fromJsonText<ResHeaderConfig | null>(rwRule.rewriteResHeaders, null);
         if (cfg && typeof cfg === 'object' && cfg.mode) {
           resWs.resHeaders = applyHeaderRewrite(resWs.resHeaders, cfg, rewriteCtx, 'res');
         }
       }
-      runRewriteSteps(allSteps.filter(isResponseStep), resWs, rewriteCtx);
+      // 二进制体不跑体改写步骤（jsonPath/script setBody），但头改写步骤照常
+      const responseSteps = bodyWritable
+        ? resSteps.filter(isResponseStep)
+        : resSteps.filter((s) => isResponseStep(s) && s.op !== 'jsonPath' && s.op !== 'script');
+      runRewriteSteps(responseSteps, resWs, rewriteCtx);
       rewriteCtx.resBody = resWs.resBodyBuf;
       outBuf = Buffer.from(resWs.resBodyBuf, 'utf8');
     } catch (e) {
@@ -1525,18 +1574,6 @@ function parseRewriteSteps(raw: string | null | undefined): RewriteStep[] {
   const parsed = fromJsonText<unknown>(raw, []);
   if (!Array.isArray(parsed)) return [];
   return parsed.filter((s): s is RewriteStep => !!s && typeof s === 'object' && typeof (s as { op?: unknown }).op === 'string');
-}
-
-/** 请求阶段跑：变量、延迟、请求头步骤、body 步骤 */
-function isRequestStep(step: RewriteStep): boolean {
-  if (step.op === 'setVar' || step.op === 'delay' || step.op === 'jsonPath') return true;
-  return 'dir' in step && step.dir === 'req';
-}
-
-/** 响应阶段跑：响应头步骤、body 步骤（setVar/delay 已在请求阶段执行） */
-function isResponseStep(step: RewriteStep): boolean {
-  if (step.op === 'jsonPath') return true;
-  return 'dir' in step && step.dir === 'res';
 }
 
 /** 原生 ServerResponse 没有 express 的 status/json，这里补一个 */

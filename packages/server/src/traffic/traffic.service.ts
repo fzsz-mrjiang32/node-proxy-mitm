@@ -476,14 +476,15 @@ export class TrafficService implements OnModuleInit {
         const eg = process.env.IP_GEO_ENABLED === '0' ? null : await lookupGeo(input.egressIp).catch(() => null);
         egressIpGeo = eg ? `${eg.country}${eg.region ? ' ' + eg.region : ''}${eg.city ? ' ' + eg.city : ''}`.trim() : '';
       }
-      // 打码开关（F10.10）：调用方显式传入优先；未传时读 AppConfig（热生效）。
-      // 关=仅放宽请求/响应体，headers 无条件打码（隐私头打码永不放松）。
+      // G10 可选脱敏开关（设置页 maskSensitiveBody，热生效）：
+      // 调用方显式传入优先；未传时读 AppConfig。默认关闭=明文落库（v0.10.0 起的默认行为），
+      // 开启后请求/响应体在落库前打码。隐私请求头仍无条件打码（redactHeaders，安全底线不受影响）。
       let maskBody = input.maskBody;
       if (maskBody === undefined) {
         try {
           maskBody = (await this.appConfig.get()).maskSensitiveBody;
         } catch {
-          maskBody = true;
+          maskBody = false;
         }
       }
       const reqText = input.reqBody ? input.reqBody.toString('utf8') : null;

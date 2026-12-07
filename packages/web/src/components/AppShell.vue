@@ -4,7 +4,7 @@ import { RouterView, useRoute, useRouter } from 'vue-router';
 import { Moon, Sunny } from '@element-plus/icons-vue';
 import LucideIcon from './LucideIcon.vue';
 import { locale, setLocale, t, type Locale } from '../i18n';
-import { APP_VERSION } from '../version';
+import { useAppVersion } from '../composables/useAppVersion';
 import { useAuthStore } from '../stores/auth';
 import { resolveDockHidden, useThemeStore } from '../stores/theme';
 
@@ -12,6 +12,7 @@ const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
 const theme = useThemeStore();
+const { display: appVersion } = useAppVersion();
 
 interface NavItem {
   path: string;
@@ -20,6 +21,8 @@ interface NavItem {
   icon: string;
   /** 精确匹配（子页导航时避免父项一直高亮） */
   exact?: boolean;
+  /** 是否出现在移动端底栏（与侧栏同源，统一 5 项） */
+  dock?: boolean;
 }
 
 interface NavGroup {
@@ -28,53 +31,54 @@ interface NavGroup {
 }
 
 /**
- * v0.9.0 导航大合并（F10.1/F10.11）：dock 收敛入口，
- * 原统计/插件/关于/规则组/IP 身份等入口下沉为页内 Tab 或设置 section。
- * v0.9.5 反馈恢复：端口 / DNS 以 GatewayView 页内 pane 形式回到侧栏（/gateway?tab=ports|dns）。
+ * v0.10.0 导航收敛（G1/E1）：手机与电脑统一 5 项、同源数据。
+ * 5 项：总览 / 流量 / 规则 / 站点 / 设置。
+ * - 策略编辑器并入「规则」页 Tab（?tab=strategy）；
+ * - 端口 / DNS 并入「站点」页 Tab（?tab=ports|dns）；
+ * - 会话 / 文件 / IP 身份作为「设置」页或站点页内的入口（不再占主导航）。
+ * 侧栏可折叠（状态持久化到 localStorage），底栏从同一份 navItems 过滤生成，杜绝两套清单漂移。
  */
 const navGroups: NavGroup[] = [
   {
     key: 'nav.groupCore',
     items: [
-      { path: '/', key: 'nav.overview', icon: 'layout-dashboard', exact: true },
-      { path: '/traffic', key: 'nav.traffic', icon: 'activity' },
-      { path: '/rules', key: 'nav.rules', icon: 'filter' },
-      // F13：getUserStrategy 策略编辑器（原稿 → 表单/JSON 双视图 → 生成新策略）
-      { path: '/strategy', key: 'nav.strategy', icon: 'braces' },
+      { path: '/', key: 'nav.overview', icon: 'layout-dashboard', exact: true, dock: true },
+      { path: '/traffic', key: 'nav.traffic', icon: 'activity', dock: true },
+      { path: '/rules', key: 'nav.rules', icon: 'filter', dock: true },
     ],
   },
   {
     key: 'nav.groupGateway',
-    items: [
-      { path: '/gateway', key: 'nav.gatewaySites', icon: 'globe', exact: true },
-      { path: '/gateway?tab=ports', key: 'nav.ports', icon: 'server' },
-      { path: '/gateway?tab=dns', key: 'nav.dns', icon: 'network' },
-    ],
-  },
-  {
-    key: 'nav.groupUsers',
-    items: [{ path: '/sessions', key: 'nav.sessions', icon: 'users' }],
-  },
-  {
-    key: 'nav.groupManage',
-    items: [{ path: '/files', key: 'nav.files', icon: 'file' }],
+    items: [{ path: '/gateway', key: 'nav.gatewaySites', icon: 'globe', exact: true, dock: true }],
   },
   {
     key: 'nav.groupSettings',
-    items: [{ path: '/settings', key: 'nav.settings', icon: 'settings', exact: true }],
+    items: [{ path: '/settings', key: 'nav.settings', icon: 'settings', exact: true, dock: true }],
   },
 ];
 
 const navItems = navGroups.flatMap((g) => g.items);
+/** 底栏与侧栏同源：筛 dock 标记，永远 5 项 */
+const dockPrimary: NavItem[] = navItems.filter((i) => i.dock);
 
-/**
- * 移动端底栏 7 入口 + 主题切换（v0.9.5 反馈恢复：文件管理回到底栏；≤7 个核心入口）。
- * 360px 宽下 7 图标 + 分隔线 + 主题切换仍单行不换行（极窄屏有压缩样式兜底）。
- */
-const DOCK_PRIMARY_PATHS = ['/', '/traffic', '/rules', '/sessions', '/gateway', '/files', '/settings'];
-const dockPrimary: NavItem[] = DOCK_PRIMARY_PATHS.map(
-  (path) => navItems.find((item) => item.path === path),
-).filter((item): item is NavItem => Boolean(item));
+/** 侧栏折叠状态（持久化，记忆用户选择） */
+const SIDEBAR_COLLAPSED_KEY = 'cloudctl.sidebarCollapsed';
+const sidebarCollapsed = ref(false);
+onMounted(() => {
+  try {
+    sidebarCollapsed.value = localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === '1';
+  } catch {
+    /* localStorage 不可用时忽略 */
+  }
+});
+function toggleSidebar(): void {
+  sidebarCollapsed.value = !sidebarCollapsed.value;
+  try {
+    localStorage.setItem(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed.value ? '1' : '0');
+  } catch {
+    /* 忽略 */
+  }
+}
 
 const locales: Locale[] = ['zh', 'en'];
 
@@ -225,25 +229,31 @@ onUnmounted(() => observer?.disconnect());
 </script>
 
 <template>
-  <div class="shell">
+  <div class="shell" :class="{ 'sidebar-collapsed': sidebarCollapsed }">
     <div class="blobs" aria-hidden="true">
       <div class="blob blob--blue"></div>
       <div class="blob blob--green"></div>
     </div>
 
-    <!-- 桌面侧栏 -->
-    <aside class="sidebar">
+    <!-- 桌面侧栏（v0.10.0：可折叠，状态记忆） -->
+    <aside class="sidebar" :class="{ 'is-collapsed': sidebarCollapsed }">
       <div class="brand">
         <div class="logo">
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5v-9Z" stroke="currentColor" stroke-width="1.7" />
-            <path d="M8 10.2h8M8 13.8h5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
-          </svg>
+          <LucideIcon name="cloud" :size="17" />
         </div>
         <div class="brand-text">
           <div class="brand-name">{{ t('app.name') }}</div>
-          <div class="brand-ver mono">{{ APP_VERSION }}</div>
+          <div class="brand-ver mono">{{ appVersion }}</div>
         </div>
+        <button
+          class="sidebar-collapse"
+          type="button"
+          :title="sidebarCollapsed ? t('nav.expandSidebar') : t('nav.collapseSidebar')"
+          :aria-label="sidebarCollapsed ? t('nav.expandSidebar') : t('nav.collapseSidebar')"
+          @click="toggleSidebar"
+        >
+          <LucideIcon name="menu" :size="15" />
+        </button>
       </div>
 
       <nav class="nav">
@@ -474,10 +484,60 @@ onUnmounted(() => observer?.disconnect());
   text-align: center;
 }
 
+/* ---------- v0.10.0 G1：侧栏折叠 ---------- */
+.sidebar-collapse {
+  margin-left: auto;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--muted);
+  cursor: pointer;
+  transition: color 0.2s, border-color 0.2s;
+}
+.sidebar-collapse:hover {
+  color: var(--accent, #409eff);
+  border-color: var(--accent, #409eff);
+}
+.shell.sidebar-collapsed .sidebar {
+  width: 60px;
+  padding-left: 10px;
+  padding-right: 10px;
+}
+.shell.sidebar-collapsed .brand-text,
+.shell.sidebar-collapsed .nav-group-label,
+.shell.sidebar-collapsed .nav-item span,
+.shell.sidebar-collapsed .sidebar-foot .theme-toggle span,
+.shell.sidebar-collapsed .sidebar-foot .copy,
+.shell.sidebar-collapsed .sidebar-foot .logout {
+  display: none;
+}
+.shell.sidebar-collapsed .brand {
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+.shell.sidebar-collapsed .nav-item {
+  justify-content: center;
+}
+.shell.sidebar-collapsed .sidebar-foot .theme-toggle,
+.shell.sidebar-collapsed .sidebar-foot .logout {
+  justify-content: center;
+  width: 100%;
+}
+.shell.sidebar-collapsed .main {
+  margin-left: 60px;
+}
+
 /* ---------- 主区域 ---------- */
 .main {
   margin-left: 232px;
   min-height: 100vh;
+  transition: margin-left 0.2s ease;
 }
 .content {
   max-width: 1180px;
@@ -638,7 +698,8 @@ onUnmounted(() => observer?.disconnect());
   .sidebar {
     display: none;
   }
-  .main {
+  .main,
+  .shell.sidebar-collapsed .main {
     margin-left: 0;
   }
   .content {

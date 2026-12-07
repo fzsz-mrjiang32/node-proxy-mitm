@@ -328,6 +328,10 @@ KEEP_ITEMS=(
   .env
   packages/server/prisma/data
   packages/server/data
+  # v0.10.0 G3：用户上传目录（rule-assets 在 server/data 下；这里再显式保护独立的 upload 目录，存在才迁）
+  packages/server/upload
+  packages/server/data/upload
+  upload
   .ota-backup
 )
 
@@ -378,7 +382,7 @@ trap rollback ERR
 #     /opt/cloudctl-lab/cloudctl-lab/，外层无 package.json → pnpm install 失败。
 #     快照放 INSTALL_DIR/.ota-backup，随原目录一起 mv 到 OLD_DIR；数据 mv 回来时又随 .ota-backup 一起回来。
 SNAP="$BACKUP_DIR/snapshot-$(date +%s)"
-for rel in .env packages/server/prisma/data packages/server/data; do
+for rel in .env packages/server/prisma/data packages/server/data packages/server/upload packages/server/data/upload upload; do
   if [ -e "$INSTALL_DIR/$rel" ]; then
     mkdir -p "$SNAP/$(dirname "$rel")"
     cp -al "$INSTALL_DIR/$rel" "$SNAP/$rel" 2>/dev/null || cp -a "$INSTALL_DIR/$rel" "$SNAP/$rel" 2>/dev/null || true

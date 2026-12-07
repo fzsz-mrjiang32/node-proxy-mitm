@@ -223,6 +223,13 @@ if [ -d "$DIR/packages/server/data" ]; then
   cp -a "$DIR/packages/server/data" "$BK/rule-assets.$TS"
   log "已备份上传目录 rule-assets（$(find "$DIR/packages/server/data" -type f 2>/dev/null | wc -l) 个文件）"
 fi
+# v0.10.0 G3：独立的 upload 目录（若存在）同样备份，确保升级零丢失
+for up in "$DIR/packages/server/upload" "$DIR/packages/server/data/upload" "$DIR/upload"; do
+  if [ -d "$up" ]; then
+    cp -a "$up" "$BK/upload.$(basename "$up").$TS"
+    log "已备份 upload 目录：$up"
+  fi
+done
 log "已备份 .env 与数据库到 $BK/"
 
 # ---- 3. 下载 manifest 并验签（ed25519 密钥环）+ 取 sha256 ----

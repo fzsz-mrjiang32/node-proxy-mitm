@@ -96,3 +96,51 @@ export function shortCt(contentType: string | null | undefined): string {
   if (!contentType) return '';
   return String(contentType).split(';')[0].trim();
 }
+
+/**
+ * v0.10.0 G11b：Prettier 风格格式化。
+ * JSON → 2 空格缩进；URL 查询串 → 每个参数一行；x-www-form-urlencoded → key = value 逐行。
+ * 其它内容原样返回（不破坏 HTML/纯文本）。
+ */
+export function formatPretty(text: string | null | undefined): string {
+  if (!text) return '';
+  const raw = String(text);
+  // JSON
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    // 继续尝试查询串
+  }
+  // URL（完整地址或纯 query）
+  if (/^(https?:\/\/|\/)/i.test(raw) || raw.includes('=')) {
+    const qIdx = raw.indexOf('?');
+    const query = qIdx >= 0 ? raw.slice(qIdx + 1) : raw.includes('=') ? raw : '';
+    if (query && !/[{}<>]/.test(query)) {
+      const pairs = query.split('&').filter(Boolean);
+      if (pairs.length > 1 || (pairs.length === 1 && pairs[0].includes('='))) {
+        const base = qIdx >= 0 ? raw.slice(0, qIdx + 1) : '';
+        return base + pairs.join('\n  ').replace(/=/g, ' = ');
+      }
+    }
+  }
+  return raw;
+}
+
+/**
+ * v0.10.0 G11c：decodeURIComponent 查看，带容错。
+ * 反复解码最多 3 次（应对多重编码），无法解码的片段原样保留。
+ */
+export function decodeSafely(text: string | null | undefined): string {
+  if (!text) return '';
+  let out = String(text);
+  for (let i = 0; i < 3; i += 1) {
+    try {
+      const next = decodeURIComponent(out);
+      if (next === out) break;
+      out = next;
+    } catch {
+      break;
+    }
+  }
+  return out;
+}

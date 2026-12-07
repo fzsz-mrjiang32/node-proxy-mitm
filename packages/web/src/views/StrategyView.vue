@@ -51,6 +51,32 @@ const catalog = ref<StrategyCatalog | null>(null);
 const templates = ref<StrategyTemplate[]>([]);
 const loading = ref(false);
 const busy = ref(false);
+/** v0.10.0 B3 性能：分组折叠。object[] 大组默认折叠，按需展开，避免首屏挂载上百个字段控件 */
+const collapsedGroups = ref<Set<string>>(new Set());
+/** v0.10.0 B4：大内容导入/解析进度（0-100，null=无进度条） */
+const importProgress = ref<number | null>(null);
+
+function toggleGroup(key: string): void {
+  const next = new Set(collapsedGroups.value);
+  if (next.has(key)) next.delete(key);
+  else next.add(key);
+  collapsedGroups.value = next;
+}
+
+function isGroupCollapsed(key: string): boolean {
+  return collapsedGroups.value.has(key);
+}
+
+/** catalog 到手后，把含 object[] 的大组默认折叠（只初始化一次） */
+function initCollapsedGroups(): void {
+  if (!catalog.value || collapsedGroups.value.size > 0) return;
+  const heavy = new Set<string>();
+  for (const g of catalog.value.groups) {
+    if (g.fields.some((d) => d.type === 'object[]')) heavy.add(g.key);
+  }
+  if (catalog.value.misc.some((d) => d.type === 'object[]')) heavy.add('misc');
+  collapsedGroups.value = heavy;
+}
 
 /** 当前编辑的模板 id（null = 未保存的新草稿） */
 const activeId = ref<string | null>(null);
@@ -118,6 +144,54 @@ function visibleFormFields(groupKey: string, defs: StrategyFieldDef[]): Strategy
   return defs.filter((d) => d.key !== 'preferenceCustom' && d.key !== 'deviceInterfaceFlagList');
 }
 
+/** v0.10.0 G2 动态模块：draft 中不在服务端目录里的顶层键（如「计划」「原因」等自定义字段）。
+ *  这些字段服务端 normalizePolicy 会原样保留，这里让它们也能在表单里编辑，不必切到 JSON 视图。 */
+interface DynamicKey { key: string; kind: 'string' | 'number' | 'bool' | 'json' }
+const DYNAMIC_EXTRA_KEYS = new Set(['preferenceCustom', 'deviceInterfaceFlagList']);
+const dynamicKeys = computed<DynamicKey[]>(() => {
+  const known = new Set(catalog.value?.topLevelKeys ?? []);
+  const out: DynamicKey[] = [];
+  for (const [key, v] of Object.entries(draft)) {
+    if (known.has(key) || DYNAMIC_EXTRA_KEYS.has(key)) continue;
+    let kind: DynamicKey['kind'] = 'string';
+    if (typeof v === 'number') kind = 'number';
+    else if (typeof v === 'boolean') kind = 'bool';
+    else if (v !== null && typeof v === 'object') kind = 'json';
+    out.push({ key, kind });
+  }
+  return out;
+});
+
+/** 新增一个动态字段（用户填的键名），落到 draft 顶层 */
+const newDynamicKey = ref('');
+function addDynamicKey(): void {
+  const key = newDynamicKey.value.trim();
+  if (!key) return;
+  if (key in draft) {
+    ElMessage.warning(t('strategy.dynamicExists'));
+    return;
+  }
+  draft[key] = '';
+  newDynamicKey.value = '';
+}
+
+function removeDynamicKey(key: string): void {
+  delete draft[key];
+}
+
+/** 对象/数组型动态字段用 JSON 文本编辑 */
+function dynamicJsonText(key: string): string {
+  const v = draft[key];
+  return v == null ? '' : JSON.stringify(v, null, 2);
+}
+function setDynamicJson(key: string, text: string): void {
+  try {
+    draft[key] = text.trim() ? JSON.parse(text) : null;
+  } catch {
+    // 输入未成形时忽略，避免编辑中间态抛错
+  }
+}
+
 const errorCount = computed(() => issues.value.filter((i) => i.level === 'error').length);
 const warnCount = computed(() => issues.value.filter((i) => i.level === 'warn').length);
 
@@ -157,11 +231,17 @@ async function loadTemplates(): Promise<void> {
   }
 }
 
+/**
+ * v0.10.0 性能优化：目录与模板列表并行拉取（原来串行，两者互不依赖），
+ * 目录仅首次加载（缓存）。大字段渲染用分组折叠按需展开，避免首屏一次性挂上百个编辑器。
+ */
 async function load(): Promise<void> {
   loading.value = true;
   try {
-    if (!catalog.value) catalog.value = await fetchStrategyCatalog();
-    await loadTemplates();
+    const catalogTask = catalog.value ? Promise.resolve(null) : fetchStrategyCatalog();
+    const [catalogResult] = await Promise.all([catalogTask, loadTemplates()]);
+    if (catalogResult) catalog.value = catalogResult;
+    initCollapsedGroups();
     const trafficId = typeof route.query.traffic === 'string' ? route.query.traffic : '';
     if (trafficId) await importFromTraffic(trafficId);
   } catch (e) {
@@ -174,16 +254,20 @@ async function load(): Promise<void> {
 /** 从流量记录导入（流量页跳过来带 ?traffic=<id>） */
 async function importFromTraffic(trafficId: string): Promise<void> {
   busy.value = true;
+  importProgress.value = 20;
   try {
     const r = await strategyFromTraffic(trafficId);
+    importProgress.value = 90;
     applyParsed(r);
     activeId.value = null;
     templateName.value = strategyName.value || t('strategy.untitled');
+    importProgress.value = 100;
     ElMessage.success(t('strategy.imported'));
   } catch (e) {
     handleError(e);
   } finally {
     busy.value = false;
+    window.setTimeout(() => (importProgress.value = null), 400);
   }
 }
 
@@ -213,15 +297,19 @@ async function openPaste(): Promise<void> {
     const raw = String(value ?? '').trim();
     if (!raw) return;
     busy.value = true;
+    importProgress.value = 20;
     const r = await parseStrategy(raw);
+    importProgress.value = 90;
     applyParsed(r);
     activeId.value = null;
     templateName.value = strategyName.value || t('strategy.untitled');
+    importProgress.value = 100;
     if (!r.ok) ElMessage.warning(t('strategy.parseFailed'));
   } catch (e) {
     if (e !== 'cancel' && e !== 'close') handleError(e);
   } finally {
     busy.value = false;
+    window.setTimeout(() => (importProgress.value = null), 400);
   }
 }
 
@@ -463,6 +551,14 @@ onMounted(load);
       </template>
     </PageHeader>
 
+    <!-- v0.10.0 B4：大内容导入/解析进度反馈。解析为服务端一次性调用，用不确定态进度条 -->
+    <div v-if="busy || importProgress !== null" class="import-progress" role="status">
+      <div class="import-progress-track">
+        <div class="import-progress-bar" :style="{ width: importProgress === null ? '35%' : `${importProgress}%` }" />
+      </div>
+      <span class="import-progress-text">{{ t('strategy.importing') }}</span>
+    </div>
+
     <div class="strategy-layout">
       <!-- 左：模板库 -->
       <aside class="tpl-pane">
@@ -513,30 +609,86 @@ onMounted(load);
               <template v-if="catalog">
                 <p class="form-tip">{{ t('strategy.specialTabsTip') }}</p>
                 <div v-for="group in catalog.groups" :key="group.key" class="form-group">
-                  <div class="form-group-head">
+                  <div
+                    class="form-group-head form-group-head--toggle"
+                    :class="{ 'is-collapsed': isGroupCollapsed(group.key) }"
+                    @click="toggleGroup(group.key)"
+                  >
+                    <span class="group-caret">{{ isGroupCollapsed(group.key) ? '▸' : '▾' }}</span>
                     <span class="form-group-title">{{ group.label }}</span>
                     <span class="form-group-hint">{{ group.hint }}</span>
+                    <span class="group-count">{{ visibleFormFields(group.key, group.fields).length }}</span>
                   </div>
-                  <StrategyField
-                    v-for="def in visibleFormFields(group.key, group.fields)"
-                    :key="def.key"
-                    :def="def"
-                    :target="draft"
-                    :depth="0"
-                  />
+                  <template v-if="!isGroupCollapsed(group.key)">
+                    <StrategyField
+                      v-for="def in visibleFormFields(group.key, group.fields)"
+                      :key="def.key"
+                      :def="def"
+                      :target="draft"
+                      :depth="0"
+                    />
+                  </template>
                 </div>
                 <div class="form-group">
-                  <div class="form-group-head">
+                  <div
+                    class="form-group-head form-group-head--toggle"
+                    :class="{ 'is-collapsed': isGroupCollapsed('misc') }"
+                    @click="toggleGroup('misc')"
+                  >
+                    <span class="group-caret">{{ isGroupCollapsed('misc') ? '▸' : '▾' }}</span>
                     <span class="form-group-title">{{ t('strategy.miscGroup') }}</span>
                     <span class="form-group-hint">{{ t('strategy.miscHint') }}</span>
+                    <span class="group-count">{{ visibleFormFields('misc', catalog.misc).length }}</span>
                   </div>
-                  <StrategyField
-                    v-for="def in visibleFormFields('misc', catalog.misc)"
-                    :key="def.key"
-                    :def="def"
-                    :target="draft"
-                    :depth="0"
-                  />
+                  <template v-if="!isGroupCollapsed('misc')">
+                    <StrategyField
+                      v-for="def in visibleFormFields('misc', catalog.misc)"
+                      :key="def.key"
+                      :def="def"
+                      :target="draft"
+                      :depth="0"
+                    />
+                  </template>
+                </div>
+
+                <!-- v0.10.0 G2 动态模块：目录外的自定义顶层字段（如「计划」「原因」） -->
+                <div class="form-group dynamic-group">
+                  <div class="form-group-head">
+                    <span class="form-group-title">{{ t('strategy.dynamicTitle') }}</span>
+                    <span class="form-group-hint">{{ t('strategy.dynamicHint') }}</span>
+                  </div>
+                  <div v-if="dynamicKeys.length === 0" class="dynamic-empty">{{ t('strategy.dynamicEmpty') }}</div>
+                  <div v-for="dk in dynamicKeys" :key="dk.key" class="dynamic-row">
+                    <label class="dynamic-key mono" :title="dk.key">{{ dk.key }}</label>
+                    <el-input
+                      v-if="dk.kind === 'string'"
+                      v-model="draft[dk.key] as string"
+                      size="small"
+                      class="sf-input"
+                    />
+                    <el-input-number
+                      v-else-if="dk.kind === 'number'"
+                      v-model="draft[dk.key] as number"
+                      size="small"
+                      :controls="false"
+                      class="sf-input sf-input--num"
+                    />
+                    <el-switch v-else-if="dk.kind === 'bool'" v-model="draft[dk.key] as boolean" />
+                    <el-input
+                      v-else
+                      :model-value="dynamicJsonText(dk.key)"
+                      @update:model-value="setDynamicJson(dk.key, $event)"
+                      type="textarea"
+                      :rows="3"
+                      size="small"
+                      class="sf-input mono"
+                    />
+                    <button class="btn btn--sm btn--danger" @click="removeDynamicKey(dk.key)">{{ t('common.delete') }}</button>
+                  </div>
+                  <div class="dynamic-add">
+                    <el-input v-model="newDynamicKey" size="small" :placeholder="t('strategy.dynamicKeyPh')" @keyup.enter="addDynamicKey" />
+                    <button class="btn btn--sm" :disabled="!newDynamicKey.trim()" @click="addDynamicKey">{{ t('strategy.addItem') }}</button>
+                  </div>
                 </div>
               </template>
               <div v-else class="form-loading">{{ t('common.loading') }}</div>
@@ -829,6 +981,40 @@ onMounted(load);
   overflow: auto;
   padding-right: 4px;
 }
+/* v0.10.0 B4：导入进度条 */
+.import-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  margin-bottom: 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: var(--field);
+}
+.import-progress-track {
+  flex: 1;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--hover-bg);
+  overflow: hidden;
+}
+.import-progress-bar {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent, #409eff);
+  transition: width 0.25s ease;
+  animation: import-pulse 1.1s ease-in-out infinite;
+}
+@keyframes import-pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+.import-progress-text {
+  font-size: 12px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
 .form-tip {
   font-size: 12px;
   color: var(--text-2);
@@ -846,6 +1032,65 @@ onMounted(load);
   align-items: baseline;
   gap: 10px;
   margin-bottom: 4px;
+}
+/* v0.10.0 B3：分组折叠头 */
+.form-group-head--toggle {
+  cursor: pointer;
+  user-select: none;
+  padding: 2px 0;
+}
+.form-group-head--toggle:hover .form-group-title {
+  color: var(--accent, var(--text-1));
+}
+.form-group-head--toggle.is-collapsed {
+  margin-bottom: 0;
+}
+.group-caret {
+  display: inline-block;
+  width: 12px;
+  font-size: 11px;
+  color: var(--text-3);
+  flex: none;
+}
+.group-count {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--text-3);
+  background: var(--hover-bg);
+  border-radius: 999px;
+  padding: 1px 7px;
+  flex: none;
+}
+/* v0.10.0 G2 动态模块面板 */
+.dynamic-group {
+  border-style: dashed;
+}
+.dynamic-empty {
+  font-size: 12px;
+  color: var(--text-3);
+  padding: 6px 0;
+}
+.dynamic-row {
+  display: grid;
+  grid-template-columns: 120px minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  padding: 5px 0;
+}
+.dynamic-key {
+  font-size: 12px;
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dynamic-add {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+.dynamic-add .el-input {
+  flex: 1;
 }
 .form-group-title {
   font-size: 13px;

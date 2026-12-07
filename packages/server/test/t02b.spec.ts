@@ -204,6 +204,8 @@ describe('F9.1 会话批量接口', () => {
     const ipMeta = { isWhitelisted: vi.fn().mockResolvedValue(false) };
     const traffic = { exportResponses: vi.fn().mockResolvedValue('{"count":1}') };
     const prisma = { trafficLog: { findMany: vi.fn().mockResolvedValue([{ clientIp: '1.1.1.1' }]) } };
+    // v0.10.0：封禁范围默认 user（只封设备不封 IP）；测试可覆盖为 userAndIp 验证封 IP 路径
+    const appConfig = { get: vi.fn().mockResolvedValue({ banScope: 'userAndIp' }) };
     const audit = { record: vi.fn() };
     const resolver = new SessionsResolver(
       sessionsService as never,
@@ -212,9 +214,10 @@ describe('F9.1 会话批量接口', () => {
       ipMeta as never,
       traffic as never,
       prisma as never,
+      appConfig as never,
       audit as never,
     );
-    return { resolver, sessionsService, bannedService, bannedIps, ipMeta, traffic, prisma, audit };
+    return { resolver, sessionsService, bannedService, bannedIps, ipMeta, traffic, prisma, appConfig, audit };
   }
 
   it('exportSessionsResponses 按会话 deviceKey 导出并审计', async () => {
@@ -247,6 +250,16 @@ describe('F9.1 会话批量接口', () => {
     expect(audit.record).toHaveBeenCalledWith(
       expect.objectContaining({ action: 'session.banDevicesBatch' }),
     );
+  });
+
+  it('banSessionDevices 默认 user 范围只封设备、绝不封 IP（v0.10.0）', async () => {
+    const { resolver, appConfig, bannedService, bannedIps, prisma } = makeResolver();
+    appConfig.get.mockResolvedValueOnce({ banScope: 'user' });
+    expect(await resolver.banSessionDevices(['s1', 's2'], 'spam')).toEqual({ count: 2 });
+    expect(bannedService.banMany).toHaveBeenCalledWith(['d1'], 'spam');
+    // 只封设备：IP 查询与封禁都不该发生
+    expect(prisma.trafficLog.findMany).not.toHaveBeenCalled();
+    expect(bannedIps.ban).not.toHaveBeenCalled();
   });
 
   it('kickSessions 复用 KickService 并补审计', async () => {

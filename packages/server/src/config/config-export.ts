@@ -21,6 +21,7 @@ export const CONFIG_EXPORT_FIELDS = [
   'theme',
   'minErrorSamples',
   'bannedDefaultMethod',
+  'banScope',
   'otaBaseUrl',
   'otaShareCode',
   'cookieSecure',

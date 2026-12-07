@@ -71,6 +71,11 @@ function makePrisma() {
         if (matches(row, v as Record<string, unknown>)) return false;
         continue;
       }
+      // Prisma 的 `field: null` = SQL IS NULL：mock 里缺省字段是 undefined，需等同 null 处理
+      if (v === null) {
+        if (row[k] != null) return false;
+        continue;
+      }
       if (v && typeof v === 'object' && !Array.isArray(v)) {
         const op = v as Record<string, unknown>;
         if ('in' in op && !(op.in as unknown[]).includes(row[k])) return false;

@@ -1,6 +1,7 @@
 import { applyObjectPatch } from '../json-patch';
 import { isProtectedHeader } from './header-rewrite';
 import { safeRegExp } from './regex-guard';
+import { runRewriteScript } from './script-sandbox';
 import { resolveTemplate } from './variables';
 import type { RewriteContext, RewriteStep, RewriteWorkspace } from './types';
 
@@ -122,6 +123,11 @@ export function runRewriteSteps(
           if (actual <= 0) break;
           totalDelay += actual;
           waitMs(actual);
+          break;
+        }
+        case 'script': {
+          // vm 沙箱执行；只跑阶段匹配的脚本（req/res 由调用方过滤，这里再兜底一次）
+          runRewriteScript(step.code, ctx, ws);
           break;
         }
         default:

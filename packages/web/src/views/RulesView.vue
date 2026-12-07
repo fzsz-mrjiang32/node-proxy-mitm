@@ -9,6 +9,8 @@ import RuleGroupsView from './RuleGroupsView.vue';
 import WafAccessTab from '../components/WafAccessTab.vue';
 // Monaco 按需加载（打开规则弹窗时才拉取编辑器 chunk）
 const CodeEditor = defineAsyncComponent(() => import('../components/CodeEditor.vue'));
+// v0.10.0：策略编辑器并入规则页 Tab，按需加载避免拖慢规则列表首屏
+const StrategyView = defineAsyncComponent(() => import('./StrategyView.vue'));
 import ConditionEditor from '../components/rewrite/ConditionEditor.vue';
 import RewriteToolsPanel from '../components/rewrite/RewriteToolsPanel.vue';
 import { formatBytes, gql, listManagedFiles, uploadRuleAsset, ruleDryRun } from '../api';
@@ -38,11 +40,29 @@ const saving = ref(false);
 const dialogOpen = ref(false);
 const editingId = ref<string | null>(null);
 
+/** G4 新建向导：第一步选规则类型，选定后进入表单且类型锁定 */
+const wizardStep = ref<'type' | 'form'>('form');
+/** G4 规则类型清单（新建向导用） */
+const actionTypes = [
+  { value: 'mock', labelKey: 'rules.interceptAndReturn', descKey: 'wizard.mockDesc' },
+  { value: 'rewrite', labelKey: 'rules.rewrite', descKey: 'wizard.rewriteDesc' },
+  { value: 'passthrough', labelKey: 'rules.passthrough', descKey: 'wizard.passthroughDesc' },
+  { value: 'drop', labelKey: 'rules.actionDrop', descKey: 'wizard.dropDesc' },
+  { value: 'redirect', labelKey: 'rules.actionRedirect', descKey: 'wizard.redirectDesc' },
+  { value: 'block', labelKey: 'rules.actionBlock', descKey: 'wizard.blockDesc' },
+] as const;
+
+function chooseActionType(value: string): void {
+  form.action = value;
+  wizardStep.value = 'form';
+  dialogTab.value = value === 'rewrite' ? 'rewrite' : 'basic';
+}
+
 /**
  * F10.1 页内 Tab：规则 / 规则组 / WAF 访问控制，状态走 ?tab=（可直达可分享）。
  * 旧 /rule-groups 路由由 router redirect 到 /rules?tab=groups。
  */
-const pageTab = useQueryTab('tab', ['rules', 'groups', 'waf'], 'rules');
+const pageTab = useQueryTab('tab', ['rules', 'groups', 'waf', 'strategy'], 'rules');
 
 /** 移动端 ↑↓ 排序按钮已删除（F10.2）：触屏统一长按 300ms 拖拽 */
 const isMobile = useIsMobile();
@@ -78,7 +98,7 @@ const form = reactive({
   delayMs: 0,
   note: '',
   scopeSiteIds: [] as string[],
-  rewriteMode: 'LEGACY',
+  rewriteMode: 'AUTO',
   rewriteReqHeaders: '{}',
   rewriteResHeaders: '{}',
   rewriteVariables: '{}',
@@ -216,7 +236,7 @@ function openCreate(): void {
     delayMs: 0,
     note: '',
     scopeSiteIds: [],
-    rewriteMode: 'LEGACY',
+    rewriteMode: 'AUTO',
     rewriteReqHeaders: '{}',
     rewriteResHeaders: '{}',
     rewriteVariables: '{}',
@@ -244,6 +264,7 @@ function openCreate(): void {
   fileSize.value = null;
   fileName.value = '';
   dialogTab.value = 'basic';
+  wizardStep.value = 'type';
   dialogOpen.value = true;
 }
 
@@ -288,6 +309,7 @@ function openEdit(rule: Rule): void {
   fileSize.value = null;
   fileName.value = '';
   dialogTab.value = 'basic';
+  wizardStep.value = 'form';
   dialogOpen.value = true;
 }
 
@@ -497,19 +519,29 @@ async function toggle(rule: Rule): Promise<void> {
 async function persistOrder(next: Rule[]): Promise<void> {
   const priorityById = new Map<string, number>();
   next.forEach((r, i) => priorityById.set(r.id, (i + 1) * 10));
-  // 过滤视图下只更新可见规则，未过滤的规则保持原优先级
+  // 修复「排序提不起来」：旧实现只改 allRules 的副本，却把 next 里的旧 priority 提交给后端，
+  // 导致 reorderRules 收到的全是旧值 → 刷新后顺序回弹。现在提交与展示都用新的 priority。
+  const items = next.map((r, i) => ({ id: r.id, priority: (i + 1) * 10 }));
   allRules.value = allRules.value.map((r) =>
     priorityById.has(r.id) ? { ...r, priority: priorityById.get(r.id) ?? r.priority } : r,
   );
   try {
-    await gql(`mutation($items: [PriorityInput!]!) { reorderRules(items: $items) }`, {
-      items: next.map((r) => ({ id: r.id, priority: r.priority })),
-    });
+    await gql(`mutation($items: [PriorityInput!]!) { reorderRules(items: $items) }`, { items });
     ElMessage.success(t('common.saved'));
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
     await load();
   }
+}
+
+/** 电脑端旧版 ↑↓ 排序：把第 i 条与相邻条交换后持久化 */
+async function moveBy(i: number, delta: number): Promise<void> {
+  const to = i + delta;
+  if (to < 0 || to >= rules.value.length) return;
+  const next = [...rules.value];
+  const [moved] = next.splice(i, 1);
+  next.splice(to, 0, moved);
+  await persistOrder(next);
 }
 
 const dragIndex = ref<number | null>(null);
@@ -581,6 +613,47 @@ function onCardClick(rule: Rule): void {
   // 长按拖拽刚结束：吞掉补发的 click，避免拖完直接打开编辑弹窗
   if (Date.now() - lastReorderAt < 500) return;
   openEdit(rule);
+}
+
+/* ---------------------------- G6 批量排序对话框 ---------------------------- */
+/** 选中规则按当前列表顺序排列（用于弹窗展示与瞬移） */
+const batchSortOpen = ref(false);
+const batchSortIds = ref<string[]>([]);
+const batchSortRules = computed<Rule[]>(() =>
+  batchSortIds.value
+    .map((id) => rules.value.find((r) => r.id === id))
+    .filter((r): r is Rule => Boolean(r)),
+);
+
+function openBatchSort(): void {
+  if (!selectedIds.value.length) return;
+  // 按当前展示顺序排列选中的规则
+  batchSortIds.value = rules.value.filter((r) => selectedIds.value.includes(r.id)).map((r) => r.id);
+  batchSortOpen.value = true;
+}
+
+/** 弹窗里点「↑」：把第 i 条瞬移到第 i-1 条之前，并把新顺序写回 priority */
+async function sortMoveUp(i: number): Promise<void> {
+  if (i <= 0) return;
+  const ids = [...batchSortIds.value];
+  const [moved] = ids.splice(i, 1);
+  ids.splice(i - 1, 0, moved);
+  batchSortIds.value = ids;
+
+  // 选中的规则占据列表里原先的几个位置（槽位）。把它们按新顺序填回这些槽位，
+  // 其余规则原地不动；然后整体重算 priority，避免与未选中规则冲突。
+  const selectedSet = new Set(ids);
+  const slots: number[] = [];
+  allRules.value.forEach((r, idx) => {
+    if (selectedSet.has(r.id)) slots.push(idx);
+  });
+  const byId = new Map(allRules.value.map((r) => [r.id, r]));
+  const next = [...allRules.value];
+  slots.forEach((slot, k) => {
+    const rule = byId.get(ids[k]);
+    if (rule) next[slot] = rule;
+  });
+  await persistOrder(next);
 }
 
 function selectAll(): void {
@@ -793,6 +866,8 @@ const RULE_TABS = [
   { to: '/rules?tab=rules', key: 'nav.rules' },
   { to: '/rules?tab=groups', key: 'nav.ruleGroups' },
   { to: '/rules?tab=waf', key: 'nav.wafAccess' },
+  // v0.10.0：策略编辑器入口下沉到规则页，手机端从「规则」Tab 即可进入
+  { to: '/rules?tab=strategy', key: 'nav.strategy' },
 ];
 
 onMounted(() => {
@@ -932,6 +1007,11 @@ onMounted(() => {
         </div>
 
         <div v-if="!batchMode" class="rule-side" @click.stop>
+          <!-- G5：电脑端恢复旧版 ↑↓ 即时排序按钮（拖拽"提不起来"时的可靠替代） -->
+          <div v-if="!touchUI" class="order-btns">
+            <button class="btn btn--sm btn--icon" :disabled="i === 0" :title="t('rules.moveUp')" @click="moveBy(i, -1)">↑</button>
+            <button class="btn btn--sm btn--icon" :disabled="i === rules.length - 1" :title="t('rules.moveDown')" @click="moveBy(i, 1)">↓</button>
+          </div>
           <el-switch v-model="rule.enabled" @change="toggle(rule)" />
           <button class="btn btn--sm" @click="openEdit(rule)">{{ t('common.edit') }}</button>
         </div>
@@ -954,6 +1034,10 @@ onMounted(() => {
           </button>
         </div>
         <div class="batch-dock-actions">
+          <!-- G6：批量排序对话框（电脑/手机都能开，放在工具条最前） -->
+          <button class="btn btn--sm" :disabled="!selectedIds.length" @click="openBatchSort">
+            {{ t('batch.sort') }}
+          </button>
           <button class="btn btn--sm" :disabled="!selectedIds.length" @click="batch('batchToggleRules', { enabled: true })">
             {{ t('batch.enable') }}
           </button>
@@ -990,7 +1074,25 @@ onMounted(() => {
       :fullscreen="isMobile"
       align-center
     >
-      <el-tabs v-model="dialogTab" class="rule-tabs">
+      <!-- G4 新建向导：第 1 步选规则类型；建完进入表单后类型锁定 -->
+      <div v-if="wizardStep === 'type'" class="wizard-types">
+        <p class="wizard-hint">{{ t('wizard.typeHint') }}</p>
+        <div class="wizard-grid">
+          <button
+            v-for="a in actionTypes"
+            :key="a.value"
+            type="button"
+            class="wizard-card"
+            @click="chooseActionType(a.value)"
+          >
+            <span class="wizard-card-title">{{ t(a.labelKey) }}</span>
+            <span class="wizard-card-desc">{{ t(a.descKey) }}</span>
+          </button>
+        </div>
+        <p class="hint">{{ t('wizard.lockHint') }}</p>
+      </div>
+
+      <el-tabs v-else v-model="dialogTab" class="rule-tabs">
         <!-- ============ 基础设置 ============ -->
         <el-tab-pane :label="t('rules.tabBasic')" name="basic">
           <p class="cat-hint">{{ t('ruleCategories.hint') }}</p>
@@ -1059,7 +1161,7 @@ onMounted(() => {
               <div class="grid-2">
                 <div class="field">
                   <div class="label">{{ t('rules.action') }}</div>
-                <el-select v-model="form.action">
+                <el-select v-model="form.action" :disabled="!!editingId">
                   <el-option :label="t('rules.interceptAndReturn')" value="mock" />
                   <el-option :label="t('rules.rewrite')" value="rewrite" />
                   <el-option :label="t('rules.passthrough')" value="passthrough" />
@@ -1067,6 +1169,7 @@ onMounted(() => {
                   <el-option :label="t('rules.actionRedirect')" value="redirect" />
                   <el-option :label="t('rules.actionBlock')" value="block" />
                 </el-select>
+                  <div v-if="editingId" class="hint">{{ t('wizard.typeLocked') }}</div>
               </div>
               <div class="field">
                 <div class="label">{{ t('rules.delay') }}</div>
@@ -1171,10 +1274,12 @@ onMounted(() => {
               <div class="field">
                 <div class="label">{{ t('rules.rewriteMode') }}</div>
                 <el-select v-model="form.rewriteMode">
+                  <el-option label="AUTO" value="AUTO" />
                   <el-option label="LEGACY" value="LEGACY" />
                   <el-option label="HEADERS" value="HEADERS" />
                   <el-option label="STEPS" value="STEPS" />
                 </el-select>
+                <div class="hint">{{ t('rules.rewriteModeHint') }}</div>
               </div>
 
               <!-- 响应文件：仅 mock / rewrite -->
@@ -1296,7 +1401,7 @@ onMounted(() => {
           <button v-if="editingId" class="btn btn--sm btn--danger" @click="removeRule">{{ t('common.delete') }}</button>
           <span class="grow"></span>
           <button class="btn" @click="dialogOpen = false">{{ t('common.cancel') }}</button>
-          <button class="btn btn--primary" :disabled="saving" @click="save">
+          <button v-if="wizardStep === 'form'" class="btn btn--primary" :disabled="saving" @click="save">
             {{ saving ? t('common.loading') : t('common.save') }}
           </button>
         </div>
@@ -1322,13 +1427,39 @@ onMounted(() => {
         </button>
       </div>
     </el-dialog>
+
+    <!-- ============ G6：批量排序对话框（选中多规则后，规则间放 ↑ 按钮瞬移） ============ -->
+    <el-dialog v-model="batchSortOpen" :title="t('batch.sortTitle')" width="min(520px, 94vw)" align-center>
+      <p class="hint">{{ t('batch.sortHint') }}</p>
+      <div class="batch-sort-list">
+        <div v-for="(r, i) in batchSortRules" :key="r.id" class="batch-sort-row">
+          <span class="batch-sort-no mono">{{ i + 1 }}</span>
+          <span class="batch-sort-name ellipsis" :title="r.name">{{ r.name }}</span>
+          <span class="pill pill--mono">{{ r.priority }}</span>
+          <button
+            class="btn btn--sm btn--icon"
+            :disabled="i === 0"
+            :title="t('rules.moveUp')"
+            @click="sortMoveUp(i)"
+          >↑</button>
+          <!-- 相邻两条之间放置瞬移按钮：把下面那条瞬移到上面那条之前 -->
+          <span v-if="i < batchSortRules.length - 1" class="batch-sort-link" aria-hidden="true">↑</span>
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn" @click="batchSortOpen = false">{{ t('common.done') }}</button>
+      </template>
+    </el-dialog>
     </template>
 
     <!-- ============ Tab 2：规则组（原 /rule-groups 独立页下沉，旧路径 redirect） ============ -->
     <RuleGroupsView v-else-if="pageTab === 'groups'" />
 
     <!-- ============ Tab 3：WAF 访问控制（F10.20/F10.21） ============ -->
-    <WafAccessTab v-else />
+    <WafAccessTab v-else-if="pageTab === 'waf'" />
+
+    <!-- ============ Tab 4：策略编辑器（v0.10.0 从独立导航下沉，手机端可从「规则」Tab 进入） ============ -->
+    <StrategyView v-else-if="pageTab === 'strategy'" />
   </div>
 </template>
 
@@ -1515,6 +1646,96 @@ onMounted(() => {
   align-items: center;
   gap: 8px;
   flex: none;
+}
+
+/* G5 电脑端 ↑↓ 排序按钮 */
+.order-btns {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.order-btns .btn--icon {
+  padding: 2px 8px;
+  line-height: 1.2;
+  min-width: 30px;
+}
+
+/* G4 新建向导类型选择 */
+.wizard-types {
+  padding: 4px 2px 10px;
+}
+.wizard-hint {
+  margin: 0 0 14px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.wizard-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.wizard-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px;
+  text-align: left;
+  border: 1px solid var(--border, rgba(128,128,128,.25));
+  border-radius: 12px;
+  background: var(--card, rgba(128,128,128,.05));
+  cursor: pointer;
+  transition: transform .18s ease, border-color .18s ease, box-shadow .18s ease;
+}
+.wizard-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--accent, #3b82f6);
+  box-shadow: 0 8px 24px rgba(0,0,0,.12);
+}
+.wizard-card-title {
+  font-weight: 700;
+  font-size: 14px;
+}
+.wizard-card-desc {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+@media (max-width: 480px) {
+  .wizard-grid { grid-template-columns: 1fr; }
+}
+
+/* G6 批量排序对话框 */
+.batch-sort-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 56vh;
+  overflow-y: auto;
+}
+.batch-sort-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border, rgba(128,128,128,.25));
+  border-radius: 10px;
+  background: var(--card, rgba(128,128,128,.05));
+}
+.batch-sort-no {
+  color: var(--muted);
+  font-size: 12px;
+  width: 20px;
+  flex: none;
+}
+.batch-sort-name {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+}
+.batch-sort-link {
+  color: var(--muted);
+  font-size: 11px;
+  transform: rotate(180deg);
 }
 
 .cat-hint {

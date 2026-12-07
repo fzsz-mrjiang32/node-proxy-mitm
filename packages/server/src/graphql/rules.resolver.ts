@@ -9,12 +9,13 @@ import { RuleGroupService, mergeRuleDefaults } from '../rules/rule-group.service
 import { RuleStatsService } from '../rules/rule-stats.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { validateCondition } from '../common/rewrite/conditions';
+import { validateRewriteScript } from '../common/rewrite/script-sandbox';
+import { normalizeRewriteMode } from '../common/rewrite/phases';
 import { hasControlChar } from '../common/text-guard';
 import { validateExternalTargetUrl } from '../common/ssrf';
 import { auditMeta } from '../common/audit-context';
 import { AuditService } from '../audit/audit.service';
 import { isRuleMatch } from '../common/rule-match';
-import { parseStringArray } from '../common/json-field';
 import {
   BatchResultModel,
   CreateRuleInput,
@@ -230,7 +231,7 @@ function normalizeJsonObject(text: string | null | undefined, field: string, fal
   }
 }
 
-/** 归一化 JSON 数组字段（rewriteSteps）；空值用 '[]' */
+/** 归一化 JSON 数组字段（rewriteSteps）；空值用 '[]'；脚本步骤保存时试编译 */
 function normalizeJsonArray(text: string | null | undefined, field: string): string {
   if (text === undefined || text === null || text.trim() === '') return '[]';
   try {
@@ -238,11 +239,24 @@ function normalizeJsonArray(text: string | null | undefined, field: string): str
     if (!Array.isArray(parsed)) {
       throw new BadRequestException({ status: 400, msg: `${field} 必须是 JSON 数组`, data: null });
     }
-    return JSON.stringify(parsed.slice(0, 20));
+    const steps = parsed.slice(0, 20) as Array<Record<string, unknown>>;
+    // 脚本步骤：保存时语法校验，语法错误直接 400（运行期不会再因坏脚本浪费一次转发）
+    for (const step of steps) {
+      if (step && step.op === 'script' && typeof step.code === 'string') {
+        const err = validateRewriteScript(step.code);
+        if (err) throw new BadRequestException({ status: 400, msg: `改写脚本错误: ${err}`, data: null });
+      }
+    }
+    return JSON.stringify(steps);
   } catch (e) {
     if (e instanceof BadRequestException) throw e;
     throw new BadRequestException({ status: 400, msg: `${field} 不是合法 JSON`, data: null });
   }
+}
+
+/** 归一化 rewriteMode：未知值落到 AUTO */
+function normalizeMode(raw: string | null | undefined): string {
+  return normalizeRewriteMode(raw);
 }
 
 @Resolver(() => RuleModel)
@@ -321,7 +335,7 @@ export class RulesResolver {
       delayMs: (merged.delayMs as number | undefined) ?? null,
       note: input.note ?? null,
       scopeSiteIds: (merged.scopeSiteIds as string | undefined) ?? '[]',
-      rewriteMode: input.rewriteMode ?? 'LEGACY',
+      rewriteMode: normalizeMode(input.rewriteMode ?? 'AUTO'),
       rewriteResHeaders: normalizeJsonObject(input.rewriteResHeaders, 'rewriteResHeaders', '{}'),
       rewriteReqHeaders: normalizeJsonObject(input.rewriteReqHeaders, 'rewriteReqHeaders', '{}'),
       rewriteSteps: normalizeJsonArray(input.rewriteSteps, 'rewriteSteps'),
@@ -373,7 +387,7 @@ export class RulesResolver {
     if (input.delayMs !== undefined) data.delayMs = input.delayMs;
     if (input.note !== undefined) data.note = input.note;
     if (input.scopeSiteIds !== undefined) data.scopeSiteIds = input.scopeSiteIds;
-    if (input.rewriteMode !== undefined) data.rewriteMode = input.rewriteMode;
+    if (input.rewriteMode !== undefined) data.rewriteMode = normalizeMode(input.rewriteMode);
     if (input.rewriteResHeaders !== undefined) {
       data.rewriteResHeaders = normalizeJsonObject(input.rewriteResHeaders, 'rewriteResHeaders', '{}');
     }

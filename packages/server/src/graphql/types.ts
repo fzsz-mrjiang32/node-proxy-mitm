@@ -228,6 +228,8 @@ export class ConfigModel {
   @Field(() => Int) minErrorSamples!: number;
   /** IP 封禁默认方式：drop / status403 */
   @Field() bannedDefaultMethod!: string;
+  /** 封禁范围：user=只封用户/设备（默认）/ userAndIp=连带封禁关联 IP */
+  @Field() banScope!: string;
   /** OTA 更新源地址；空串=未配置（关闭在线更新） */
   @Field() otaBaseUrl!: string;
   /** OTA 更新源分享码；空串=不带 sharecode 参数 */
@@ -240,7 +242,7 @@ export class ConfigModel {
   @Field() corsOrigins!: string;
   /** 可信代理白名单（逗号分隔 IP/CIDR） */
   @Field() trustedProxies!: string;
-  /** 请求/响应体隐私打码开关（F10.10）：开=落库前打码（默认）；关=体明文落库 */
+  /** 请求/响应体隐私打码开关（G10 可选开关）：开=落库前打码；关=体明文落库（默认） */
   @Field() maskSensitiveBody!: boolean;
   /** WAF 持久受信管理 IP 列表（F10.22）：逗号分隔 IP/CIDR，空串=无 */
   @Field() wafTrustedIps!: string;
@@ -593,6 +595,8 @@ export class UpdateConfigInput {
   @Field(() => Int, { nullable: true }) minErrorSamples?: number;
   /** IP 封禁默认方式：drop / status403 */
   @Field(() => String, { nullable: true }) bannedDefaultMethod?: string;
+  /** 封禁范围：user=只封用户/设备（默认）/ userAndIp=连带封禁关联 IP */
+  @Field(() => String, { nullable: true }) banScope?: string;
   /** OTA 更新源地址；传空串表示关闭在线更新 */
   @Field(() => String, { nullable: true }) otaBaseUrl?: string;
   /** OTA 更新源分享码；传空串表示不带该参数 */
@@ -603,7 +607,7 @@ export class UpdateConfigInput {
   @Field(() => String, { nullable: true }) corsOrigins?: string;
   /** 可信代理白名单：逗号分隔 IP/CIDR，传空串=信任本机与私网 */
   @Field(() => String, { nullable: true }) trustedProxies?: string;
-  /** 请求/响应体隐私打码开关（F10.10）：开=落库前打码（默认）；关=体明文落库 */
+  /** 请求/响应体隐私打码开关（G10 可选开关）：开=落库前打码；关=体明文落库（默认） */
   @Field(() => Boolean, { nullable: true }) maskSensitiveBody?: boolean;
   /** WAF 持久受信管理 IP 列表（F10.22）：逗号分隔 IP/CIDR，空串=无 */
   @Field(() => String, { nullable: true }) wafTrustedIps?: string;

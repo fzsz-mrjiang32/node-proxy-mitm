@@ -9,6 +9,8 @@ export class SiteModel {
   @Field(() => Int) tlsPort!: number;
   /** both | http | https | legacy */
   @Field() protocols!: string;
+  /** v0.10.0：多端口绑定 JSON 文本；空串=回退旧字段 */
+  @Field(() => String, { nullable: true }) portBindings?: string | null;
   @Field() serverNames!: string;
   /** 入站路径前缀，如 /fzsz；空 = 该域名下所有路径 */
   @Field() sourcePath!: string;
@@ -179,6 +181,8 @@ export class SiteInput {
   @Field(() => Int) tlsPort!: number;
   /** both | http | https | legacy */
   @Field() protocols!: string;
+  /** v0.10.0：多端口绑定 JSON 文本；空串=回退旧字段 */
+  @Field(() => String, { nullable: true }) portBindings?: string | null;
   @Field() serverNames!: string;
   /** 入站路径前缀，如 /fzsz；空 = 该域名下所有路径 */
   @Field() sourcePath!: string;

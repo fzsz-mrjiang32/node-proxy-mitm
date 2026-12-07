@@ -153,6 +153,8 @@ const form = reactive({
   minErrorSamples: 20,
   /** IP 封禁默认方式：drop=丢弃连接 / status403=返回 403 */
   bannedDefaultMethod: 'drop',
+  /** 封禁范围：user=只封用户/设备（默认）/ userAndIp=连带封禁关联 IP */
+  banScope: 'user',
   /** OTA 完整 URL（单输入框；后端拆成 base + sharecode 存储） */
   otaFullUrl: '',
   /** 历史两字段仅在 load 时回填到计算值，不再作为两个输入框展示 */
@@ -166,8 +168,8 @@ const form = reactive({
   trustedProxies: '',
   /** F10.20：WAF 豁免 IP（逗号分隔 IP/CIDR），管理员保护第二来源 */
   wafTrustedIps: '',
-  /** F10.18：导出/详情读取响应体时打码（请求头恒打码） */
-  maskSensitiveBody: true,
+  /** G10：请求/响应体脱敏开关（默认关=明文落库；headers 始终打码） */
+  maskSensitiveBody: false,
   /** F11.3：上传大小上限（MB；后端按字节存储 1MB–80MB） */
   maxUploadMb: 2,
 });
@@ -217,6 +219,7 @@ async function load(): Promise<void> {
         defaultProxy: boolean;
         minErrorSamples: number;
         bannedDefaultMethod: string;
+        banScope: string;
         otaBaseUrl: string;
         otaShareCode: string;
         otaFullUrl: string;
@@ -228,7 +231,7 @@ async function load(): Promise<void> {
         maxUploadBytes: number;
       };
     }>(
-      `query { config { consolePath consolePort consoleEnabled defaultProxy minErrorSamples bannedDefaultMethod otaBaseUrl otaShareCode otaFullUrl cookieSecure corsOrigins trustedProxies wafTrustedIps maskSensitiveBody maxUploadBytes } }`,
+      `query { config { consolePath consolePort consoleEnabled defaultProxy minErrorSamples bannedDefaultMethod banScope otaBaseUrl otaShareCode otaFullUrl cookieSecure corsOrigins trustedProxies wafTrustedIps maskSensitiveBody maxUploadBytes } }`,
     );
     form.consolePath = data.config.consolePath;
     form.consolePort = data.config.consolePort;
@@ -236,6 +239,7 @@ async function load(): Promise<void> {
     form.defaultProxy = data.config.defaultProxy;
     form.minErrorSamples = data.config.minErrorSamples ?? 20;
     form.bannedDefaultMethod = data.config.bannedDefaultMethod === 'status403' ? 'status403' : 'drop';
+    form.banScope = data.config.banScope === 'userAndIp' ? 'userAndIp' : 'user';
     // 单输入框回填：历史两字段由后端计算字段拼好，前端无需自己拼接
     form.otaFullUrl = data.config.otaFullUrl ?? '';
     form.otaBaseUrl = data.config.otaBaseUrl ?? '';
@@ -244,7 +248,7 @@ async function load(): Promise<void> {
     form.corsOrigins = data.config.corsOrigins ?? '';
     form.trustedProxies = data.config.trustedProxies ?? '';
     form.wafTrustedIps = data.config.wafTrustedIps ?? '';
-    form.maskSensitiveBody = data.config.maskSensitiveBody !== false;
+    form.maskSensitiveBody = Boolean(data.config.maskSensitiveBody);
     // F11.3：字节 → MB（设置页按 MB 输入）
     form.maxUploadMb = Math.max(1, Math.round((data.config.maxUploadBytes ?? 2097152) / 1048576));
   } catch (e) {
@@ -301,6 +305,19 @@ async function saveSampleThreshold(): Promise<void> {
     await gql(
       `mutation($input: UpdateConfigInput!) { updateConfig(input: $input) { minErrorSamples } }`,
       { input: { minErrorSamples: n } },
+    );
+    ElMessage.success(t('common.saved'));
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
+  }
+}
+
+/** v0.10.0 封禁范围：默认只封用户/设备，开启 userAndIp 才连带封关联 IP */
+async function saveBanScope(): Promise<void> {
+  try {
+    await gql(
+      `mutation($input: UpdateConfigInput!) { updateConfig(input: $input) { banScope } }`,
+      { input: { banScope: form.banScope } },
     );
     ElMessage.success(t('common.saved'));
   } catch (e) {
@@ -412,6 +429,22 @@ onUnmounted(() => window.clearInterval(healthTimer));
         <span v-if="loading" class="mono muted">{{ t('common.loading') }}</span>
       </template>
     </PageHeader>
+
+    <!-- v0.10.0 G1：会话/文件/IP 身份已从主导航下沉，这里保留快捷入口 -->
+    <div class="settings-shortcuts">
+      <a href="/sessions" class="shortcut-link">
+        <span class="shortcut-title">{{ t('nav.sessions') }}</span>
+        <span class="shortcut-hint">{{ t('settings.shortcutSessions') }}</span>
+      </a>
+      <a href="/ip-identities" class="shortcut-link">
+        <span class="shortcut-title">{{ t('nav.ipIdentities') }}</span>
+        <span class="shortcut-hint">{{ t('settings.shortcutIp') }}</span>
+      </a>
+      <a href="/files" class="shortcut-link">
+        <span class="shortcut-title">{{ t('nav.files') }}</span>
+        <span class="shortcut-hint">{{ t('settings.shortcutFiles') }}</span>
+      </a>
+    </div>
 
     <div class="layout">
       <!-- 分类：桌面左侧固定，移动端横向 chip -->
@@ -589,6 +622,18 @@ onUnmounted(() => window.clearInterval(healthTimer));
                 </el-select>
               </div>
             </div>
+            <div class="row-item">
+              <div class="row-main">
+                <div class="row-label">{{ t('settingsExtra.banScope') }}</div>
+                <div class="row-hint">{{ t('settingsExtra.banScopeHint') }}</div>
+              </div>
+              <div class="ctl ctl--sm">
+                <el-select v-model="form.banScope" @change="saveBanScope">
+                  <el-option :label="t('settingsExtra.banScopeUser')" value="user" />
+                  <el-option :label="t('settingsExtra.banScopeUserAndIp')" value="userAndIp" />
+                </el-select>
+              </div>
+            </div>
             <div class="row-item row-item--stack">
               <div class="row-main">
                 <div class="row-label">{{ t('config.otaFullUrl') }}</div>
@@ -650,7 +695,7 @@ onUnmounted(() => window.clearInterval(healthTimer));
           </div>
           <p class="foot-hint">{{ t('settings.hmacHint') }}</p>
 
-          <!-- 三项安全加固 + F10.18 响应体打码：之前只能改 .env + 重启，现在在页面里直接改、即时生效 -->
+          <!-- v0.10.0 G10：脱敏改为可选开关（默认关=请求/响应体明文落库，可完整查看与复制）；请求/响应头始终打码 -->
           <div class="group security-group">
             <div class="row-item">
               <div class="row-main">
@@ -841,6 +886,42 @@ onUnmounted(() => window.clearInterval(healthTimer));
 </template>
 
 <style scoped>
+/* v0.10.0 G1：下沉入口的快捷卡片 */
+.settings-shortcuts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 20px;
+}
+.shortcut-link {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  text-decoration: none;
+  color: var(--text-1);
+  transition: border-color 0.2s, transform 0.2s;
+}
+.shortcut-link:hover {
+  border-color: var(--accent, #409eff);
+  transform: translateY(-1px);
+}
+.shortcut-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+.shortcut-hint {
+  font-size: 11px;
+  color: var(--muted);
+}
+@media (max-width: 767px) {
+  .settings-shortcuts {
+    grid-template-columns: 1fr;
+  }
+}
 .layout {
   display: grid;
   grid-template-columns: 190px minmax(0, 1fr);

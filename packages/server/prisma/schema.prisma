@@ -23,7 +23,11 @@ model Site {
   /// 入站 HTTPS 端口（protocols=https / both 时使用）
   tlsPort   Int    @default(443)
   /// 协议模式：both=同时监听 HTTP+HTTPS｜http=仅 HTTP｜https=仅 HTTPS｜legacy=按 tls 字段只监听 listenPort
+  /// v0.10.0 起 UI 不再暴露该字段，仅保留兼容旧数据；新站点用 portBindings
   protocols String @default("legacy")
+  /// v0.10.0：一个站点可绑多个端口。JSON 文本 [{"port":80,"tls":false},{"port":443,"tls":true,"certificateId":"..."}]；
+  /// 空串 = 回退旧字段（listenPort/tlsPort/protocols/tls）推导
+  portBindings String @default("")
   /// 逗号分隔的域名，如 "hello.mrjiang32.xyz,www.hello.mrjiang32.xyz"；空串 = 该端口兜底站点
   serverNames String @default("")
   /// 入站路径前缀（如 /fzsz）：只有该前缀的请求才进这个站点
@@ -401,6 +405,8 @@ model Session {
   active     Boolean  @default(true)
   banned     Boolean  @default(false)
   banReason  String?
+  /// v0.10.0：注销 = 从列表移除（软删）。非 null 的行不再出现在会话列表，touch 不会复活。
+  deletedAt  DateTime?
   createdAt  DateTime @default(now())
 
   @@index([deviceKey])
@@ -475,6 +481,8 @@ model AppConfig {
   minErrorSamples     Int      @default(20)
   /// IP 封禁默认方式：drop=丢弃连接 / status403=返回 403
   bannedDefaultMethod String   @default("drop")
+  /// v0.10.0 封禁范围：user=只封用户/设备（默认）/ userAndIp=连带封禁该设备关联 IP
+  banScope            String   @default("user")
   /// OTA 更新源地址（不带 query）。留空=关闭在线更新，只在关于页提示「未配置更新源」
   otaBaseUrl          String   @default("")
   /// OTA 更新源分享码（拼成 ?sharecode=xxx；可为空）
@@ -485,8 +493,8 @@ model AppConfig {
   corsOrigins         String   @default("")
   /// 可信代理白名单（逗号分隔 IP/CIDR）；空=信任本机与全部私网（历史行为）
   trustedProxies      String   @default("")
-  /// 请求/响应体隐私打码开关（F10.10）：开=落库前打码（默认）；关=体明文落库（headers 永远打码）
-  maskSensitiveBody   Boolean  @default(true)
+  /// 请求/响应体隐私打码开关（G10 可选开关）：开=落库前打码；关=体明文落库（默认，headers 永远打码）
+  maskSensitiveBody   Boolean  @default(false)
   /// WAF 持久受信管理 IP 列表（F10.22，逗号分隔 IP/CIDR，热生效）；管理员保护三源之一
   wafTrustedIps       String   @default("")
   /// deviceId 反查总开关（F10.27）：false 时前端入口置灰

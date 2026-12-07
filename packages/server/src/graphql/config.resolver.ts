@@ -1,7 +1,7 @@
 import { Args, Context, Int, Mutation, Query, Resolver } from '@nestjs/graphql';
 import { BadRequestException, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
-import { AppConfigService, type AppConfigView } from '../config/app-config.service';
+import { AppConfigService, normalizeBanScope, type AppConfigView } from '../config/app-config.service';
 import { TrafficService } from '../traffic/traffic.service';
 import { ConfigCryptoService } from '../config/config-crypto.service';
 import {
@@ -40,6 +40,7 @@ function toConfigModel(c: AppConfigView): ConfigModel {
     theme: c.theme,
     minErrorSamples: c.minErrorSamples,
     bannedDefaultMethod: c.bannedDefaultMethod,
+    banScope: c.banScope,
     otaBaseUrl: c.otaBaseUrl,
     otaShareCode: c.otaShareCode,
     otaFullUrl: toOtaFullUrl(c.otaBaseUrl, c.otaShareCode),
@@ -83,6 +84,7 @@ export class ConfigResolver {
         loginExpiredMessage: input.loginExpiredMessage,
         minErrorSamples: input.minErrorSamples,
         bannedDefaultMethod: input.bannedDefaultMethod,
+        banScope: input.banScope === undefined ? undefined : normalizeBanScope(input.banScope),
         otaBaseUrl: input.otaBaseUrl,
         otaShareCode: input.otaShareCode,
         cookieSecure: input.cookieSecure,

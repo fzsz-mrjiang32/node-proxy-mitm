@@ -150,6 +150,21 @@ async function doDownload(): Promise<void> {
   }
 }
 
+/** v0.10.0 D3/G11a：一键复制当前原文内容（textarea 只读，Ctrl+A 只选中内容本身） */
+async function copyContent(): Promise<void> {
+  const text = rawText.value ?? '';
+  if (!text) {
+    ElMessage.warning(t('common.empty'));
+    return;
+  }
+  try {
+    await copyText(text);
+    ElMessage.success(t('common.copied'));
+  } catch {
+    ElMessage.error(t('raw.copyFailed'));
+  }
+}
+
 async function copyShortLink(): Promise<void> {
   const row = props.row;
   if (!row?.id) return;
@@ -196,17 +211,20 @@ async function copyShortLink(): Promise<void> {
           <img v-if="imageSrc" :src="imageSrc" :alt="t('raw.title')" />
           <div v-else class="mono muted">{{ t('raw.noPreview') }}</div>
         </div>
-        <!-- 文本：原样展示（不打码不格式化） -->
-        <pre v-else-if="isText" class="raw-box mono">{{ rawText || t('common.none') }}</pre>
+        <!-- 文本：原样展示（不打码不格式化）。用只读 textarea，Ctrl+A 只选中内容本身 -->
+        <textarea v-else-if="isText" class="raw-box mono" readonly wrap="off" :value="rawText || t('common.none')" spellcheck="false"></textarea>
         <!-- 二进制：hex 视图 -->
         <template v-else>
           <div class="hint">{{ t('raw.binaryHint') }}</div>
-          <pre class="raw-box mono">{{ rawText || t('common.none') }}</pre>
+          <textarea class="raw-box mono" readonly wrap="off" :value="rawText || t('common.none')" spellcheck="false"></textarea>
         </template>
       </template>
 
       <div class="actions">
-        <button class="btn btn--sm btn--primary" :disabled="downloading" @click="doDownload">
+        <button class="btn btn--sm btn--primary" :disabled="isImage || !rawText" @click="copyContent">
+          {{ t('raw.copyContent') }}
+        </button>
+        <button class="btn btn--sm" :disabled="downloading" @click="doDownload">
           {{ downloading ? t('common.loading') : t('raw.download') }}
         </button>
         <button class="btn btn--sm" :disabled="linkBusy" @click="copyShortLink">
@@ -242,6 +260,9 @@ async function copyShortLink(): Promise<void> {
   font-size: 12px;
 }
 .raw-box {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
   max-height: 46vh;
   overflow: auto;
   margin: 0;
@@ -254,6 +275,11 @@ async function copyShortLink(): Promise<void> {
   white-space: pre;
   word-break: break-all;
   color: var(--ink-2);
+  resize: vertical;
+}
+textarea.raw-box {
+  font-family: inherit;
+  outline: none;
 }
 .img-wrap {
   display: grid;

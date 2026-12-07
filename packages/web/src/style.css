@@ -490,3 +490,25 @@ a {
   font-weight: 600;
   box-shadow: 0 16px 32px -24px rgba(47, 92, 246, 0.9);
 }
+
+/* ==========================================================================
+   v0.10.0 C2：手机端「页面按钮放到文案下方」，避免挤压成一团
+   ========================================================================== */
+@media (max-width: 767px) {
+  .page-head {
+    display: block;
+  }
+  .page-head .grow {
+    width: 100%;
+  }
+  .page-head .head-actions {
+    margin-top: 14px;
+    width: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .page-head .head-actions > * {
+    flex: 1 1 auto;
+  }
+}

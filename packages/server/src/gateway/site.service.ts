@@ -13,6 +13,28 @@ export interface ResolvedSite {
 export interface SitePortBinding {
   port: number;
   tls: boolean;
+  /** v0.10.0：该端口（HTTPS）选用的证书 id；空=用站点默认证书 */
+  certificateId?: string | null;
+}
+
+/** 解析 v0.10.0 多端口绑定 JSON；非法数据回退空数组（由调用方再回退旧字段） */
+export function parsePortBindings(raw: string | null | undefined): SitePortBinding[] {
+  const text = String(raw ?? '').trim();
+  if (!text) return [];
+  try {
+    const arr = JSON.parse(text) as unknown;
+    if (!Array.isArray(arr)) return [];
+    return arr
+      .filter((x): x is Record<string, unknown> => !!x && typeof x === 'object')
+      .map((x) => ({
+        port: Number(x.port),
+        tls: !!x.tls,
+        certificateId: typeof x.certificateId === 'string' && x.certificateId ? x.certificateId : null,
+      }))
+      .filter((b) => Number.isInteger(b.port) && b.port >= 1 && b.port <= 65535);
+  } catch {
+    return [];
+  }
 }
 
 /** 去掉首尾斜杠，空串表示根 */
@@ -34,6 +56,9 @@ export function normalizePrefix(raw: string | null | undefined): string {
  * - legacy：老数据只监听 listenPort，是否 TLS 看 tls 字段
  */
 export function sitePortBindings(site: Site): SitePortBinding[] {
+  // v0.10.0：优先用多端口绑定（UI 新口径）；空/非法时回退旧字段，兼容存量站点
+  const bound = parsePortBindings((site as Site & { portBindings?: string }).portBindings);
+  if (bound.length > 0) return bound;
   switch (site.protocols) {
     case 'both':
       return [

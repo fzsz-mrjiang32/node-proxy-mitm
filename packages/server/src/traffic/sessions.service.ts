@@ -75,19 +75,19 @@ export class SessionsService {
     // 1) 同身份（用户名 / uid）的其它会话先下线；同一设备行留给下面原地更新
     if (userName) {
       await this.prisma.session.updateMany({
-        where: { userName, active: true, ...(deviceKey ? { NOT: { deviceKey } } : {}) },
+        where: { userName, active: true, deletedAt: null, ...(deviceKey ? { NOT: { deviceKey } } : {}) },
         data: { active: false },
       });
     }
     await this.prisma.session.updateMany({
-      where: { accountKey, active: true, ...(deviceKey ? { NOT: { deviceKey } } : {}) },
+      where: { accountKey, active: true, deletedAt: null, ...(deviceKey ? { NOT: { deviceKey } } : {}) },
       data: { active: false },
     });
 
     // 2) 用户名已存在 → 原地更新，绝不新增行
     if (userName) {
       const candidates = await this.prisma.session.findMany({
-        where: { userName },
+        where: { userName, deletedAt: null },
         orderBy: { lastSeenAt: 'desc' },
         take: MERGE_CANDIDATES,
       });
@@ -124,6 +124,7 @@ export class SessionsService {
     if (deviceId || deviceKey) {
       const candidates = await this.prisma.session.findMany({
         where: {
+          deletedAt: null,
           OR: [...(deviceId ? [{ deviceId }] : []), ...(deviceKey ? [{ deviceKey }] : [])],
         },
         orderBy: { lastSeenAt: 'desc' },
@@ -162,7 +163,7 @@ export class SessionsService {
     // 4) accountKey 已存在但没有设备号（CLI 场景）→ 复用该行
     if (accountKey !== UNKNOWN_ACCOUNT_KEY) {
       const byAccount = await this.prisma.session.findFirst({
-        where: { accountKey, deviceKey: null, deviceId: null },
+        where: { accountKey, deviceKey: null, deviceId: null, deletedAt: null },
         orderBy: { lastSeenAt: 'desc' },
       });
       if (byAccount) {
@@ -204,7 +205,7 @@ export class SessionsService {
   /** 按 accountKey 刷新最近活跃（保留旧接口，供 CLI 侧兼容调用；只更新不创建） */
   async touch(accountKey: string): Promise<void> {
     await this.prisma.session.updateMany({
-      where: { accountKey, active: true },
+      where: { accountKey, active: true, deletedAt: null },
       data: { lastSeenAt: new Date() },
     });
   }
@@ -240,7 +241,7 @@ export class SessionsService {
 
     try {
       await this.prisma.session.updateMany({
-        where: { OR: ors },
+        where: { OR: ors, deletedAt: null },
         data: {
           lastSeenAt: new Date(now),
           ...(userName ? { userName } : {}),
@@ -302,21 +303,30 @@ export class SessionsService {
   }
 
   async list(limit = 100, offset = 0): Promise<{ items: Session[]; total: number; hasMore: boolean }> {
+    // v0.10.0：注销（deletedAt 非空）的会话从列表彻底移除，不再占坑
     const [items, total] = await Promise.all([
       this.prisma.session.findMany({
+        where: { deletedAt: null },
         orderBy: [{ active: 'desc' }, { lastSeenAt: 'desc' }],
         take: limit,
         skip: offset,
       }),
-      this.prisma.session.count(),
+      this.prisma.session.count({ where: { deletedAt: null } }),
     ]);
     return { items, total, hasMore: offset + items.length < total };
   }
 
-  /** 本地 revoke：只置 active=false，不向厂商发起任何操作 */
+  /**
+   * v0.10.0 注销 = 从列表移除（软删）：写 deletedAt 而非仅 active=false。
+   * 软删行不出现在列表，也不会被登录响应 / touch 复活（相关查询均带 deletedAt: null）。
+   * 保留数据库行仅为审计追溯，不向厂商发起任何操作。
+   */
   async revoke(id: string): Promise<boolean> {
-    await this.prisma.session.update({ where: { id }, data: { active: false } });
-    this.logger.log(`会话已本地下线（未通知厂商）: ${id}`);
+    await this.prisma.session.update({
+      where: { id, deletedAt: null },
+      data: { active: false, deletedAt: new Date() },
+    });
+    this.logger.log(`会话已注销并从列表移除（未通知厂商）: ${id}`);
     return true;
   }
 
@@ -399,7 +409,7 @@ export class SessionsService {
   async hasActiveDevice(deviceKey: string): Promise<boolean> {
     const key = normalizeText(deviceKey);
     if (!key) return false;
-    const count = await this.prisma.session.count({ where: { deviceKey: key, active: true } });
+    const count = await this.prisma.session.count({ where: { deviceKey: key, active: true, deletedAt: null } });
     return count > 0;
   }
 }

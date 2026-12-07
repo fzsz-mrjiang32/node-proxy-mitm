@@ -56,6 +56,9 @@ export type ResHeaderConfig = HeaderRewriteConfig;
 /** 请求头改写配置 */
 export type ReqHeaderConfig = HeaderRewriteConfig;
 
+/** 改写模式：决定一条规则实际跑哪些能力。AUTO 为新增默认（按字段非空自动判断） */
+export type RewriteMode = 'AUTO' | 'LEGACY' | 'HEADERS' | 'STEPS';
+
 /** 线性改写步骤；无循环、无跳转 */
 export type RewriteStep =
   | { op: 'setHeader'; dir: 'req' | 'res'; name: string; value: string }
@@ -63,7 +66,9 @@ export type RewriteStep =
   | { op: 'jsonPath'; path: string; value: unknown }
   | { op: 'regex'; dir: 'req' | 'res'; target: string; pattern: string; flags?: string; replacement: string }
   | { op: 'setVar'; name: string; value: string }
-  | { op: 'delay'; ms: number };
+  | { op: 'delay'; ms: number }
+  /** JS 脚本步骤：在 vm 沙箱里执行，phase 决定在请求期还是响应期跑 */
+  | { op: 'script'; phase: 'req' | 'res'; code: string };
 
 /** runRewriteSteps 操作的可变工作集 */
 export interface RewriteWorkspace {

@@ -9,14 +9,16 @@ import {
   downloadRaw as fetchRawBlob,
   fetchTrafficDetail,
   fetchTrafficNear,
-  retryDeviceLookup,
+  copyText,
   unbanIp,
 } from '../api';
 import { t } from '../i18n';
 import { useIsMobile } from '../composables/useMedia';
 import { formatTime } from '../utils/time';
-import { isPendingDeviceIdentity, safeIdentity, truncateIdentity } from '../utils/identity-display';
+import { safeIdentity, truncateIdentity } from '../utils/identity-display';
 import {
+  decodeSafely,
+  formatPretty,
   geoText,
   languageOf,
   parseHeaderPairs,
@@ -157,6 +159,48 @@ function fillDrafts(): void {
 
 function setDraft(hop: HopKey, key: BlockKey, value: string): void {
   drafts[hop][key] = value;
+}
+
+/* ---------- v0.10.0 G11/D3：复制 / 格式化 / URL 解码 ---------- */
+/** 一键复制当前块内容（响应体/请求体/头），不复制任何 UI 文案 */
+async function copyBlock(hop: HopKey, key: BlockKey): Promise<void> {
+  const text = drafts[hop][key] ?? '';
+  if (!text) {
+    ElMessage.warning(t('common.empty'));
+    return;
+  }
+  try {
+    await copyText(text);
+    ElMessage.success(t('common.copied'));
+  } catch {
+    ElMessage.error(t('raw.copyFailed'));
+  }
+}
+
+/** Prettier 风格格式化：JSON 2 空格 / URL 查询串逐行，写回 draft 便于复制与 replay */
+function formatBlock(hop: HopKey, key: BlockKey): void {
+  const text = drafts[hop][key] ?? '';
+  if (!text.trim()) return;
+  const formatted = formatPretty(text);
+  if (formatted !== text) {
+    drafts[hop][key] = formatted;
+    ElMessage.success(t('detail.formatted'));
+  } else {
+    ElMessage.info(t('detail.noFormatChange'));
+  }
+}
+
+/** decodeURIComponent 查看（多重编码最多解 3 层），写回 draft 便于复制 */
+function decodeBlock(hop: HopKey, key: BlockKey): void {
+  const text = drafts[hop][key] ?? '';
+  if (!text.trim()) return;
+  const decoded = decodeSafely(text);
+  if (decoded !== text) {
+    drafts[hop][key] = decoded;
+    ElMessage.success(t('detail.decoded'));
+  } else {
+    ElMessage.info(t('detail.noDecodeChange'));
+  }
 }
 
 function toggleBlock(hop: HopKey, key: BlockKey): void {
@@ -394,35 +438,6 @@ const identity = computed(() => {
   return parts.length ? parts.join(' · ') : t('detail.noIdentity');
 });
 
-/** v0.9.6：未反查到真人的 16 位 hex 设备号，提供后台重试入口 */
-const pendingDeviceId = computed<string | null>(() => {
-  const row = props.row;
-  if (!row) return null;
-  const did = safeIdentity(row.userName) ?? safeIdentity(row.deviceKey) ?? null;
-  return isPendingDeviceIdentity(did) ? did : null;
-});
-const lookupRetrying = ref(false);
-
-async function retryLookup(): Promise<void> {
-  const did = pendingDeviceId.value;
-  if (!did || lookupRetrying.value) return;
-  lookupRetrying.value = true;
-  try {
-    const result = await retryDeviceLookup(did);
-    if (result.ok) {
-      ElMessage.success(t('detail.lookupDone', { n: result.matched }));
-      const fresh = await fetchTrafficDetail(props.row!.id);
-      emit('select', fresh);
-    } else {
-      ElMessage.warning(t('detail.lookupFailed'));
-    }
-  } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : t('common.failed'));
-  } finally {
-    lookupRetrying.value = false;
-  }
-}
-
 const statusClass = computed(() => {
   const status = props.row?.status ?? 0;
   if (status === 999) return 'pill--warn';
@@ -529,16 +544,6 @@ const upstreamHost = computed(() => {
           <div class="conn-cell">
             <span class="label">{{ t('detail.identity') }}</span>
             <span class="mono">{{ identity }}</span>
-            <button
-              v-if="pendingDeviceId"
-              class="crawler-link"
-              type="button"
-              :disabled="lookupRetrying"
-              @click="retryLookup"
-            >
-              <LucideIcon name="refresh-cw" :size="12" />
-              {{ t('detail.retryLookup') }}
-            </button>
           </div>
           <div class="conn-cell conn-cell--wide">
             <span class="label">{{ t('detail.requestLine') }}</span>
@@ -603,6 +608,9 @@ const upstreamHost = computed(() => {
               />
               <div class="mono muted edit-hint">{{ t('detail.editHint') }}</div>
               <div class="body-actions">
+                <button class="btn btn--sm" type="button" @click="copyBlock(hop, block.key)">{{ t('detail.copyBody') }}</button>
+                <button class="btn btn--sm" type="button" @click="formatBlock(hop, block.key)">{{ t('detail.formatBody') }}</button>
+                <button class="btn btn--sm" type="button" @click="decodeBlock(hop, block.key)">{{ t('detail.decodeBody') }}</button>
                 <button class="btn btn--sm" type="button" @click="openReplayDraft">{{ t('detail.useDraftReplay') }}</button>
                 <button class="btn btn--sm" type="button" @click="openRaw(block.key)">{{ t('raw.view') }}</button>
                 <button class="btn btn--sm" type="button" @click="downloadRaw(block.key)">{{ t('raw.download') }}</button>

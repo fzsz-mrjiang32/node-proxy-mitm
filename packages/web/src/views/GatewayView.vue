@@ -28,7 +28,7 @@ const accounts = ref<DnsAccount[]>([]);
 const modules = ref<IdentityModule[]>([]);
 const ports = ref<PortStatus[]>([]);
 
-const SITE_FIELDS = `id name enabled listenPort tlsPort protocols serverNames sourcePath tls certificateId
+const SITE_FIELDS = `id name enabled listenPort tlsPort protocols portBindings serverNames sourcePath tls certificateId
   targetScheme targetHost targetPort targetPath preserveHost identityModuleId extraHeaders isConsole orderNo note publicUrls upstream
   blockExploits blockWebsocket http2 cacheEnabled cacheTtl`;
 
@@ -49,6 +49,8 @@ const siteForm = reactive({
   listenPort: 80,
   tlsPort: 443,
   protocols: 'both',
+  /** v0.10.0 G9：一个站点可绑多个端口，每项 { port, tls, certificateId } */
+  portBindings: [] as SitePortBindingForm[],
   serverNames: '',
   sourcePath: '',
   tls: true,
@@ -69,6 +71,16 @@ const siteForm = reactive({
   cacheTtl: 60,
 });
 
+interface SitePortBindingForm { port: number; tls: boolean; certificateId: string }
+
+/** 端口列表操作 */
+function addPortBinding(tls: boolean): void {
+  siteForm.portBindings.push({ port: tls ? 443 : 80, tls, certificateId: '' });
+}
+function removePortBinding(idx: number): void {
+  siteForm.portBindings.splice(idx, 1);
+}
+
 function resetSiteForm(): void {
   editingSiteId.value = null;
   Object.assign(siteForm, {
@@ -77,6 +89,7 @@ function resetSiteForm(): void {
     listenPort: 80,
     tlsPort: 443,
     protocols: 'both',
+    portBindings: [{ port: 80, tls: false, certificateId: '' }, { port: 443, tls: true, certificateId: '' }],
     serverNames: '',
     sourcePath: '',
     tls: true,
@@ -182,6 +195,33 @@ function openCreateSite(): void {
   siteDialog.value = true;
 }
 
+/** v0.10.0：解析端口绑定，空/非法时按旧协议模式构造（兼容存量站点） */
+function parseSitePortBindings(s: Site): SitePortBindingForm[] {
+  const raw = String((s as Site & { portBindings?: string }).portBindings ?? '').trim();
+  if (raw) {
+    try {
+      const arr = JSON.parse(raw) as Array<{ port?: number; tls?: boolean; certificateId?: string }>;
+      if (Array.isArray(arr) && arr.length) {
+        return arr
+          .filter((b) => Number.isInteger(b.port) && (b.port ?? 0) >= 1 && (b.port ?? 0) <= 65535)
+          .map((b) => ({ port: Number(b.port), tls: !!b.tls, certificateId: b.certificateId ?? '' }));
+      }
+    } catch {
+      /* 非法 JSON，回退旧字段 */
+    }
+  }
+  // 旧字段兼容
+  const out: SitePortBindingForm[] = [];
+  const proto = s.protocols || 'legacy';
+  if (proto === 'both' || proto === 'http' || proto === 'legacy') {
+    out.push({ port: s.listenPort, tls: proto === 'legacy' ? !!s.tls : false, certificateId: s.certificateId ?? '' });
+  }
+  if (proto === 'both' || proto === 'https') {
+    out.push({ port: s.tlsPort, tls: true, certificateId: s.certificateId ?? '' });
+  }
+  return out;
+}
+
 function openEditSite(s: Site): void {
   editingSiteId.value = s.id;
   Object.assign(siteForm, {
@@ -190,6 +230,7 @@ function openEditSite(s: Site): void {
     listenPort: s.listenPort,
     tlsPort: s.tlsPort,
     protocols: s.protocols || 'legacy',
+    portBindings: parseSitePortBindings(s),
     serverNames: s.serverNames,
     sourcePath: s.sourcePath || '',
     tls: s.tls,
@@ -234,9 +275,20 @@ function normPrefix(raw: string): string {
 const siteInput = computed(() => ({
   name: siteForm.name,
   enabled: siteForm.enabled,
-  listenPort: Number(siteForm.listenPort),
-  tlsPort: Number(siteForm.tlsPort),
-  protocols: siteForm.protocols,
+  // 兼容字段：从端口列表推导（首个明文端口 / 首个 TLS 端口）
+  listenPort: siteForm.portBindings.find((b) => !b.tls)?.port ?? Number(siteForm.listenPort),
+  tlsPort: siteForm.portBindings.find((b) => b.tls)?.port ?? Number(siteForm.tlsPort),
+  protocols: siteForm.portBindings.length
+    ? siteForm.portBindings.some((b) => !b.tls) && siteForm.portBindings.some((b) => b.tls)
+      ? 'both'
+      : siteForm.portBindings.every((b) => b.tls)
+        ? 'https'
+        : 'http'
+    : siteForm.protocols,
+  // v0.10.0 多端口绑定（含每端口证书）
+  portBindings: JSON.stringify(siteForm.portBindings.map((b) => ({
+    port: Number(b.port), tls: !!b.tls, certificateId: b.certificateId || null,
+  }))),
   serverNames: siteForm.serverNames,
   sourcePath: normPrefix(siteForm.sourcePath),
   tls: siteForm.tls,
@@ -1208,25 +1260,34 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
           <div class="hint">{{ t('gateway.serverNamesHint') }}</div>
         </el-form-item>
 
-        <div class="sec-label">{{ t('gateway.protocols') }}</div>
-        <el-radio-group v-model="siteForm.protocols" class="proto-group">
-          <el-radio-button value="both">{{ t('gateway.protocolsBoth') }}</el-radio-button>
-          <el-radio-button value="https">{{ t('gateway.protocolsHttps') }}</el-radio-button>
-          <el-radio-button value="http">{{ t('gateway.protocolsHttp') }}</el-radio-button>
-          <el-radio-button value="legacy">{{ t('gateway.protocolsLegacy') }}</el-radio-button>
-        </el-radio-group>
-
-        <div class="grid-2" v-if="siteForm.protocols !== 'legacy'">
-          <el-form-item :label="t('gateway.httpPort')">
-            <el-input-number v-model="siteForm.listenPort" :min="1" :max="65535" controls-position="right" style="width: 100%" />
-          </el-form-item>
-          <el-form-item :label="t('gateway.httpsPort')">
-            <el-input-number v-model="siteForm.tlsPort" :min="1" :max="65535" controls-position="right" style="width: 100%" />
-          </el-form-item>
+        <!-- v0.10.0 G9：删除协议模式，直接给出 HTTP/HTTPS 端口列表 + 加号；HTTPS 每项可选证书 -->
+        <div class="sec-label">{{ t('gateway.portBindings') }}</div>
+        <div class="port-bindings">
+          <div v-for="(b, i) in siteForm.portBindings" :key="i" class="port-binding-row">
+            <el-select v-model="b.tls" class="port-kind" size="small">
+              <el-option :label="t('gateway.portHttp')" :value="false" />
+              <el-option :label="t('gateway.portHttps')" :value="true" />
+            </el-select>
+            <el-input-number v-model="b.port" :min="1" :max="65535" controls-position="right" size="small" class="port-num" />
+            <el-select
+              v-if="b.tls"
+              v-model="b.certificateId"
+              size="small"
+              class="port-cert"
+              clearable
+              :placeholder="t('gateway.portCertDefault')"
+            >
+              <el-option v-for="c in certs" :key="c.id" :label="c.domain" :value="c.id" />
+            </el-select>
+            <span v-else class="port-no-cert">{{ t('gateway.portPlaintext') }}</span>
+            <button class="btn btn--sm btn--danger" type="button" @click="removePortBinding(i)">×</button>
+          </div>
+          <div class="port-add-row">
+            <button class="btn btn--sm" type="button" @click="addPortBinding(false)">+ {{ t('gateway.addHttpPort') }}</button>
+            <button class="btn btn--sm" type="button" @click="addPortBinding(true)">+ {{ t('gateway.addHttpsPort') }}</button>
+          </div>
+          <div class="hint">{{ t('gateway.portBindingsHint') }}</div>
         </div>
-        <el-form-item v-else :label="t('gateway.listenPort')">
-          <el-input-number v-model="siteForm.listenPort" :min="1" :max="65535" controls-position="right" style="width: 100%" />
-        </el-form-item>
 
         <el-form-item :label="t('gateway.sourcePath')">
           <el-input v-model="siteForm.sourcePath" class="mono" placeholder="/fzsz" />
@@ -1913,6 +1974,30 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
   color: var(--ink-2);
   word-break: break-all;
   margin: 0 0 14px;
+}
+/* v0.10.0 G9：端口绑定列表 */
+.port-bindings {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+}
+.port-binding-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 5px 0;
+}
+.port-kind { width: 92px; flex: none; }
+.port-num { width: 130px; flex: none; }
+.port-cert { flex: 1; min-width: 140px; }
+.port-no-cert { flex: 1; font-size: 11px; color: var(--muted); }
+.port-add-row {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+  flex-wrap: wrap;
 }
 .proto-group {
   display: flex;
