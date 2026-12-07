@@ -400,6 +400,14 @@ type KickResult {
   reason: String
 }
 
+type LicenseInfo {
+  copyright: String!
+  name: String!
+  spdx: String!
+  text: String
+  url: String!
+}
+
 type Mutation {
   addCrawlerPathMark(matchType: String!, note: String, path: String!): CrawlerPathMark!
   appendRewriteStep(mode: String = "append", ruleId: ID!, step: String!): Boolean!
@@ -551,6 +559,7 @@ type Query {
   identityModules: [IdentityModule!]!
   ipIdentities(filter: IpIdentityFilterInput, keyword: String, onlyBound: Boolean, range: String, sort: IpIdentitySortInput, take: Int): [IpIdentity!]!
   localMachineIps: [String!]!
+  licenseInfo: LicenseInfo!
   parseStrategy(raw: String!): StrategyParseResult!
   plugins: [Plugin!]!
   ports: [PortStatus!]!

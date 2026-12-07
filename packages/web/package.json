@@ -2,6 +2,12 @@
   "name": "web",
   "version": "0.10.0",
   "private": true,
+  "license": "GPL-3.0-or-later",
+  "author": "cloudctl-lab contributors",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fzsz-mrjiang32/node-proxy-mitm.git"
+  },
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0",

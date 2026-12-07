@@ -215,6 +215,20 @@ export interface VersionInfo {
   source?: string | null;
 }
 
+/** 许可证信息（GraphQL `LicenseInfo`，关于页展示） */
+export interface LicenseInfo {
+  /** SPDX 标识，如 GPL-3.0-or-later */
+  spdx: string;
+  /** 人类可读名称 */
+  name: string;
+  /** 版权声明行 */
+  copyright: string;
+  /** 许可证官方地址 */
+  url: string;
+  /** LICENSE 全文；null = 读不到文件，前端只显示元信息 */
+  text: string | null;
+}
+
 /** 设备会话（GraphQL `Session`） */
 export interface SessionRow {
   id: string;

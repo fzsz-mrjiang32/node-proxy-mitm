@@ -2,6 +2,12 @@
   "name": "server",
   "version": "0.10.0",
   "private": true,
+  "license": "GPL-3.0-or-later",
+  "author": "cloudctl-lab contributors",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fzsz-mrjiang32/node-proxy-mitm.git"
+  },
   "description": "阶段二：NestJS 规则引擎 + 反向代理 + GraphQL 控制台",
   "scripts": {
     "build": "node scripts/gen-build-version.mjs && nest build",

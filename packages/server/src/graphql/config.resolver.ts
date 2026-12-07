@@ -22,8 +22,10 @@ import {
   StatsModel,
   UpdateConfigInput,
   VersionInfoModel,
+  LicenseInfoModel,
 } from './types';
 import { VersionService } from '../version/version.service';
+import { LicenseService } from '../version/license.service';
 
 type ResolverContext = { req?: Request };
 
@@ -65,6 +67,7 @@ export class ConfigResolver {
     private readonly appConfig: AppConfigService,
     private readonly trafficService: TrafficService,
     private readonly versionService: VersionService,
+    private readonly licenseService: LicenseService,
     private readonly crypto: ConfigCryptoService,
     private readonly audit: AuditService,
   ) {}
@@ -222,5 +225,11 @@ export class ConfigResolver {
   async versionInfo(@Args('refresh', { type: () => Boolean, nullable: true }) refresh?: boolean): Promise<VersionInfoModel> {
     if (refresh) this.versionService.clearCache();
     return this.versionService.info();
+  }
+
+  /** 许可证信息（关于页展示）：元信息 + LICENSE 全文 */
+  @Query(() => LicenseInfoModel)
+  licenseInfo(): LicenseInfoModel {
+    return this.licenseService.info();
   }
 }

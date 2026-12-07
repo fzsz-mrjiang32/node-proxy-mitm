@@ -448,6 +448,20 @@ export class VersionInfoModel {
   @Field(() => String, { nullable: true }) source?: string | null;
 }
 
+@ObjectType('LicenseInfo')
+export class LicenseInfoModel {
+  /** SPDX 标识，如 GPL-3.0-or-later */
+  @Field() spdx!: string;
+  /** 人类可读名称 */
+  @Field() name!: string;
+  /** 版权声明行 */
+  @Field() copyright!: string;
+  /** 许可证官方地址 */
+  @Field() url!: string;
+  /** LICENSE 全文；读不到时为 null，前端降级只显示元信息 */
+  @Field(() => String, { nullable: true }) text?: string | null;
+}
+
 /* ------------------------------ 输入类型 ------------------------------ */
 
 @InputType()

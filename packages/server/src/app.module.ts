@@ -66,6 +66,7 @@ import { IdentityMergeService } from './traffic/identity-merge.service';
 import { WafAccessResolver } from './graphql/waf-access.resolver';
 import { KickService } from './kick/kick.service';
 import { VersionService } from './version/version.service';
+import { LicenseService } from './version/license.service';
 import { AuditService } from './audit/audit.service';
 import { AuditInterceptor } from './audit/audit.interceptor';
 
@@ -128,6 +129,7 @@ const CONSOLE_PATH = normalizeConsolePath(process.env.CONSOLE_PATH);
     IpMetaService,
     KickService,
     VersionService,
+    LicenseService,
     AuditService,
     { provide: APP_INTERCEPTOR, useClass: AuditInterceptor },
     // ---- 网关 ----

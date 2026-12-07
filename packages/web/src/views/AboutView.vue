@@ -6,10 +6,11 @@ import { t } from '../i18n';
 import PageHeader from '../components/PageHeader.vue';
 import { CONSOLE_BASE } from '../base';
 import { APP_VERSION } from '../version';
-import type { VersionInfo } from '../types';
+import type { VersionInfo, LicenseInfo } from '../types';
 import { formatTime } from '../utils/time';
 
 const info = ref<VersionInfo | null>(null);
+const license = ref<LicenseInfo | null>(null);
 const loading = ref(false);
 
 async function load(refresh = false): Promise<void> {
@@ -28,6 +29,43 @@ async function load(refresh = false): Promise<void> {
   } finally {
     loading.value = false;
   }
+}
+
+/* ---------------- 许可证：元信息 + LICENSE 全文弹窗 ---------------- */
+async function loadLicense(): Promise<void> {
+  try {
+    const data = await gql<{ licenseInfo: LicenseInfo }>(
+      `query { licenseInfo { spdx name copyright url text } }`,
+    );
+    license.value = data.licenseInfo;
+  } catch {
+    /* 许可证读不到不影响版本/更新功能，静默降级 */
+  }
+}
+
+function showLicense(): void {
+  const text = license.value?.text;
+  if (!text) {
+    ElMessage.warning(t('about.licenseUnavailable'));
+    return;
+  }
+  void ElMessageBox.alert(
+    `<pre class="license-full">${escapeHtml(text)}</pre>`,
+    t('about.licenseViewTitle'),
+    {
+      dangerouslyUseHTMLString: true,
+      customClass: 'license-dialog',
+      confirmButtonText: t('common.close'),
+    },
+  );
+}
+
+/** LICENSE 全文里有 < > & 等字符，必须转义后再交给 HTML 弹窗 */
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }
 
 /* ---------------- OTA：从设置页整体移入关于页（v0.7.0） ---------------- */
@@ -79,7 +117,10 @@ async function otaUpdate(): Promise<void> {
 
 onUnmounted(() => window.clearInterval(healthTimer));
 
-onMounted(() => void load());
+onMounted(() => {
+  void load();
+  void loadLicense();
+});
 </script>
 
 <template>
@@ -128,6 +169,31 @@ onMounted(() => void load());
             {{ otaRunning ? t('common.loading') : t('about.applyUpdate') }}
           </button>
           <span v-if="otaStage" class="mono muted">{{ otaStage }}</span>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>{{ t('about.licenseTitle') }}</h2>
+        <div class="kv">
+          <span class="label">{{ t('about.licenseName') }}</span>
+          <span class="mono">{{ license?.name ?? 'GNU General Public License v3.0 or later' }}</span>
+        </div>
+        <div class="kv">
+          <span class="label">{{ t('about.licenseSpdx') }}</span>
+          <span class="mono">{{ license?.spdx ?? 'GPL-3.0-or-later' }}</span>
+        </div>
+        <div class="kv">
+          <span class="label">{{ t('about.licenseCopyright') }}</span>
+          <span class="mono">{{ license?.copyright ?? 'Copyright (C) 2026 cloudctl-lab contributors' }}</span>
+        </div>
+        <p class="hint">{{ t('about.licenseHint') }}</p>
+        <div class="actions">
+          <button class="btn btn--sm" type="button" :disabled="!license?.text" @click="showLicense">
+            {{ t('about.licenseView') }}
+          </button>
+          <a class="btn btn--sm" :href="license?.url ?? 'https://www.gnu.org/licenses/gpl-3.0.html'" target="_blank" rel="noopener noreferrer">
+            {{ t('about.licenseLink') }}
+          </a>
         </div>
       </section>
 
@@ -219,5 +285,23 @@ h2 {
   .about-grid {
     grid-template-columns: 1fr;
   }
+}
+</style>
+
+<style>
+/* LICENSE 全文弹窗：挂到 body，不能用 scoped */
+.license-dialog {
+  max-width: min(860px, 92vw);
+}
+.license-dialog .license-full {
+  margin: 0;
+  max-height: 60vh;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  text-align: left;
 }
 </style>
