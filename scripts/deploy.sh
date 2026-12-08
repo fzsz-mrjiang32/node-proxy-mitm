@@ -8,18 +8,27 @@
 #   curl 直连拉不动时走镜像（脚本本身走镜像，脚本内下载也自动走镜像）：
 #   curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/fzsz-mrjiang32/node-proxy-mitm/main/scripts/deploy.sh | bash
 #
-#   想固定版本（推荐，避免 main 变动带来意外）：
-#   curl -fsSL https://github.com/fzsz-mrjiang32/node-proxy-mitm/releases/download/v0.9.9/deploy.sh \
-#     | OTA_BASE='https://github.com/fzsz-mrjiang32/node-proxy-mitm/releases/download/v0.9.9' bash
+#   想固定版本（推荐，避免误装新版）：
+#   curl -fsSL https://raw.githubusercontent.com/fzsz-mrjiang32/node-proxy-mitm/main/scripts/deploy.sh \
+#     | OTA_VERSION=v0.9.9 bash
+#
+#   直接给完整源地址（最高优先级，兼容旧用法）：
+#   curl … | OTA_BASE='https://github.com/fzsz-mrjiang32/node-proxy-mitm/releases/download/v0.9.9' bash
 #
 # 环境变量（可选）：
-#   OTA_BASE           更新源根地址（默认指向 v0.9.9 的 Release 目录）
+#   OTA_BASE           更新源根地址（指定后跳过版本选择；最高优先级）
+#   OTA_VERSION        部署指定版本 tag，如 v0.10.0 或 0.10.0（默认拉取发布列表让你选）
 #   CLOUDCTL_DIR       部署目录（默认自动探测，找不到就装到 /opt/cloudctl-lab）
 #   OTA_DOWNLOAD_HOST  强制下载主机，如 https://gh-proxy.com（跳过交互提问）
 #   OTA_MIRROR         自动镜像列表（逗号分隔）；off 关闭自动切换
-#   OTA_INTERACTIVE    1=强制交互选源；0=从不提问（管道/定时任务里默认 0）
+#   OTA_INTERACTIVE    1=强制交互；0=从不提问（管道/定时任务里默认 0）
 #
-# 下载源交互（v0.9.9）：
+# 版本选择（新）：
+#   未指定 OTA_BASE / OTA_VERSION 时拉取 GitHub Releases 列表：
+#   有终端就列出版本让你选（默认最新）；无终端（curl | bash / 定时任务）自动选最新稳定版。
+#   GitHub API 不可达时会提示改用 OTA_VERSION 或 OTA_BASE 直接指定。
+#
+# 下载源交互：
 #   `bash deploy.sh` 在本机终端直接跑时，会列出「直连 / 各镜像 / 自定义」让你选；
 #   `curl … | bash` 时 stdin 被脚本自身占用，改从 /dev/tty 提问；没有终端就静默走自动切换。
 #
@@ -29,11 +38,12 @@
 #   3. systemd 单元精确匹配（旧版 grep -qE '^cloudctl' 会误匹配 cloudctl-ota.timer）
 #   4. HTTP_PORT 解析跳过注释行（旧版会把 `# HTTP_PORT=9090` 当真实端口）
 #   5. 日志不可写时退回安装目录（旧版写 /var/log 失败会让重启静默挂掉）
-#   6. 下载源可交互选择 + 直连失败自动换镜像（v0.9.9）
+#   6. 下载源可交互选择 + 直连失败自动换镜像
+#   7. 版本从 GitHub Releases 拉取选择，不再硬编码（OTA_VERSION / OTA_BASE 可覆盖）
 # =============================================================================
 set -euo pipefail
 
-OTA_BASE="${OTA_BASE:-https://github.com/fzsz-mrjiang32/node-proxy-mitm/releases/download/v0.9.9}"
+OTA_BASE="${OTA_BASE:-}"
 
 # OTA 签名公钥环（ed25519 SPKI base64；与 packages/server 内嵌一致）
 #   第 1 把：v0.7.x 起的历史密钥
@@ -77,7 +87,7 @@ wrap_url() { if [ -z "$1" ]; then printf '%s' "$2"; else printf '%s/%s' "$1" "$2
 # `curl … | bash` 时 stdin 是脚本自身，直接 read 会吞掉脚本文本，必须走 /dev/tty；
 # 用动态 fd 打开（`exec 3</dev/tty` 在部分环境会 Bad file descriptor）
 TTY_FD=""
-open_tty() { exec {TTY_FD}<>/dev/tty 2>/dev/null; }
+open_tty() { { exec {TTY_FD}<>/dev/tty; } 2>/dev/null || return 1; }
 
 can_ask() {
   case "${OTA_INTERACTIVE:-}" in
@@ -199,6 +209,126 @@ download_file() {
   return 1
 }
 
+# ---- 0a. 版本选择：拉取 GitHub Releases（不再硬编码 vX.Y.Z） ----
+# 信任链不受影响：版本清单只决定「去哪个 tag 取 manifest」，内容仍靠公钥环验签。
+REPO_SLUG="fzsz-mrjiang32/node-proxy-mitm"
+RELEASES_API="https://api.github.com/repos/$REPO_SLUG/releases?per_page=30"
+
+valid_tag() { printf '%s' "$1" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]*$'; }
+
+fetch_releases_json() {
+  local dst="$1" m p
+  local hdr=(-H 'Accept: application/vnd.github+json' -H 'User-Agent: cloudctl-deploy')
+  # 与后续下载同源：用户指定的镜像优先，其次直连，再依次自动镜像
+  local prefixes=()
+  [ -n "$DL_PREFIX" ] && prefixes+=("$DL_PREFIX")
+  prefixes+=("")
+  for m in "${AUTO_MIRRORS[@]}"; do
+    m="${m%/}"
+    is_safe_url "$m" || continue
+    prefixes+=("$m")
+  done
+  for p in "${prefixes[@]}"; do
+    if curl -fsSL --connect-timeout 10 --max-time 25 "${hdr[@]}" \
+        "$(wrap_url "$p" "$RELEASES_API")" -o "$dst" 2>/dev/null && [ -s "$dst" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+resolve_version() {
+  # 优先级 1：OTA_BASE 显式给出（旧用法，完全兼容）
+  if [ -n "${OTA_BASE:-}" ]; then
+    log "使用指定更新源：$OTA_BASE"
+    return 0
+  fi
+
+  local rtmp; rtmp="$(mktemp -d /tmp/cloudctl-rel.XXXXXX)"
+  local tag=""
+
+  # 优先级 2：OTA_VERSION 直接指定，不查列表
+  if [ -n "${OTA_VERSION:-}" ]; then
+    tag="v${OTA_VERSION#v}"
+    if ! valid_tag "$tag"; then
+      rm -rf "$rtmp"
+      die "OTA_VERSION 格式非法：$OTA_VERSION（应形如 v0.10.0）"
+    fi
+    log "按 OTA_VERSION 指定版本：$tag（不查询发布列表）"
+  else
+    # 优先级 3：拉取发布列表，交互选择 / 自动选最新
+    if ! fetch_releases_json "$rtmp/releases.json"; then
+      rm -rf "$rtmp"
+      die "拉取发布列表失败（api.github.com 不可达）。
+  请改用 OTA_VERSION=v0.10.0 或 OTA_BASE=<完整源地址> 直接指定。"
+    fi
+
+    local list rc
+    set +e
+    list="$(node -e '
+      const fs = require("fs");
+      let d;
+      try { d = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); }
+      catch (e) { process.exit(2); }
+      if (!Array.isArray(d)) process.exit(2);
+      const rels = d.filter(r => r && r.tag_name && !r.draft);
+      if (!rels.length) process.exit(3);
+      // 稳定版排在预发布前面；组内按发布时间倒序。保证「默认最新」= 最新稳定版
+      rels.sort((a, b) =>
+        ((a.prerelease ? 1 : 0) - (b.prerelease ? 1 : 0)) ||
+        String(b.published_at || "").localeCompare(String(a.published_at || "")));
+      for (const r of rels) {
+        const name = String(r.name || "").replace(/[\t\r\n]/g, " ");
+        console.log([r.tag_name, name, r.prerelease ? "预发布" : "稳定",
+                     String(r.published_at || "").slice(0, 10)].join("\t"));
+      }
+    ' "$rtmp/releases.json")"
+    rc=$?
+    set -e
+    if [ "$rc" = 2 ]; then rm -rf "$rtmp"; die "发布列表格式异常，无法解析"; fi
+    if [ "$rc" = 3 ]; then rm -rf "$rtmp"; die "该仓库暂无可用 Release，请用 OTA_BASE 指定更新源"; fi
+
+    local -a tags=() labels=()
+    local t n flag day
+    while IFS=$'\t' read -r t n flag day; do
+      [ -z "$t" ] && continue
+      tags+=("$t")
+      labels+=("$t  $n  [$flag${day:+ · $day}]")
+    done <<< "$list"
+    [ "${#tags[@]}" -eq 0 ] && { rm -rf "$rtmp"; die "发布列表为空，请用 OTA_BASE 指定更新源"; }
+
+    if can_ask; then
+      local i
+      say ""
+      say "[deploy] 请选择要部署的版本（GitHub Releases）："
+      for i in "${!tags[@]}"; do
+        say "$(printf '  %2d) %s' "$((i + 1))" "${labels[$i]}")"
+      done
+      local choice tries
+      for tries in 1 2 3; do
+        ask "$(printf '请输入编号 [默认 1 = 最新]: ')" choice
+        choice="${choice:-1}"
+        if printf '%s' "$choice" | grep -qE '^[0-9]+$' \
+           && [ "$choice" -ge 1 ] && [ "$choice" -le "${#tags[@]}" ]; then
+          tag="${tags[$((choice - 1))]}"
+          break
+        fi
+        log "编号无效，请输入 1-${#tags[@]}"
+      done
+      [ -z "$tag" ] && tag="${tags[0]}"
+    else
+      tag="${tags[0]}"
+      log "非交互模式：自动选择最新版本 $tag"
+    fi
+  fi
+
+  OTA_BASE="https://github.com/$REPO_SLUG/releases/download/$tag"
+  rm -rf "$rtmp"
+  log "目标版本 tag：$tag"
+  log "更新源：$OTA_BASE"
+}
+
+resolve_version
 choose_download_host
 
 # ---- 1. 定位部署目录 ----
