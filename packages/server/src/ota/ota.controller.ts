@@ -201,12 +201,29 @@ export class OtaController {
     }
 
     // 2) 拉取 update.sh 并核对哈希（与已验签 manifest 对齐）。
-    //    路径用 /update-script（WAF 对 .sh 后缀不友好）；/update 保留给 v0.7.5 旧客户端。
-    let updateSh: string;
-    try {
-      updateSh = await this.fetchText(`${base}/update-script${shareQs}`, OTA_SCRIPT_MAX_BYTES);
-    } catch (e) {
-      throw new HttpException({ status: 502, msg: `ota_script_failed: ${String(e instanceof Error ? e.message : e)}`, data: null }, 502);
+    //    路径优先 /update-script（WAF 对 .sh 后缀不友好），失败再退 /update.sh
+    //    —— GitHub Releases 里发布的就是 update.sh，没有 update-script，
+    //    旧实现只认前者会导致「源配成 Release 地址就 404」。
+    let updateSh = '';
+    const scriptCandidates = [`${base}/update-script${shareQs}`, `${base}/update.sh${shareQs}`];
+    let lastErr: unknown = null;
+    for (const url of scriptCandidates) {
+      try {
+        updateSh = await this.fetchText(url, OTA_SCRIPT_MAX_BYTES);
+        if (updateSh) break;
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    if (!updateSh) {
+      throw new HttpException(
+        {
+          status: 502,
+          msg: `ota_script_failed: ${String(lastErr instanceof Error ? lastErr.message : lastErr ?? 'empty')}`,
+          data: null,
+        },
+        502,
+      );
     }
     if (!shaEquals(sha256HexOf(Buffer.from(updateSh, 'utf8')), updateSha)) {
       this.logger.error('OTA update.sh sha256 与 manifest 不一致，拒绝执行');

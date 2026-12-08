@@ -96,6 +96,11 @@ if (!existsSync(scriptSrc)) {
 const scriptDst = path.join(outDir, 'update.sh');
 copyFileSync(scriptSrc, scriptDst);
 chmodSync(scriptDst, 0o644);
+// 内置 OTA 默认取 /update-script（WAF 对 .sh 后缀不友好）。GitHub Releases 里若只有
+// update.sh，源配成 Release 地址就会 404，所以同时产出一份同字节副本。
+const scriptAlias = path.join(outDir, 'update-script');
+copyFileSync(scriptSrc, scriptAlias);
+chmodSync(scriptAlias, 0o644);
 
 // ---------- 4) 签名 ----------
 console.log('[4/5] 签名 manifest');
