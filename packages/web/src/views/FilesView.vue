@@ -10,7 +10,7 @@
 import { computed, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { Folder, FolderAdd, Refresh } from '@element-plus/icons-vue';
+import LucideIcon from '../components/LucideIcon.vue';
 import PageHeader from '../components/PageHeader.vue';
 import {
   ApiError,
@@ -438,11 +438,11 @@ onMounted(() => {
     <PageHeader :title="t('files.title')" :subtitle="t('files.subtitle')">
       <template #actions>
         <button v-if="scope === 'files'" class="btn" @click="createFolder">
-          <el-icon :size="14"><FolderAdd /></el-icon>
+          <LucideIcon name="folder-plus" :size="14" />
           {{ t('files.newFolder') }}
         </button>
         <button class="btn" :disabled="loading" @click="load">
-          <el-icon :size="14" :class="{ spin: loading }"><Refresh /></el-icon>
+          <LucideIcon name="refresh-cw" :size="14" :class="{ spin: loading }" />
           {{ t('common.refresh') }}
         </button>
         <button class="btn btn--primary" @click="pickFile">{{ t('files.upload') }}</button>
@@ -489,7 +489,7 @@ onMounted(() => {
 
       <div v-if="visibleFolders.length > 0" class="folder-grid">
         <button v-for="f in visibleFolders" :key="f.id" class="folder-card" type="button" @click="enterFolder(f)">
-          <el-icon :size="18"><Folder /></el-icon>
+          <LucideIcon name="folder" :size="18" />
           <span class="folder-name ellipsis">{{ f.name }}</span>
           <span class="folder-count">{{ t('files.folderFiles', { n: f.fileCount }) }}</span>
         </button>

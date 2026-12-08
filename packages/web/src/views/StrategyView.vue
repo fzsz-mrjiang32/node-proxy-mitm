@@ -16,7 +16,7 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { CopyDocument, Delete, Download, Plus, Refresh, Search, Upload } from '@element-plus/icons-vue';
+import LucideIcon from '../components/LucideIcon.vue';
 import PageHeader from '../components/PageHeader.vue';
 import CodeEditor from '../components/CodeEditor.vue';
 import StrategyField from '../components/strategy/StrategyField.vue';
@@ -529,23 +529,23 @@ onMounted(load);
     <PageHeader :title="t('strategy.title')" :subtitle="t('strategy.subtitle')">
       <template #actions>
         <button class="btn" :disabled="loading" @click="load">
-          <el-icon :size="14" :class="{ spin: loading }"><Refresh /></el-icon>
+          <LucideIcon name="refresh-cw" :size="14" :class="{ spin: loading }" />
           {{ t('common.refresh') }}
         </button>
         <button class="btn" @click="openImport">
-          <el-icon :size="14"><Download /></el-icon>
+          <LucideIcon name="download" :size="14" />
           {{ t('strategy.importTraffic') }}
         </button>
         <button class="btn" @click="openPaste">
-          <el-icon :size="14"><Upload /></el-icon>
+          <LucideIcon name="upload" :size="14" />
           {{ t('strategy.paste') }}
         </button>
         <button class="btn" @click="newDraft">
-          <el-icon :size="14"><Plus /></el-icon>
+          <LucideIcon name="plus" :size="14" />
           {{ t('strategy.new') }}
         </button>
         <button class="btn" @click="lookupOpen = true">
-          <el-icon :size="14"><Search /></el-icon>
+          <LucideIcon name="search" :size="14" />
           {{ t('strategy.lookupOwner') }}
         </button>
       </template>
@@ -581,7 +581,7 @@ onMounted(load);
               <span>{{ new Date(row.updatedAt).toLocaleString() }}</span>
             </div>
             <button class="tpl-del" type="button" :title="t('common.delete')" @click.stop="removeTemplate(row)">
-              <el-icon :size="13"><Delete /></el-icon>
+              <LucideIcon name="trash-2" :size="13" />
             </button>
           </li>
         </ul>
@@ -759,7 +759,7 @@ onMounted(load);
           <button class="btn btn--primary" :disabled="busy" @click="generate">{{ t('strategy.generate') }}</button>
           <button class="btn" :disabled="busy" @click="save">{{ t('strategy.saveTemplate') }}</button>
           <button class="btn" @click="copyResult">
-            <el-icon :size="14"><CopyDocument /></el-icon>
+            <LucideIcon name="copy" :size="14" />
             {{ t('strategy.copy') }}
           </button>
           <button class="btn" @click="download">{{ t('strategy.download') }}</button>

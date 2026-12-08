@@ -283,6 +283,12 @@ export interface Stats {
   /** 平均吞吐（请求数 / 秒） */
   reqPerSec: number;
   statusBuckets: StatusBuckets;
+  /** 请求方法分布（最多 8 项） */
+  byMethod: Array<{ method: string; count: number }>;
+  /** 状态码精确分布（最多 10 项） */
+  byStatus: Array<{ status: number; count: number }>;
+  /** 命中规则排行（最多 10 项；name 为空表示规则已删） */
+  topRules: Array<{ ruleId: string; name: string; count: number }>;
   series: StatsBucket[];
   /** 按小时明细，最多 24 桶 */
   hourly: HourlyBucket[];

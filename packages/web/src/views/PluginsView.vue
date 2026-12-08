@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { Plus } from '@element-plus/icons-vue';
+import LucideIcon from '../components/LucideIcon.vue';
 import PageHeader from '../components/PageHeader.vue';
 import { gql } from '../api';
 import { t } from '../i18n';
@@ -283,7 +283,7 @@ onMounted(load);
 
     <div class="section-head">
       <h3>{{ t('plugins.cfTitle') }}</h3>
-      <el-button size="small" :icon="Plus" @click="openDns()">{{ t('gateway.newDnsAccount') }}</el-button>
+      <el-button size="small" @click="openDns()"><span class="btn-ico"><LucideIcon name="plus" :size="14" /></span>{{ t('gateway.newDnsAccount') }}</el-button>
     </div>
     <p class="hint">{{ t('plugins.cfHint') }}</p>
 

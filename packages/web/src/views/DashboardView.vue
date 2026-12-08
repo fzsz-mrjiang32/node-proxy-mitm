@@ -2,13 +2,15 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
-import { Refresh } from '@element-plus/icons-vue';
+import LucideIcon from '../components/LucideIcon.vue';
 import PageHeader from '../components/PageHeader.vue';
+import SectionTabs from '../components/SectionTabs.vue';
 import LineChart from '../components/LineChart.vue';
 import { gql } from '../api';
 import { withBase } from '../base';
 import { t } from '../i18n';
 import { readSilentRefresh } from '../utils/prefs';
+import { useQueryTab } from '../composables/useQueryTab';
 import type { Stats, StatusBuckets } from '../types';
 
 /** GraphQL 字段清单：SSE 推送的数据结构与之一致（同一个 trafficService.stats） */
@@ -19,7 +21,20 @@ const STATS_FIELDS = `
   series { hour total matched }
   hourly { hour total matched p95 }
   topPaths { path count }
+  byMethod { method count }
+  byStatus { status count }
+  topRules { ruleId name count }
 `;
+
+/**
+ * v0.10.1 概览拆两页：概览（趋势 + 状态码 + 小时明细 + Top 路径）/ 统计（分布与排行）。
+ * 状态走 ?tab=，与规则页同一套 useQueryTab，刷新/分享/前进后退都保持位置。
+ */
+const pageTab = useQueryTab('tab', ['overview', 'stats'], 'overview');
+const DASH_TABS = [
+  { to: '/dashboard?tab=overview', key: 'dashboard.tabOverview' },
+  { to: '/dashboard?tab=stats', key: 'dashboard.tabStats' },
+];
 
 /** 关闭 SSE 时的兜底轮询间隔 */
 const POLL_INTERVAL_MS = 30_000;
@@ -72,6 +87,33 @@ function openPathHistory(path: string): void {
 }
 
 const topMax = computed(() => Math.max(1, ...topPaths.value.map((p) => p.count)));
+
+/* ---------------- 统计子页：分布与排行 ---------------- */
+const byMethod = computed(() => stats.value?.byMethod ?? []);
+const byStatus = computed(() => stats.value?.byStatus ?? []);
+const topRules = computed(() => stats.value?.topRules ?? []);
+
+const methodMax = computed(() => Math.max(1, ...byMethod.value.map((r) => r.count)));
+const statusMax = computed(() => Math.max(1, ...byStatus.value.map((r) => r.count)));
+const ruleMax = computed(() => Math.max(1, ...topRules.value.map((r) => r.count)));
+
+/** 状态码语义着色：2xx 正常 / 3xx 跳转 / 4xx 客户端 / 5xx 服务端 / 999 拦截 */
+function statusCls(status: number): string {
+  if (status === 999) return 'seg--blocked';
+  if (status >= 500) return 'seg--5xx';
+  if (status >= 400) return 'seg--4xx';
+  if (status >= 300) return 'seg--3xx';
+  if (status >= 200) return 'seg--2xx';
+  return '';
+}
+
+/** 命中规则排行点击 → 规则页定位并高亮 */
+function openRule(ruleId: string): void {
+  if (!ruleId) return;
+  void router.push({ path: '/rules', query: { focus: ruleId } });
+}
+
+const pctOf = (count: number, total: number): number => Math.round((count / Math.max(1, total)) * 1000) / 10;
 
 /* ---------------- 状态码分布 ---------------- */
 const emptyBuckets: StatusBuckets = { s2xx: 0, s3xx: 0, s4xx: 0, s5xx: 0, sBlocked: 0 };
@@ -219,12 +261,14 @@ onUnmounted(() => {
 
 <template>
   <div>
-    <PageHeader :title="t('dashboard.title')" :subtitle="t('dashboard.last24h')">
+    <SectionTabs :items="DASH_TABS" :active="`/dashboard?tab=${pageTab}`" />
+
+    <PageHeader :title="t('dashboard.title')" :subtitle="pageTab === 'stats' ? t('dashboard.statsSubtitle') : t('dashboard.last24h')">
       <template #actions>
         <span v-if="sseLive" class="pill pill--ok live">{{ t('dashboard.live') }}</span>
         <span v-if="loading" class="mono muted">{{ t('common.loading') }}</span>
         <button class="btn" :disabled="loading" @click="load(true)">
-          <el-icon :size="14"><Refresh /></el-icon>
+          <LucideIcon name="refresh-cw" :size="14" />
           {{ t('common.refresh') }}
         </button>
       </template>
@@ -232,6 +276,8 @@ onUnmounted(() => {
 
     <div v-if="errorMsg" class="card card--tight err">{{ errorMsg }}</div>
 
+    <!-- ============ Tab 1：概览 ============ -->
+    <template v-if="pageTab === 'overview'">
     <!-- 顶部 4 指标：请求总量 / 吞吐 / P95 / 错误率 -->
     <div class="stat-grid">
       <div class="stat-card">
@@ -372,6 +418,183 @@ onUnmounted(() => {
         </div>
       </div>
     </div>
+    </template>
+
+    <!-- ============ Tab 2：统计（分布与排行） ============ -->
+    <template v-else>
+      <!-- 关键指标：与概览同源，但换成一屏看全的紧凑卡片 -->
+      <div class="stat-grid">
+        <div class="stat-card">
+          <div class="label">{{ t('dashboard.totalRequests') }}</div>
+          <div class="stat-value">{{ stats?.total ?? '—' }}</div>
+          <div class="stat-foot mono">{{ t('dashboard.matched') }} {{ stats?.matched ?? 0 }}</div>
+        </div>
+        <div class="stat-card">
+          <div class="label">{{ t('dashboard.matchRate') }}</div>
+          <div class="stat-value">{{ hitRate }}<small>%</small></div>
+          <div class="stat-foot mono">{{ t('dashboard.hit') }} {{ stats?.matched ?? 0 }}</div>
+        </div>
+        <div class="stat-card">
+          <div class="label">{{ t('dashboard.avgLatency') }}</div>
+          <div class="stat-value">{{ avgLatency }}<small>ms</small></div>
+          <div class="stat-foot mono">P50 {{ p50 }} · P95 {{ p95 }} · P99 {{ p99 }}</div>
+        </div>
+        <div class="stat-card">
+          <div class="label">{{ t('dashboard.errors') }}</div>
+          <div class="stat-value">
+            <template v-if="stats && !stats.errorRateReady">{{ t('dashboard.insufficientSamples') }}</template>
+            <template v-else>{{ errorRatePct }}<small>%</small></template>
+          </div>
+          <div class="stat-foot mono">{{ t('dashboard.throughput') }} {{ throughput }} req/s</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <!-- 请求方法分布 -->
+        <div class="card card--pad">
+          <div class="card-head">
+            <h2 class="card-title">{{ t('dashboard.methodDist') }}</h2>
+            <span class="mono muted">{{ stats?.total ?? 0 }} {{ t('dashboard.requestsUnit') }}</span>
+          </div>
+          <div v-if="byMethod.length === 0" class="empty">{{ t('common.empty') }}</div>
+          <div v-else>
+            <div v-for="m in byMethod" :key="m.method" class="bar-row bar-row--static">
+              <div class="grow">
+                <div class="row">
+                  <span class="path mono">{{ m.method }}</span>
+                </div>
+                <div class="bar-track">
+                  <div class="bar-fill" :style="{ width: `${Math.max(2, (m.count / methodMax) * 100)}%` }"></div>
+                </div>
+              </div>
+              <div class="count mono">
+                {{ m.count }}
+                <span class="muted">{{ pctOf(m.count, stats?.total ?? 0) }}%</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 状态码精确分布 -->
+        <div class="card card--pad">
+          <div class="card-head">
+            <h2 class="card-title">{{ t('dashboard.statusDist') }}</h2>
+          </div>
+          <div v-if="byStatus.length === 0" class="empty">{{ t('common.empty') }}</div>
+          <div v-else>
+            <div v-for="st in byStatus" :key="st.status" class="bar-row bar-row--static">
+              <div class="grow">
+                <div class="row">
+                  <i class="dot" :class="statusCls(st.status)"></i>
+                  <span class="path mono">{{ st.status === 999 ? t('dashboard.blocked') : st.status }}</span>
+                </div>
+                <div class="bar-track">
+                  <div class="bar-fill" :class="statusCls(st.status)" :style="{ width: `${Math.max(2, (st.count / statusMax) * 100)}%` }"></div>
+                </div>
+              </div>
+              <div class="count mono">
+                {{ st.count }}
+                <span class="muted">{{ pctOf(st.count, stats?.total ?? 0) }}%</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <!-- 命中规则排行 -->
+        <div class="card card--pad">
+          <div class="card-head">
+            <h2 class="card-title">{{ t('dashboard.topRules') }}</h2>
+          </div>
+          <div v-if="topRules.length === 0" class="empty">{{ t('common.empty') }}</div>
+          <div v-else>
+            <div
+              v-for="(r, i) in topRules"
+              :key="r.ruleId"
+              class="bar-row"
+              role="button"
+              :title="t('dashboard.topRulesHint')"
+              @click="openRule(r.ruleId)"
+            >
+              <div class="grow">
+                <div class="row">
+                  <span class="rank mono">{{ String(i + 1).padStart(2, '0') }}</span>
+                  <span class="path ellipsis">{{ r.name || t('dashboard.ruleDeleted') }}</span>
+                </div>
+                <div class="bar-track">
+                  <div class="bar-fill" :style="{ width: `${Math.max(2, (r.count / ruleMax) * 100)}%` }"></div>
+                </div>
+              </div>
+              <div class="count mono">
+                {{ r.count }}
+                <span class="muted">{{ pctOf(r.count, stats?.matched ?? 0) }}%</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Top 路径（统计页也放一份，方便一屏对比） -->
+        <div class="card card--pad">
+          <div class="card-head">
+            <h2 class="card-title">{{ t('dashboard.topPaths') }}</h2>
+          </div>
+          <div v-if="topPaths.length === 0" class="empty">{{ t('common.empty') }}</div>
+          <div v-else>
+            <div
+              v-for="(p, i) in topPaths"
+              :key="p.path"
+              class="bar-row"
+              role="button"
+              :title="t('dashboard.topPathsHint')"
+              @click="openPathHistory(p.path)"
+            >
+              <div class="grow">
+                <div class="row">
+                  <span class="rank mono">{{ String(i + 1).padStart(2, '0') }}</span>
+                  <span class="path mono ellipsis">/{{ p.path }}</span>
+                </div>
+                <div class="bar-track">
+                  <div class="bar-fill" :style="{ width: `${Math.max(2, (p.count / topMax) * 100)}%` }"></div>
+                </div>
+              </div>
+              <div class="count mono">
+                {{ p.count }}
+                <span class="muted">{{ pctOf(p.count, stats?.total ?? 0) }}%</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 按小时明细（统计页保留完整表格，方便逐小时核对） -->
+      <div class="card card--pad">
+        <div class="card-head">
+          <h2 class="card-title">{{ t('dashboard.hourly') }}</h2>
+        </div>
+        <div v-if="hourlyRows.length === 0" class="empty">{{ t('common.empty') }}</div>
+        <div v-else class="hourly-wrap">
+          <table class="hourly">
+            <thead>
+              <tr>
+                <th>{{ t('dashboard.hour') }}</th>
+                <th class="num">{{ t('dashboard.count') }}</th>
+                <th class="num">{{ t('dashboard.matched') }}</th>
+                <th class="num">P95</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in hourlyRows" :key="row.hour">
+                <td class="mono">{{ row.label }}</td>
+                <td class="num mono">{{ row.total }}</td>
+                <td class="num mono">{{ row.matched }}</td>
+                <td class="num mono">{{ row.p95 }}<span class="muted">ms</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </template>
   </div>
 </template>
 

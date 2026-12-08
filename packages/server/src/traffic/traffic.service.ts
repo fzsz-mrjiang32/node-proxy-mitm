@@ -196,6 +196,12 @@ export interface StatsSnapshot {
   series: Array<{ hour: Date; total: number; matched: number }>;
   hourly: HourlyBucket[];
   topPaths: Array<{ path: string; count: number }>;
+  /** 请求方法分布（按次数倒序，最多 8 项）——概览「统计」子页用 */
+  byMethod: Array<{ method: string; count: number }>;
+  /** 状态码精确分布（按次数倒序，最多 10 项；不含 status=0 的脏数据） */
+  byStatus: Array<{ status: number; count: number }>;
+  /** 命中规则排行（按命中次数倒序，最多 10 项；规则已删时 name 为空串） */
+  topRules: Array<{ ruleId: string; name: string; count: number }>;
 }
 
 /**
@@ -670,7 +676,7 @@ export class TrafficService implements OnModuleInit {
     const from = new Date(Date.now() - rangeHours * 3600 * 1000);
     const logs = await this.prisma.trafficLog.findMany({
       where: { ts: { gte: from } },
-      select: { ts: true, matchedRuleId: true, durationMs: true, status: true, path: true },
+      select: { ts: true, method: true, matchedRuleId: true, durationMs: true, status: true, path: true },
       orderBy: { ts: 'asc' },
     });
 
@@ -737,11 +743,44 @@ export class TrafficService implements OnModuleInit {
       });
 
     const pathCount = new Map<string, number>();
-    for (const l of logs) pathCount.set(l.path, (pathCount.get(l.path) ?? 0) + 1);
+    const methodCount = new Map<string, number>();
+    const statusCount = new Map<number, number>();
+    const ruleCount = new Map<string, number>();
+    for (const l of logs) {
+      pathCount.set(l.path, (pathCount.get(l.path) ?? 0) + 1);
+      const m = String(l.method ?? '').toUpperCase() || 'UNKNOWN';
+      methodCount.set(m, (methodCount.get(m) ?? 0) + 1);
+      // status=0 是未完成态（客户端中断等），不参与状态码分布，避免出现「0 码」桶
+      if (l.status > 0) statusCount.set(l.status, (statusCount.get(l.status) ?? 0) + 1);
+      if (l.matchedRuleId) ruleCount.set(l.matchedRuleId, (ruleCount.get(l.matchedRuleId) ?? 0) + 1);
+    }
     const topPaths = Array.from(pathCount.entries())
       .map(([path, count]) => ({ path, count }))
       .sort((a, b) => b.count - a.count)
       .slice(0, 10);
+
+    const byMethod = Array.from(methodCount.entries())
+      .map(([method, count]) => ({ method, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 8);
+    const byStatus = Array.from(statusCount.entries())
+      .map(([status, count]) => ({ status, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 10);
+
+    // 规则名一次批量取回：日志只存 matchedRuleId，直接 join 会让排行变成裸 id
+    const ranked = Array.from(ruleCount.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 10);
+    const nameMap = new Map<string, string>();
+    if (ranked.length > 0) {
+      const found = await this.prisma.rule.findMany({
+        where: { id: { in: ranked.map(([id]) => id) } },
+        select: { id: true, name: true },
+      });
+      for (const r of found) nameMap.set(r.id, r.name);
+    }
+    const topRules = ranked.map(([ruleId, count]) => ({ ruleId, name: nameMap.get(ruleId) ?? '', count }));
 
     return {
       rangeHours,
@@ -760,6 +799,9 @@ export class TrafficService implements OnModuleInit {
       series,
       hourly,
       topPaths,
+      byMethod,
+      byStatus,
+      topRules,
     };
   }
 

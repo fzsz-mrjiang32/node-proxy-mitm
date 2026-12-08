@@ -5,6 +5,8 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import LucideIcon from '../components/LucideIcon.vue';
 import PageHeader from '../components/PageHeader.vue';
 import TrafficDrawer from '../components/TrafficDrawer.vue';
+import TrafficFilterBar from '../components/traffic/TrafficFilterBar.vue';
+import type { FilterCond, FilterField } from '../components/traffic/TrafficFilterBar.vue';
 import { banIp, fetchTrafficPage, fetchTrafficUserOptions, gql, unbanIp } from '../api';
 import { t } from '../i18n';
 import { useIsMobile } from '../composables/useMedia';
@@ -28,40 +30,33 @@ const loadingMore = ref(false);
 const errorMsg = ref('');
 const lastUpdated = ref<Date | null>(null);
 
+/**
+ * v0.10.1 流量筛选简化：不再平铺十几个控件。
+ * 模型拆成两半——
+ *   - keyword：唯一搜索框，默认按**路径**匹配（回车即查询）
+ *   - conds：用户通过「添加筛选器」显式加的条件，以胶囊展示、可点改、可 ✕ 删
+ * buildFilter 只从这两者派生请求参数，不再有第二套 UI 状态。
+ */
 const filters = reactive({
-  path: '',
+  keyword: '',
+  /** 已添加的筛选条件（胶囊） */
+  conds: [] as FilterCond[],
   userName: '',
   userNames: [] as string[],
   /** F9.1：会话页多选跳转时带入的 deviceKey 列表 */
   deviceKeys: [] as string[],
-  /** F10.9：业务设备号筛选（deviceIds 数组 OR 旧 deviceKey 轴） */
-  deviceId: '',
-  /** F10.19：命中规则筛选（带引号 contains） */
-  hitRuleId: '',
-  method: '',
-  kind: '',
-  status: '',
-  /** F9.4：模糊搜索文本 + 勾选字段（status 在前端折算成 status/statusPattern） */
-  fuzzyText: '',
-  /** 封禁访问：'' = 隐藏（默认） / only = 只看 / all = 全部 */
-  banned: '',
 });
 
-/** F9.4：默认勾选路径 / 响应码 / 用户 / 设备，其余按需勾选 */
-const FUZZY_FIELD_OPTIONS: ReadonlyArray<{ value: string; labelKey: string }> = [
-  { value: 'path', labelKey: 'traffic.fuzzyField.path' },
-  { value: 'status', labelKey: 'traffic.fuzzyField.status' },
-  { value: 'userName', labelKey: 'traffic.fuzzyField.userName' },
-  { value: 'deviceKey', labelKey: 'traffic.fuzzyField.deviceKey' },
-  { value: 'reqBody', labelKey: 'traffic.fuzzyField.reqBody' },
-  { value: 'respBody', labelKey: 'traffic.fuzzyField.respBody' },
-  { value: 'sourceIp', labelKey: 'traffic.fuzzyField.sourceIp' },
-  { value: 'ipLocation', labelKey: 'traffic.fuzzyField.ipLocation' },
-];
-const fuzzyFields = ref<string[]>(['path', 'status', 'userName', 'deviceKey']);
+/** 取某个字段的第一个条件值（同字段只保留一条，改值即覆盖） */
+function condValue(field: FilterField): string {
+  return filters.conds.find((c) => c.field === field)?.value ?? '';
+}
+function condValues(field: FilterField): string[] {
+  return filters.conds.filter((c) => c.field === field).map((c) => c.value);
+}
+
 /** P1：列表是否展示爬虫分数列；开启时才向后端请求 @ResolveField */
 const showCrawlerScore = ref(false);
-const filtersOpen = ref(false);
 const route = useRoute();
 /** F9.1：会话页批量跳转带入的筛选条件，展示成可清除的横幅 */
 const hasBatchFilter = computed(() => filters.userNames.length > 0 || filters.deviceKeys.length > 0);
@@ -199,7 +194,7 @@ async function loadRuleOptions(): Promise<void> {
 const matchMode = ref<string | null>(null);
 const matchModeVisible = computed(() => {
   if (!matchMode.value) return false;
-  return Boolean(filters.deviceId.trim() || filters.userName.trim() || filters.userNames.length > 0);
+  return Boolean(condValue('deviceId').trim() || condValue('userName').trim() || filters.userNames.length > 0);
 });
 
 /** 行内设备号 chip：解析 deviceIds JSON（老记录无此字段） */
@@ -214,7 +209,7 @@ function deviceChips(row: TrafficRow): string[] {
 }
 
 function applyDeviceChip(id: string): void {
-  filters.deviceId = id;
+  setCond('deviceId', id);
   void load(true);
 }
 
@@ -226,13 +221,6 @@ function displayUserName(row: TrafficRow): string {
 const isMobile = useIsMobile();
 
 const newCount = computed(() => Math.max(0, serverTotal.value - knownTotal.value));
-
-const methods = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'];
-const kinds: Array<{ value: string; key: string }> = [
-  { value: 'api', key: 'traffic.kind.api' },
-  { value: 'auth', key: 'traffic.kind.auth' },
-  { value: 'log', key: 'traffic.kind.log' },
-];
 
 /**
  * F9.4：状态码输入支持 5xx / 2xx / 500-599。
@@ -250,38 +238,35 @@ function applyStatusInput(filter: TrafficFilter, raw: string): void {
   }
 }
 
-const statusInputInvalid = computed(() => {
-  const text = filters.status.trim();
-  if (!text) return false;
-  return !/^\d{3}$/.test(text) && !/^\dxx$/i.test(text) && !/^\d{3}-\d{3}$/.test(text);
-});
-
-/** 勾选 status 时：模糊文本本身若是状态码，复用状态条件（后端模糊字段白名单不含 status）。 */
-function applyFuzzy(filter: TrafficFilter): void {
-  const text = filters.fuzzyText.trim();
-  if (!text) return;
-  const backendFields = fuzzyFields.value.filter((field) => field !== 'status');
-  if (backendFields.length > 0) {
-    filter.fuzzyFields = backendFields;
-    filter.fuzzyText = text;
-  }
-  if (fuzzyFields.value.includes('status')) applyStatusInput(filter, text);
+/** 增改一条条件（同字段覆盖），供胶囊编辑与行内 chip 复用 */
+function setCond(field: FilterField, value: string): void {
+  filters.conds = [...filters.conds.filter((c) => c.field !== field), { field, value }];
 }
 
 function buildFilter(limit: number, offset: number): TrafficFilter {
   const filter: TrafficFilter = { limit, offset };
-  if (filters.path.trim()) filter.path = filters.path.trim();
-  if (filters.userNames.length > 0) filter.userNames = [...filters.userNames];
-  else if (filters.userName.trim()) filter.userName = filters.userName.trim();
+  // 搜索框：默认按路径匹配（用户只敲关键字即可，不必先加筛选器）
+  const kw = filters.keyword.trim();
+  if (kw) filter.path = kw;
+  // 胶囊条件逐个落成后端字段
+  const pathCond = condValue('path').trim();
+  if (pathCond) filter.path = pathCond;
+  const names = condValues('userName').filter(Boolean);
+  if (names.length > 0) filter.userNames = names;
+  else if (filters.userNames.length > 0) filter.userNames = [...filters.userNames];
   if (filters.deviceKeys.length > 0) filter.deviceKeys = [...filters.deviceKeys];
-  if (filters.deviceId.trim()) filter.deviceId = filters.deviceId.trim();
-  if (filters.hitRuleId.trim()) filter.hitRuleId = filters.hitRuleId.trim();
-  if (filters.method) filter.method = filters.method;
-  if (filters.kind) filter.kind = filters.kind;
-  applyStatusInput(filter, filters.status);
-  applyFuzzy(filter);
-  // 封禁访问：默认隐藏，可在筛选里只看 / 全部
-  filter.banned = filters.banned === 'only' || filters.banned === 'all' ? filters.banned : 'hide';
+  const devId = condValue('deviceId').trim();
+  if (devId) filter.deviceId = devId;
+  const ruleId = condValue('hitRuleId').trim();
+  if (ruleId) filter.hitRuleId = ruleId;
+  const method = condValue('method');
+  if (method) filter.method = method;
+  const kind = condValue('kind');
+  if (kind) filter.kind = kind;
+  applyStatusInput(filter, condValue('status'));
+  // 封禁访问：默认隐藏，胶囊里可切只看 / 全部
+  const banned = condValue('banned');
+  filter.banned = banned === 'only' || banned === 'all' ? banned : 'hide';
   const hours = RANGES.find((r) => r.key === rangeKey.value)?.hours ?? 0;
   if (hours > 0) filter.from = new Date(Date.now() - hours * 3600_000).toISOString();
   return filter;
@@ -322,18 +307,10 @@ async function probe(): Promise<void> {
 }
 
 function resetFilters(): void {
-  filters.path = '';
-  filters.userName = '';
+  filters.keyword = '';
+  filters.conds = [];
   filters.userNames = [];
   filters.deviceKeys = [];
-  filters.deviceId = '';
-  filters.hitRuleId = '';
-  filters.method = '';
-  filters.kind = '';
-  filters.status = '';
-  filters.fuzzyText = '';
-  fuzzyFields.value = ['path', 'status', 'userName', 'deviceKey'];
-  filters.banned = '';
   void load(true);
 }
 
@@ -464,35 +441,24 @@ watch(sentinel, () => observeSentinel());
 
 let timer: number | undefined;
 onMounted(async () => {
-  // 概览页 Top 路径点击跳转：?path=xxx 预置路径过滤
+  // 概览页 Top 路径点击跳转：?path=xxx 预置到搜索框（搜索框默认就是路径语义）
   const qp = route.query.path;
-  if (typeof qp === 'string' && qp.trim()) {
-    filters.path = qp.trim();
-    filtersOpen.value = true;
-  }
+  if (typeof qp === 'string' && qp.trim()) filters.keyword = qp.trim();
   // F3.1：从用户页「查看流量」跳转时用 ?userName= 预置筛选
   const qu = route.query.userName;
-  if (typeof qu === 'string' && qu.trim()) {
-    filters.userName = qu.trim();
-    filtersOpen.value = true;
-  }
+  if (typeof qu === 'string' && qu.trim()) setCond('userName', qu.trim());
   // F9.1：会话页多选跳转，支持多用户与多设备（逗号分隔），筛选条件在横幅中可见可清除
   const qus = route.query.userNames;
   if (typeof qus === 'string' && qus.trim()) {
     filters.userNames = qus.split(',').map((s) => s.trim()).filter(Boolean);
-    filtersOpen.value = true;
   }
   const qd = route.query.deviceKeys;
   if (typeof qd === 'string' && qd.trim()) {
     filters.deviceKeys = qd.split(',').map((s) => s.trim()).filter(Boolean);
-    filtersOpen.value = true;
   }
   // F10.9：deviceId 直达筛选
   const qdi = route.query.deviceId;
-  if (typeof qdi === 'string' && qdi.trim()) {
-    filters.deviceId = qdi.trim();
-    filtersOpen.value = true;
-  }
+  if (typeof qdi === 'string' && qdi.trim()) setCond('deviceId', qdi.trim());
   void loadRuleOptions();
   void loadBanState();
   await load(true);
@@ -560,107 +526,18 @@ onUnmounted(() => {
       <span class="muted">{{ t('traffic.matchModeHint') }}</span>
     </div>
 
-    <!-- 筛选 -->
-    <div class="filters only-desktop">
-      <el-input v-model="filters.path" :placeholder="t('traffic.filterPath')" clearable class="f-path" @keyup.enter="load(true)" />
-      <el-input v-model="filters.deviceId" :placeholder="t('traffic.filterDeviceId')" clearable class="f-devid" @keyup.enter="load(true)" />
-      <el-select
-        v-model="filters.userNames"
-        multiple
-        filterable
-        remote
-        clearable
-        reserve-keyword
-        :remote-method="searchUsers"
-        :loading="loadingUsers"
-        :placeholder="t('traffic.filterUser')"
-        class="f-user"
-        @change="load(true)"
-      >
-        <el-option v-for="name in userOptions" :key="name" :label="name" :value="name" />
-      </el-select>
-      <el-select v-model="filters.method" :placeholder="t('traffic.method')" clearable class="f-method">
-        <el-option v-for="m in methods" :key="m" :label="m" :value="m" />
-      </el-select>
-      <el-select v-model="filters.kind" :placeholder="t('traffic.filterKind')" clearable class="f-kind">
-        <el-option :label="t('traffic.all')" value="" />
-        <el-option v-for="k in kinds" :key="k.value" :label="t(k.key)" :value="k.value" />
-      </el-select>
-      <el-select v-model="filters.banned" class="f-banned" :placeholder="t('traffic.bannedFilterHide')" @change="load(true)">
-        <el-option :label="t('traffic.bannedFilterHide')" value="" />
-        <el-option :label="t('traffic.bannedFilterOnly')" value="only" />
-        <el-option :label="t('traffic.bannedFilterAll')" value="all" />
-      </el-select>
-      <el-select v-model="filters.hitRuleId" :placeholder="t('traffic.filterByRule')" clearable filterable class="f-hitrule" @change="load(true)">
-        <el-option v-for="r in ruleOptions" :key="r.id" :label="r.name" :value="r.id" />
-      </el-select>
-      <el-input v-model="filters.status" :placeholder="t('traffic.filterStatus')" clearable class="f-status" @keyup.enter="load(true)" />
-      <el-input v-model="filters.fuzzyText" :placeholder="t('traffic.fuzzySearch')" clearable class="f-fuzzy" @keyup.enter="load(true)" />
-      <div class="f-fields-wrap">
-        <span class="label">{{ t('traffic.fuzzyFields') }}</span>
-        <el-checkbox-group v-model="fuzzyFields" class="f-fields">
-          <el-checkbox v-for="opt in FUZZY_FIELD_OPTIONS" :key="opt.value" :value="opt.value">
-            {{ t(opt.labelKey) }}
-          </el-checkbox>
-        </el-checkbox-group>
-        <span v-if="statusInputInvalid" class="mono muted f-hint">{{ t('traffic.fuzzyHint') }}</span>
-      </div>
-      <el-checkbox v-model="showCrawlerScore" class="f-crawler" @change="toggleCrawlerScore">
-        {{ t('traffic.showCrawlerScore') }}
-      </el-checkbox>
-      <button class="btn" @click="load(true)">{{ t('common.search') }}</button>
-      <button class="btn" @click="resetFilters">{{ t('common.reset') }}</button>
-    </div>
-
-    <!-- 移动端筛选（折叠） -->
-    <div class="only-mobile">
-      <button class="btn filter-toggle" @click="filtersOpen = !filtersOpen">
-        {{ t('traffic.filters') }}
-        <span class="chev" :class="{ open: filtersOpen }"><LucideIcon name="chevron-down" :size="12" /></span>
-      </button>
-      <div v-show="filtersOpen" class="filters filters--mobile">
-        <el-input v-model="filters.path" :placeholder="t('traffic.filterPath')" clearable @keyup.enter="load(true)" />
-        <el-input v-model="filters.userName" :placeholder="t('traffic.filterUser')" clearable @keyup.enter="load(true)" />
-        <el-input v-model="filters.deviceId" :placeholder="t('traffic.filterDeviceId')" clearable @keyup.enter="load(true)" />
-        <el-select v-model="filters.hitRuleId" :placeholder="t('traffic.filterByRule')" clearable filterable @change="load(true)">
-          <el-option v-for="r in ruleOptions" :key="r.id" :label="r.name" :value="r.id" />
-        </el-select>
-        <div class="filters-row">
-          <el-select v-model="filters.method" :placeholder="t('traffic.method')" clearable>
-            <el-option v-for="m in methods" :key="m" :label="m" :value="m" />
-          </el-select>
-          <el-select v-model="filters.kind" :placeholder="t('traffic.filterKind')" clearable>
-            <el-option :label="t('traffic.all')" value="" />
-            <el-option v-for="k in kinds" :key="k.value" :label="t(k.key)" :value="k.value" />
-          </el-select>
-        </div>
-        <div class="filters-row">
-          <el-input v-model="filters.status" :placeholder="t('traffic.filterStatus')" clearable @keyup.enter="load(true)" />
-          <el-select v-model="filters.banned" :placeholder="t('traffic.bannedFilterHide')" @change="load(true)">
-            <el-option :label="t('traffic.bannedFilterHide')" value="" />
-            <el-option :label="t('traffic.bannedFilterOnly')" value="only" />
-            <el-option :label="t('traffic.bannedFilterAll')" value="all" />
-          </el-select>
-        </div>
-        <el-input v-model="filters.fuzzyText" :placeholder="t('traffic.fuzzySearch')" clearable @keyup.enter="load(true)" />
-        <div class="f-fields-wrap">
-          <span class="label">{{ t('traffic.fuzzyFields') }}</span>
-          <el-checkbox-group v-model="fuzzyFields" class="f-fields">
-            <el-checkbox v-for="opt in FUZZY_FIELD_OPTIONS" :key="opt.value" :value="opt.value">
-              {{ t(opt.labelKey) }}
-            </el-checkbox>
-          </el-checkbox-group>
-          <span v-if="statusInputInvalid" class="mono muted f-hint">{{ t('traffic.fuzzyHint') }}</span>
-        </div>
-        <el-checkbox v-model="showCrawlerScore" class="f-crawler" @change="toggleCrawlerScore">
-          {{ t('traffic.showCrawlerScore') }}
-        </el-checkbox>
-        <div class="filters-row">
-          <button class="btn" @click="load(true)">{{ t('common.search') }}</button>
-          <button class="btn" @click="resetFilters">{{ t('common.reset') }}</button>
-        </div>
-      </div>
-    </div>
+    <!-- 筛选（v0.10.1 简化：搜索框 + 添加筛选器 + 查询，条件以胶囊展示；桌面手机同一组件） -->
+    <TrafficFilterBar
+      v-model:keyword="filters.keyword"
+      v-model:conds="filters.conds"
+      :user-options="userOptions"
+      :loading-users="loadingUsers"
+      :rule-options="ruleOptions"
+      :total="serverTotal"
+      @search="load(true)"
+      @reset="resetFilters"
+      @search-users="searchUsers"
+    />
 
     <!-- 下拉刷新指示器（仅移动端） -->
     <div

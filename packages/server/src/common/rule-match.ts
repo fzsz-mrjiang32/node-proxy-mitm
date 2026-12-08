@@ -15,9 +15,9 @@ export interface MatchableRule {
  * 1. pattern 双侧归一化：matchPath 编译前先 normalizePath，与请求路径同口径——
  *    缺陷 1（matchPath='/' 永不命中）/ 缺陷 2（'/api/*' 带斜杠前缀永不命中）根除；
  *    存量正常写法（api/* 不带前导斜杠）归一化后不变，零回归。
- * 2. 空/空白模式 = 通配（与 matchMethod 空值=通配的既有约定对齐，缺陷 3）；
- *    matchPath='/' 归一化为 '' → ^$ → 精确匹配根路径（请求 / 或空路径）；
- *    matchPath='/*' 归一化为 '*' → 命中所有请求。
+ * 2. 空/空白模式 = 根路径（v0.10.1 修正，不再是通配）：
+ *    matchPath='' 与 '/' 等价 → ^$ → 精确匹配根路径（请求 / 或空路径）；
+ *    matchPath='/*' 归一化为 '*' → 命中所有请求（通配请显式写 /*）。
  * 3. 请求路径经 normalizePath 入参防护：rawPath=null/undefined/非字符串按 '' 处理。
  */
 export function isRuleMatch(rule: MatchableRule, method: string, rawPath: unknown): boolean {
@@ -31,10 +31,10 @@ export function isRuleMatch(rule: MatchableRule, method: string, rawPath: unknow
 
   try {
     const rawPattern = typeof rule.matchPath === 'string' ? rule.matchPath.trim() : '';
-    // 空/空白模式 = 通配所有请求（缺陷 3 修复）
-    if (!rawPattern) return true;
-    // pattern 与路径双侧归一化（缺陷 1/2 修复）：'/' → '' 精确匹配根路径
-    const pattern = normalizeRulePattern(rawPattern);
+    // v0.10.1 路径语义修正：空路径不再当通配。
+    // 旧前端保存前剥掉前导斜杠，用户输入 "/" 会落库成 ""，被这里当成"匹配所有请求"，
+    // 于是根目录规则变成全局拦截。现在空值一律按根路径处理（通配请写 /*）。
+    const pattern = normalizeRulePattern(rawPattern || '/');
     return globToRegExp(pattern).test(normalizePath(rawPath));
   } catch {
     return false;

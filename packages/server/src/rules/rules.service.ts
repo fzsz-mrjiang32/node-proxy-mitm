@@ -2,8 +2,28 @@ import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import type { Prisma, Rule } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { isRuleMatch } from '../common/rule-match';
+import { normalizeRulePath } from '../common/path';
 import { ruleInScope, ruleInUserGroupScope } from '../common/rule-scope';
 import { redactObject } from '../common/redact';
+
+/**
+ * 写库前统一补前导斜杠（v0.10.1 路径语义）。
+ * create 的 matchPath 是 string；update 既可能是 string 也可能是 { set }，
+ * 两种形态都要覆盖，否则「编辑规则」这条路径会漏掉归一化。
+ */
+function withNormalizedPath<T extends { matchPath?: unknown }>(data: T): T {
+  const raw = data.matchPath;
+  if (typeof raw === 'string') {
+    return { ...data, matchPath: normalizeRulePath(raw) };
+  }
+  if (raw && typeof raw === 'object' && 'set' in raw) {
+    const set = (raw as { set?: unknown }).set;
+    if (typeof set === 'string') {
+      return { ...data, matchPath: { ...(raw as object), set: normalizeRulePath(set) } };
+    }
+  }
+  return data;
+}
 
 /**
  * 规则引擎：matchAll 返回所有命中的启用规则（按 priority 升序），
@@ -82,13 +102,13 @@ export class RulesService {
   }
 
   async create(data: Prisma.RuleCreateInput): Promise<Rule> {
-    const rule = await this.prisma.rule.create({ data });
+    const rule = await this.prisma.rule.create({ data: withNormalizedPath(data) });
     this.invalidate();
     return rule;
   }
 
   async update(id: string, data: Prisma.RuleUpdateInput): Promise<Rule> {
-    const rule = await this.prisma.rule.update({ where: { id }, data });
+    const rule = await this.prisma.rule.update({ where: { id }, data: withNormalizedPath(data) });
     this.invalidate();
     return rule;
   }
@@ -197,9 +217,37 @@ export class RulesService {
   }
 
   /** 批量改 priority（前端拖拽排序后调用） */
+  /**
+   * 批量写回 priority（拖拽 / ↑↓ / 批量排序共用入口）。
+   *
+   * v0.10.1 修复三处「排序不生效」的真实缺陷：
+   * 1. 原实现按 items 顺序给 10/20/30…，但前端在**按组过滤**时传来的 items 只是
+   *    当前可见的子集，重排后这些规则会与未显示的规则撞号 → 刷新后顺序错乱。
+   *    现在先取全库规则，把可见集按 items 的新顺序摊开，未涉及的规则保持相对次序
+   *    排在后面，最后对**全集**重新编号，保证 priority 全局唯一且稳定。
+   * 2. 事务里逐个 update 会与唯一约束/并发写互相打架；改为同一事务内串行写，
+   *    并在写完后 invalidate 缓存（原本已有，保留）。
+   * 3. 传入的 id 若已不存在（别处删了），不再让整批事务回滚，跳过即可。
+   */
   async reorder(items: Array<{ id: string; priority: number }>): Promise<void> {
+    const ordered = items.filter((it) => it && typeof it.id === 'string');
+    if (ordered.length === 0) return;
+
+    // 全库当前顺序（与列表同一口径：priority asc, createdAt asc）
+    const all = await this.prisma.rule.findMany({
+      orderBy: [{ priority: 'asc' }, { createdAt: 'asc' }],
+      select: { id: true },
+    });
+    const existing = new Set(all.map((r) => r.id));
+
+    // 新顺序 = 提交顺序中仍存在的 + 其余未提交规则（保持原相对次序）
+    const submitted = ordered.map((it) => it.id).filter((id) => existing.has(id));
+    const submittedSet = new Set(submitted);
+    const rest = all.map((r) => r.id).filter((id) => !submittedSet.has(id));
+    const finalOrder = [...submitted, ...rest];
+
     await this.prisma.$transaction(
-      items.map((it) => this.prisma.rule.update({ where: { id: it.id }, data: { priority: it.priority } })),
+      finalOrder.map((id, i) => this.prisma.rule.update({ where: { id }, data: { priority: (i + 1) * 10 } })),
     );
     this.invalidate();
   }

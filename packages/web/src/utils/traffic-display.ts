@@ -62,6 +62,15 @@ export function headerValue(pairs: readonly HeaderPair[], name: string): string 
   return pairs.find((p) => p.key.toLowerCase() === name.toLowerCase())?.value ?? '';
 }
 
+/**
+ * 客户端设备类型（D1 主机图标语义）：从请求头 UA 判断手机 / 电脑。
+ * 只在拿不到 UA 时回退电脑——入站请求绝大多数来自桌面端或客户端 App。
+ */
+export function clientIconOf(reqHeaders: string | null | undefined): 'smartphone' | 'monitor' {
+  const ua = headerValue(parseHeaderPairs(reqHeaders), 'user-agent');
+  return /android|iphone|ipod|ipad|mobile|windows phone|harmonyos/i.test(ua) ? 'smartphone' : 'monitor';
+}
+
 export function looksJson(text: string | null | undefined): boolean {
   if (!text) return false;
   const value = String(text).trim();

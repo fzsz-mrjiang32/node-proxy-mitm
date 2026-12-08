@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
+import { RouterLink } from 'vue-router';
 import PageHeader from '../components/PageHeader.vue';
+import { withBase } from '../base';
 import { downloadText, exportConfig, gql, updateOtaFullUrl } from '../api';
 import ConfigImportDialog from '../components/ConfigImportDialog.vue';
 import { locale, setLocale, t, type Locale } from '../i18n';
@@ -197,7 +199,7 @@ const httpsEntry = computed(() => {
 
 async function loadHealth(): Promise<void> {
   try {
-    const res = await fetch('/health', { method: 'GET' });
+    const res = await fetch(withBase('/health'), { method: 'GET' });
     if (!res.ok) return;
     const data = (await res.json()) as { httpsEnabled?: boolean; httpsPort?: number | null; httpPort?: number | null };
     health.httpsEnabled = Boolean(data.httpsEnabled);
@@ -268,7 +270,11 @@ async function saveProcess(): Promise<void> {
     );
     if (r.saveProcessConfig === 'restarting') {
       ElMessage.success(t('settingsExtra.restarting'));
-      const next = (form.consolePath || '/_console').replace(/\/+$/, '') + '/';
+      // v0.10.1 修复：原来直接拿 form.consolePath 拼结尾斜杠，
+      // 用户填 "admin"（不带前导 /）会得到 "admin/"，被浏览器当相对路径解析到
+      // /_console/admin/ —— 改完前缀就再也打不开控制台。这里强制补前导斜杠。
+      const raw = String(form.consolePath ?? '').trim() || '/_console';
+      const next = (raw.startsWith('/') ? raw : `/${raw}`).replace(/\/+$/, '') + '/';
       setTimeout(() => {
         location.href = next;
       }, 8000);
@@ -431,19 +437,22 @@ onUnmounted(() => window.clearInterval(healthTimer));
     </PageHeader>
 
     <!-- v0.10.0 G1：会话/文件/IP 身份已从主导航下沉，这里保留快捷入口 -->
+    <!-- v0.10.1 修复：原来用裸 a 标签写死 /sessions 这类根路径，不走 vue-router 的 base，
+         点下去会请求 https://host/sessions（漏掉控制台前缀），控制台直接"消失"。
+         改用 RouterLink，前缀由路由自动带，中键/新标签也正常。 -->
     <div class="settings-shortcuts">
-      <a href="/sessions" class="shortcut-link">
+      <RouterLink to="/sessions" class="shortcut-link">
         <span class="shortcut-title">{{ t('nav.sessions') }}</span>
         <span class="shortcut-hint">{{ t('settings.shortcutSessions') }}</span>
-      </a>
-      <a href="/ip-identities" class="shortcut-link">
+      </RouterLink>
+      <RouterLink to="/sessions?tab=ip" class="shortcut-link">
         <span class="shortcut-title">{{ t('nav.ipIdentities') }}</span>
         <span class="shortcut-hint">{{ t('settings.shortcutIp') }}</span>
-      </a>
-      <a href="/files" class="shortcut-link">
+      </RouterLink>
+      <RouterLink to="/files" class="shortcut-link">
         <span class="shortcut-title">{{ t('nav.files') }}</span>
         <span class="shortcut-hint">{{ t('settings.shortcutFiles') }}</span>
-      </a>
+      </RouterLink>
     </div>
 
     <div class="layout">

@@ -98,8 +98,11 @@ describe('v0.10.0 导航收敛：侧栏与底栏同源 5 项', () => {
     const rulesSrc = readFileSync(path.join(WEB_SRC, 'views', 'RulesView.vue'), 'utf8');
     expect(rulesSrc).toContain("'strategy'");
     const settingsSrc = readFileSync(path.join(WEB_SRC, 'views', 'SettingsView.vue'), 'utf8');
-    expect(settingsSrc).toContain('href="/sessions"');
-    expect(settingsSrc).toContain('href="/files"');
+    // v0.10.1：快捷入口必须走 RouterLink（裸 a href 会丢控制台前缀，
+    // 点下去请求的是 https://host/sessions，控制台直接消失）
+    expect(settingsSrc).toContain('<RouterLink to="/sessions"');
+    expect(settingsSrc).toContain('<RouterLink to="/files"');
+    expect(settingsSrc).not.toMatch(/<a href="\/(sessions|files|ip-identities)"/);
   });
 });
 

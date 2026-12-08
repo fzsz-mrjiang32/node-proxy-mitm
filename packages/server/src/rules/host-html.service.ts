@@ -2,7 +2,7 @@ import { BadRequestException, ConflictException, Injectable } from '@nestjs/comm
 import type { Prisma, Rule, RuleGroup } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
-import { normalizePath } from '../common/path';
+import { normalizePath, normalizeRulePath } from '../common/path';
 import { extOf } from './content-type';
 import { AssetService } from './asset.service';
 import { ManagedFileService } from './managed-file.service';
@@ -76,7 +76,9 @@ export class HostHtmlService {
     if (!group) group = await this.groups.create(HTML_HOST_GROUP_NAME);
 
     // 3) 同路径冲突：未确认覆盖则 CONFLICT；确认覆盖则更新既有规则
-    const existing = await this.prisma.rule.findFirst({ where: { matchPath: targetPath } });
+    // v0.10.1：规则路径统一带前导斜杠，查重必须用归一化后的值，
+    // 否则同路径二次托管会查不到已有规则、重复建一条
+    const existing = await this.prisma.rule.findFirst({ where: { matchPath: normalizeRulePath(targetPath) } });
     let rule: Rule;
     if (existing) {
       if (!input.overwrite) {

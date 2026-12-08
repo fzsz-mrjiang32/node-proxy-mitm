@@ -8,7 +8,7 @@
  */
 import { computed, onMounted, reactive, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { Refresh } from '@element-plus/icons-vue';
+import LucideIcon from './LucideIcon.vue';
 import PageHeader from './PageHeader.vue';
 import {
   createWafAccessRule,
@@ -291,7 +291,7 @@ onMounted(() => {
     <PageHeader :title="t('wafAccess.title')" :subtitle="t('wafAccess.subtitle')">
       <template #actions>
         <button class="btn" :disabled="loading" @click="load">
-          <el-icon :size="14" :class="{ spin: loading }"><Refresh /></el-icon>
+          <LucideIcon name="refresh-cw" :size="14" :class="{ spin: loading }" />
           {{ t('common.refresh') }}
         </button>
         <button class="btn" @click="openImport(list)">{{ t('wafAccess.import') }}</button>

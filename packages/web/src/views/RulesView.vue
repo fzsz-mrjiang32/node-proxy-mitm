@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, reactive, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { Plus } from '@element-plus/icons-vue';
+import LucideIcon from '../components/LucideIcon.vue';
+import CopyIcon from '../components/CopyIcon.vue';
 import PageHeader from '../components/PageHeader.vue';
 import SectionTabs from '../components/SectionTabs.vue';
 import RuleGroupsView from './RuleGroupsView.vue';
@@ -88,7 +89,7 @@ const form = reactive({
   name: '',
   enabled: true,
   matchMethod: '*',
-  matchPath: '',
+  matchPath: '/',
   action: 'mock',
   mockStatus: 200,
   mockBody: '{"status":200,"msg":"success","data":null}',
@@ -226,7 +227,7 @@ function openCreate(): void {
     name: '',
     enabled: true,
     matchMethod: '*',
-    matchPath: '',
+    matchPath: '/',
     action: 'mock',
     mockStatus: 200,
     mockBody: '{"status":200,"msg":"success","data":null}',
@@ -332,6 +333,19 @@ function overrideStatusValue(): number | null {
   return Number.isFinite(num) ? num : null;
 }
 
+/**
+ * 规则路径归一化（v0.10.1）：落库一律带前导斜杠。
+ *
+ * 旧实现保存前执行 replace(/^\/+/, '') 剥掉前导斜杠，用户输入 "/"（根目录规则）
+ * 就变成空串，而匹配层把空串当「通配所有请求」——一条只该匹配根路径的规则
+ * 变成了全局拦截。现在改为「补齐」而不是「剥离」：/ = 根，/api/* = 通配，/foo = 精确。
+ */
+function ensurePathSlash(raw: string): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return '/';
+  return s.startsWith('/') ? s : `/${s}`;
+}
+
 async function save(): Promise<void> {
   if (!form.name.trim() || !form.matchPath.trim()) {
     ElMessage.warning(t('rules.invalid'));
@@ -351,7 +365,7 @@ async function save(): Promise<void> {
     name: form.name.trim(),
     enabled: form.enabled,
     matchMethod: form.matchMethod || '*',
-    matchPath: form.matchPath.replace(/^\/+/, '').trim(),
+    matchPath: ensurePathSlash(form.matchPath),
     action: form.action,
     mockStatus: isMock.value ? Number(form.mockStatus) || 200 : null,
     mockBody: isMock.value ? form.mockBody || null : null,
@@ -516,15 +530,27 @@ async function toggle(rule: Rule): Promise<void> {
 }
 
 /* ---------------------------- 排序（唯一一套控件） ---------------------------- */
+/**
+ * v0.10.1 修复：排序「看起来生效、刷新就回弹」。
+ *
+ * 根因有两个：
+ * 1. 乐观更新只按 `next`（可能是**按组过滤后的子集**）重新编号 10/20/30…，
+ *    未显示的规则 priority 不变，于是子集内部和全局排序互相打架。
+ *    服务端现在对全集重排，前端也要按同一口径更新，否则刷新前后不一致。
+ * 2. 只改 `priority` 字段而不重排数组，`allRules` 顺序不动 —— 而模板 v-for 用的是
+ *    数组顺序（`rules` computed 只做 filter，不 sort），所以界面看起来「没变化」。
+ *    现在改完 priority 后显式按 priority 重排数组。
+ */
 async function persistOrder(next: Rule[]): Promise<void> {
-  const priorityById = new Map<string, number>();
-  next.forEach((r, i) => priorityById.set(r.id, (i + 1) * 10));
-  // 修复「排序提不起来」：旧实现只改 allRules 的副本，却把 next 里的旧 priority 提交给后端，
-  // 导致 reorderRules 收到的全是旧值 → 刷新后顺序回弹。现在提交与展示都用新的 priority。
+  // 提交顺序即用户期望的可见顺序；服务端会把它们摊到全集最前面再整体编号
   const items = next.map((r, i) => ({ id: r.id, priority: (i + 1) * 10 }));
-  allRules.value = allRules.value.map((r) =>
-    priorityById.has(r.id) ? { ...r, priority: priorityById.get(r.id) ?? r.priority } : r,
-  );
+  const visibleIds = new Set(next.map((r) => r.id));
+  // 乐观更新：可见集按新顺序，未显示规则整体排在后面（与服务端同口径）
+  const merged = [...next, ...allRules.value.filter((r) => !visibleIds.has(r.id))];
+  allRules.value = merged
+    .map((r, i) => ({ ...r, priority: (i + 1) * 10 }))
+    .sort((a, b) => a.priority - b.priority);
+
   try {
     await gql(`mutation($items: [PriorityInput!]!) { reorderRules(items: $items) }`, { items });
     ElMessage.success(t('common.saved'));
@@ -813,7 +839,7 @@ function applyPrefill(): void {
   if (typeof data.name === 'string' && data.name.trim()) form.name = data.name.trim().slice(0, 120);
   if (typeof data.matchMethod === 'string' && data.matchMethod.trim()) form.matchMethod = data.matchMethod.trim();
   if (typeof data.matchPath === 'string' && data.matchPath.trim()) {
-    form.matchPath = data.matchPath.trim().replace(/^\/+/, '');
+    form.matchPath = ensurePathSlash(data.matchPath);
   }
   if (typeof data.note === 'string' && data.note.trim()) form.note = data.note.trim().slice(0, 500);
   // 生成规则后清掉 query，刷新不会重复弹窗
@@ -870,10 +896,36 @@ const RULE_TABS = [
   { to: '/rules?tab=strategy', key: 'nav.strategy' },
 ];
 
-onMounted(() => {
+/* ---------------- 全局搜索定位（v0.10.1）：?focus=<ruleId> 滚动并高亮该规则 ---------------- */
+const focusId = ref('');
+let focusTimer = 0;
+
+async function focusRule(): Promise<void> {
+  const raw = route.query.focus;
+  const id = typeof raw === 'string' ? raw : '';
+  if (!id) return;
+  focusId.value = id;
+  // 目标规则可能被「按组过滤」挡在列表外：先清过滤再找，否则跳过来什么也看不到
+  if (groupFilter.value) {
+    groupFilter.value = '';
+    void router.push({ path: '/rules' });
+  }
+  await nextTick();
+  const el = document.querySelector<HTMLElement>(`[data-rule-id="${CSS.escape(id)}"]`);
+  el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  window.clearTimeout(focusTimer);
+  focusTimer = window.setTimeout(() => {
+    focusId.value = '';
+  }, 2600);
+}
+
+watch(() => route.query.focus, () => void focusRule());
+
+onMounted(async () => {
   syncGroupFilter();
-  void load();
+  await load();
   applyPrefill();
+  await focusRule();
 });
 </script>
 
@@ -892,7 +944,7 @@ onMounted(() => {
           {{ batchMode ? t('batch.exit') : t('batch.enter') }}
         </button>
         <button class="btn btn--primary" @click="openCreate">
-          <el-icon :size="14"><Plus /></el-icon>
+          <LucideIcon name="plus" :size="14" />
           {{ t('rules.new') }}
         </button>
       </template>
@@ -964,9 +1016,11 @@ onMounted(() => {
           dragging: dragIndex === i || lpDragIndex === i,
           'drag-over': overIndex === i || lpOverIndex === i,
           'lp-armed': lpArmed,
+          'rule-focus': focusId === rule.id,
           selecting: batchMode,
           picked: selectedIds.includes(rule.id),
         }"
+        :data-rule-id="rule.id"
         :data-drag-index="i"
         :draggable="!touchUI && !batchMode"
         @dragstart="onDragStart(i)"
@@ -986,7 +1040,9 @@ onMounted(() => {
             @change="toggleSelect(rule.id)"
           />
         </label>
-        <div v-if="!touchUI && !batchMode" class="drag-handle" :title="t('rules.dragHint')" aria-hidden="true">⠿</div>
+        <div v-if="!touchUI && !batchMode" class="drag-handle" :title="t('rules.dragHint')" aria-hidden="true">
+          <LucideIcon name="grip-vertical" :size="14" />
+        </div>
 
         <div class="rule-main">
           <div class="rule-name-row">
@@ -1001,7 +1057,11 @@ onMounted(() => {
             </span>
           </div>
           <div class="rule-meta">
-            <span class="mono rule-path">{{ rule.matchMethod || '*' }} /{{ rule.matchPath }}</span>
+            <span class="mono rule-path">{{ rule.matchMethod || '*' }} {{ rule.matchPath }}</span>
+            <span class="rule-id mono" :title="`${t('rules.idLabel')} ${rule.id}`">
+              <span class="rule-id-text">{{ rule.id }}</span>
+              <CopyIcon :value="rule.id" :size="12" :label="t('rules.copyId')" />
+            </span>
             <span v-if="rule.note" class="muted rule-note ellipsis">{{ rule.note }}</span>
           </div>
         </div>
@@ -1009,8 +1069,12 @@ onMounted(() => {
         <div v-if="!batchMode" class="rule-side" @click.stop>
           <!-- G5：电脑端恢复旧版 ↑↓ 即时排序按钮（拖拽"提不起来"时的可靠替代） -->
           <div v-if="!touchUI" class="order-btns">
-            <button class="btn btn--sm btn--icon" :disabled="i === 0" :title="t('rules.moveUp')" @click="moveBy(i, -1)">↑</button>
-            <button class="btn btn--sm btn--icon" :disabled="i === rules.length - 1" :title="t('rules.moveDown')" @click="moveBy(i, 1)">↓</button>
+            <button class="btn btn--sm btn--icon" :disabled="i === 0" :title="t('rules.moveUp')" @click="moveBy(i, -1)">
+              <LucideIcon name="chevron-up" :size="14" />
+            </button>
+            <button class="btn btn--sm btn--icon" :disabled="i === rules.length - 1" :title="t('rules.moveDown')" @click="moveBy(i, 1)">
+              <LucideIcon name="chevron-down" :size="14" />
+            </button>
           </div>
           <el-switch v-model="rule.enabled" @change="toggle(rule)" />
           <button class="btn btn--sm" @click="openEdit(rule)">{{ t('common.edit') }}</button>
@@ -1074,6 +1138,12 @@ onMounted(() => {
       :fullscreen="isMobile"
       align-center
     >
+      <!-- v0.10.1：编辑态在弹窗顶部露出规则 ID，方便对日志/审计/客服排查时复制 -->
+      <div v-if="editingId" class="dialog-id mono">
+        <span class="muted">{{ t('rules.idLabel') }}</span>
+        <span class="dialog-id-value" :title="editingId">{{ editingId }}</span>
+        <CopyIcon :value="editingId" :size="13" :label="t('rules.copyId')" />
+      </div>
       <!-- G4 新建向导：第 1 步选规则类型；建完进入表单后类型锁定 -->
       <div v-if="wizardStep === 'type'" class="wizard-types">
         <p class="wizard-hint">{{ t('wizard.typeHint') }}</p>
@@ -1117,6 +1187,7 @@ onMounted(() => {
               <div class="field">
                 <div class="label">{{ t('rules.path') }}</div>
                 <el-input v-model="form.matchPath" :placeholder="t('rules.pathPlaceholder')" />
+                <div class="hint">{{ t('rules.pathHint') }}</div>
               </div>
             </div>
 
@@ -1441,9 +1512,13 @@ onMounted(() => {
             :disabled="i === 0"
             :title="t('rules.moveUp')"
             @click="sortMoveUp(i)"
-          >↑</button>
+          >
+            <LucideIcon name="chevron-up" :size="14" />
+          </button>
           <!-- 相邻两条之间放置瞬移按钮：把下面那条瞬移到上面那条之前 -->
-          <span v-if="i < batchSortRules.length - 1" class="batch-sort-link" aria-hidden="true">↑</span>
+          <span v-if="i < batchSortRules.length - 1" class="batch-sort-link" aria-hidden="true">
+            <LucideIcon name="chevron-up" :size="13" />
+          </span>
         </div>
       </div>
       <template #footer>
@@ -1618,6 +1693,51 @@ onMounted(() => {
   color: var(--ink);
   max-width: 45vw;
 }
+/* 全局搜索跳转后的定位高亮：2.6s 后自动消退，不打断后续操作 */
+.rule-focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+/* v0.10.1：规则 ID 常显（排查/客服对单必需），点击右侧图标复制 */
+.rule-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  max-width: 190px;
+  padding: 1px 4px 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-2, rgba(127, 127, 127, 0.06));
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--muted);
+}
+.rule-id-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dialog-id {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: -6px 0 14px;
+  padding: 6px 10px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  font-size: 11.5px;
+}
+.dialog-id-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .rule-meta {
   display: flex;
   align-items: baseline;

@@ -4,7 +4,7 @@
  * 保留 toast 反馈与 a11y（title + aria-label），深浅色主题下用 currentColor。
  */
 import { ElMessage } from 'element-plus';
-import { CopyDocument } from '@element-plus/icons-vue';
+import LucideIcon from './LucideIcon.vue';
 import { copyText } from '../api';
 import { t } from '../i18n';
 
@@ -41,7 +41,7 @@ async function onCopy(): Promise<void> {
     :disabled="!value"
     @click.stop="onCopy"
   >
-    <el-icon :size="size"><CopyDocument /></el-icon>
+    <LucideIcon name="copy" :size="size" />
   </button>
 </template>
 

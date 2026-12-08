@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-import { Refresh } from '@element-plus/icons-vue';
+import LucideIcon from '../components/LucideIcon.vue';
 import PageHeader from '../components/PageHeader.vue';
 import { gql } from '../api';
 import { t } from '../i18n';
@@ -89,7 +89,7 @@ watch(level, () => void load());
   <div>
     <PageHeader :title="t('logs.title')" :subtitle="t('logs.subtitle')">
       <template #actions>
-        <el-button :icon="Refresh" :loading="loading" @click="load">{{ t('common.refresh') }}</el-button>
+        <el-button :loading="loading" @click="load"><span class="btn-ico"><LucideIcon name="refresh-cw" :size="14" /></span>{{ t('common.refresh') }}</el-button>
       </template>
     </PageHeader>
 

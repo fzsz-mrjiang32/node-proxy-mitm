@@ -4,7 +4,7 @@
  */
 import { computed, onMounted, reactive, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { Refresh } from '@element-plus/icons-vue';
+import LucideIcon from '../components/LucideIcon.vue';
 import { useRouter } from 'vue-router';
 import PageHeader from '../components/PageHeader.vue';
 import {
@@ -265,7 +265,7 @@ onMounted(load);
     <PageHeader :title="t('ruleGroups.title')" :subtitle="t('ruleGroups.subtitle')">
       <template #actions>
         <button class="btn" :disabled="loading" @click="load">
-          <el-icon :size="14" :class="{ spin: loading }"><Refresh /></el-icon>
+          <LucideIcon name="refresh-cw" :size="14" :class="{ spin: loading }" />
           {{ t('common.refresh') }}
         </button>
         <button class="btn btn--primary" @click="openCreate">{{ t('ruleGroups.new') }}</button>

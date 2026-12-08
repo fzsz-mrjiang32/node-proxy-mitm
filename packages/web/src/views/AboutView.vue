@@ -4,7 +4,7 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import { authFetch, gql } from '../api';
 import { t } from '../i18n';
 import PageHeader from '../components/PageHeader.vue';
-import { CONSOLE_BASE } from '../base';
+import { CONSOLE_BASE, withBase } from '../base';
 import { APP_VERSION } from '../version';
 import type { VersionInfo, LicenseInfo } from '../types';
 import { formatTime } from '../utils/time';
@@ -97,7 +97,7 @@ async function otaUpdate(): Promise<void> {
   healthTimer = window.setInterval(async () => {
     attempts += 1;
     try {
-      const res = await fetch('/health', { method: 'GET' });
+      const res = await fetch(withBase('/health'), { method: 'GET' });
       if (res.ok && attempts > 1) {
         window.clearInterval(healthTimer);
         otaStage.value = t('about.otaDone');

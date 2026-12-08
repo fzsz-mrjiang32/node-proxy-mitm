@@ -114,7 +114,8 @@ export class WafResolver {
         enabled: true,
         priority: WAF_RULE_PRIORITY_BASE + index,
         matchMethod: '*',
-        matchPath: '*',
+        // v0.10.1：规则路径统一带前导斜杠，/* = 匹配全部（与 * 等价）
+        matchPath: '/*',
         action: 'block',
         delayMs: null,
         note: tag,

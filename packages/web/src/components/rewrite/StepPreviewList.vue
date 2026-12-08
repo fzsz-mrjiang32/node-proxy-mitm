@@ -3,6 +3,7 @@ import { computed, defineAsyncComponent, ref } from 'vue';
 import { ElMessage } from 'element-plus';
 import { previewRewrite, ruleJsonSample } from '../../api';
 import { t } from '../../i18n';
+import LucideIcon from '../LucideIcon.vue';
 
 /**
  * 改写步骤列表 + 整组预览。
@@ -138,7 +139,7 @@ async function preview(): Promise<void> {
           <span class="summary mono ellipsis" :title="row.summary">{{ row.summary }}</span>
           <span class="ops">
             <button class="icon-btn" type="button" :disabled="index === 0" :title="t('rewriteTools.moveUp')" @click="move(index, -1)">
-              ↑
+              <LucideIcon name="chevron-up" :size="13" />
             </button>
             <button
               class="icon-btn"
@@ -147,10 +148,10 @@ async function preview(): Promise<void> {
               :title="t('rewriteTools.moveDown')"
               @click="move(index, 1)"
             >
-              ↓
+              <LucideIcon name="chevron-down" :size="13" />
             </button>
             <button class="icon-btn" type="button" :title="t('rewriteTools.deleteStep')" @click="removeStep(index)">
-              ✕
+              <LucideIcon name="x" :size="13" />
             </button>
           </span>
         </li>

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { Refresh } from '@element-plus/icons-vue';
+import LucideIcon from '../components/LucideIcon.vue';
 import { useRouter } from 'vue-router';
 import PageHeader from '../components/PageHeader.vue';
 import SectionTabs from '../components/SectionTabs.vue';
@@ -332,7 +332,7 @@ onMounted(load);
       <template #actions>
         <span class="pill">{{ t('sessions.totalCount', { n: total }) }}</span>
         <button class="btn" :disabled="loading" @click="load">
-          <el-icon :size="14" :class="{ spin: loading }"><Refresh /></el-icon>
+          <LucideIcon name="refresh-cw" :size="14" :class="{ spin: loading }" />
           {{ t('common.refresh') }}
         </button>
       </template>

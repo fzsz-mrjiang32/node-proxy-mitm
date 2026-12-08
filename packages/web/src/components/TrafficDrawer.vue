@@ -92,7 +92,8 @@ function jumpToRulesPrefill(): void {
   const payload = {
     name: `${row.method} /${row.path}`.slice(0, 120),
     matchMethod: row.kind === 'auth' ? '*' : row.method,
-    matchPath: row.path.replace(/^\/+/, ''),
+    // v0.10.1：规则路径一律带前导斜杠（流量 path 本身不带，这里补上）
+    matchPath: `/${String(row.path ?? '').replace(/^\/+/, '')}`,
     note: `由流量详情预填（${formatTime(row.ts)} · ${row.clientIp || '-'}）`.slice(0, 500),
   };
   void router.push({ path: '/rules', query: { prefill: JSON.stringify(payload) } });

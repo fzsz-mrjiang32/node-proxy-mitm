@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterView, useRoute, useRouter } from 'vue-router';
-import { Moon, Sunny } from '@element-plus/icons-vue';
 import LucideIcon from './LucideIcon.vue';
+import RulePicker, { type RulePickRow } from './RulePicker.vue';
 import { locale, setLocale, t, type Locale } from '../i18n';
 import { useAppVersion } from '../composables/useAppVersion';
 import { useAuthStore } from '../stores/auth';
@@ -118,6 +118,34 @@ async function onLogout(): Promise<void> {
   await router.push('/login');
 }
 
+/* ---------------- 全局规则搜索（v0.10.1）：Ctrl/⌘+K 任意页面唤起 ---------------- */
+const pickerOpen = ref(false);
+
+function onGlobalKey(e: KeyboardEvent): void {
+  // 输入框/编辑器里不抢键，避免打断正常输入
+  const target = e.target as HTMLElement | null;
+  const typing =
+    !!target &&
+    (target.tagName === 'INPUT' ||
+      target.tagName === 'TEXTAREA' ||
+      target.isContentEditable ||
+      !!target.closest('.monaco-editor'));
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    pickerOpen.value = !pickerOpen.value;
+    return;
+  }
+  // 未聚焦输入时按 "/" 也能唤起（GitHub 式习惯）
+  if (!typing && e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    pickerOpen.value = true;
+  }
+}
+
+function onPickRule(row: RulePickRow): void {
+  void router.push({ path: '/rules', query: { focus: row.id } });
+}
+
 const year = computed(() => new Date().getFullYear());
 const dark = computed(() => theme.mode === 'dark');
 
@@ -157,8 +185,12 @@ watch(
 onMounted(() => {
   lastY = window.scrollY;
   window.addEventListener('scroll', onScroll, { passive: true });
+  window.addEventListener('keydown', onGlobalKey);
 });
-onUnmounted(() => window.removeEventListener('scroll', onScroll));
+onUnmounted(() => {
+  window.removeEventListener('scroll', onScroll);
+  window.removeEventListener('keydown', onGlobalKey);
+});
 
 /**
  * 三态状态机：临时唤出 > float 常显 > hidden 常隐 > auto 跟随滚动。
@@ -256,6 +288,13 @@ onUnmounted(() => observer?.disconnect());
         </button>
       </div>
 
+      <!-- v0.10.1 全局规则搜索：Ctrl/⌘+K 或点这里，输入名称/ID/路径直达某条规则 -->
+      <button class="sidebar-search" type="button" :title="t('ruleSearch.trigger')" @click="pickerOpen = true">
+        <LucideIcon name="search" :size="14" />
+        <span class="sidebar-search-text">{{ t('ruleSearch.trigger') }}</span>
+        <kbd class="sidebar-search-kbd">Ctrl K</kbd>
+      </button>
+
       <nav class="nav">
         <div v-for="group in navGroups" :key="group.key" class="nav-group">
           <div class="nav-group-label">{{ t(group.key) }}</div>
@@ -274,7 +313,7 @@ onUnmounted(() => observer?.disconnect());
 
       <div class="sidebar-foot">
         <button class="theme-toggle" type="button" @click="theme.toggle()">
-          <el-icon :size="15"><component :is="dark ? Sunny : Moon" /></el-icon>
+          <LucideIcon :name="dark ? 'sun' : 'moon'" :size="15" />
           <span>{{ dark ? t('theme.light') : t('theme.dark') }}</span>
         </button>
         <div class="seg seg--full">
@@ -314,12 +353,19 @@ onUnmounted(() => observer?.disconnect());
 
         <span class="dock-sep" aria-hidden="true"></span>
 
+        <button class="dock-item dock-item--theme" type="button" :title="t('ruleSearch.trigger')" @click="pickerOpen = true">
+          <LucideIcon name="search" :size="19" />
+          <span class="dock-label">{{ t('ruleSearch.short') }}</span>
+        </button>
+
         <button class="dock-item dock-item--theme" type="button" :title="t('theme.toggle')" @click="theme.toggle()">
-          <el-icon :size="19"><component :is="dark ? Sunny : Moon" /></el-icon>
+          <LucideIcon :name="dark ? 'sun' : 'moon'" :size="19" />
           <span class="dock-label">{{ dark ? t('theme.light') : t('theme.dark') }}</span>
         </button>
       </nav>
     </div>
+
+    <RulePicker v-model="pickerOpen" @pick="onPickRule" />
 
     <!-- 收起状态下的唤出把手（任何模式都可用，不再限定 hidden 模式） -->
     <button
@@ -650,6 +696,52 @@ onUnmounted(() => observer?.disconnect());
 }
 .dock-item--theme {
   color: var(--ink-2);
+}
+
+/* 侧栏搜索入口：长得像输入框，实际是按钮（点了开命令面板） */
+.sidebar-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 12px 10px;
+  padding: 0 10px;
+  height: 34px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-2, rgba(127, 127, 127, 0.06));
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.2s, color 0.2s;
+}
+.sidebar-search:hover {
+  border-color: var(--accent);
+  color: var(--ink-2);
+}
+.sidebar-search-text {
+  flex: 1;
+  text-align: left;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.sidebar-search-kbd {
+  flex: none;
+  padding: 1px 4px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font-family: var(--mono, monospace);
+  font-size: 10px;
+  opacity: 0.8;
+}
+.sidebar.is-collapsed .sidebar-search {
+  justify-content: center;
+  padding: 0;
+}
+.sidebar.is-collapsed .sidebar-search-text,
+.sidebar.is-collapsed .sidebar-search-kbd {
+  display: none;
 }
 
 /* 收起状态下的唤出把手 */

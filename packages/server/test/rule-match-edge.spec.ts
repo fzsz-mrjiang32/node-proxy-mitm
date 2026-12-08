@@ -43,10 +43,17 @@ describe('F10.20 缺陷 2：带前导斜杠前缀命中', () => {
   });
 });
 
-describe('F10.20 缺陷 3：空/空白模式 = 通配', () => {
-  it('空串与空白串命中所有请求', () => {
-    expect(isRuleMatch({ enabled: true, matchMethod: '*', matchPath: '' }, 'GET', '/any/path')).toBe(true);
+describe('v0.10.1 修正：空/空白模式 = 根路径（不再通配）', () => {
+  // v0.10.0 前端保存前剥掉前导斜杠，用户输入 "/" 落库成 ""，被当成通配 → 根目录规则变全局拦截。
+  // 现在空值一律按根路径处理，通配请显式写 /*。
+  it('空串与空白串只命中根路径', () => {
+    expect(isRuleMatch({ enabled: true, matchMethod: '*', matchPath: '' }, 'GET', '/')).toBe(true);
     expect(isRuleMatch({ enabled: true, matchMethod: '*', matchPath: '   ' }, 'POST', '')).toBe(true);
+    expect(isRuleMatch({ enabled: true, matchMethod: '*', matchPath: '' }, 'GET', '/any/path')).toBe(false);
+  });
+
+  it('通配必须显式写 /*', () => {
+    expect(isRuleMatch({ enabled: true, matchMethod: '*', matchPath: '/*' }, 'GET', '/any/path')).toBe(true);
   });
 });
 

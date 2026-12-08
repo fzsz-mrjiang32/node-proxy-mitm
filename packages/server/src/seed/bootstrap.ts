@@ -2,6 +2,7 @@ import type { PrismaClient } from '@prisma/client';
 import { readFileSync } from 'node:fs';
 import yaml from 'js-yaml';
 import { resolveRepoPath, tryResolveRepoPath } from '../common/paths';
+import { normalizeRulePath } from '../common/path';
 import { DEVICE_INTERFACE_ID_MAX, DEVICE_INTERFACE_ID_MIN, serializeDeviceInterfaceFlagList } from '../strategy/device-interface';
 
 interface ProtocolYaml {
@@ -260,7 +261,7 @@ export async function ensureSeed(prisma: PrismaClient): Promise<{ seeded: boolea
   const existing = await prisma.rule.count();
   if (existing > 0) return { seeded: false, rules: existing };
 
-  const presets = buildPresetRules();
+  const presets = buildPresetRules().map((r) => ({ ...r, matchPath: normalizeRulePath(r.matchPath) }));
   for (const rule of presets) {
     await prisma.rule.create({ data: rule });
   }
@@ -275,7 +276,7 @@ export async function ensureSeed(prisma: PrismaClient): Promise<{ seeded: boolea
         enabled: Boolean(draft.enabled ?? false),
         priority: Number(draft.priority ?? 500),
         matchMethod: String(draft.matchMethod ?? '*'),
-        matchPath: String(draft.matchPath ?? ''),
+        matchPath: normalizeRulePath(String(draft.matchPath ?? '')),
         action: String(draft.action ?? 'rewrite'),
         rewritePatch: draft.rewritePatch ? JSON.stringify(draft.rewritePatch) : null,
         note: String(draft.note ?? ''),
@@ -288,7 +289,7 @@ export async function ensureSeed(prisma: PrismaClient): Promise<{ seeded: boolea
 
 /** 命令行 seed：显式重置预置项（会覆盖同名规则的配置） */
 export async function reseed(prisma: PrismaClient): Promise<number> {
-  const presets = buildPresetRules();
+  const presets = buildPresetRules().map((r) => ({ ...r, matchPath: normalizeRulePath(r.matchPath) }));
   for (const rule of presets) {
     const existing = await prisma.rule.findFirst({ where: { name: rule.name } });
     if (existing) {

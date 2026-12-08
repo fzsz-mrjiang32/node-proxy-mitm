@@ -273,6 +273,28 @@ export class PathCountModel {
   @Field(() => Int) count!: number;
 }
 
+/** 请求方法分布（概览「统计」子页） */
+@ObjectType('MethodCount')
+export class MethodCountModel {
+  @Field() method!: string;
+  @Field(() => Int) count!: number;
+}
+
+/** 状态码精确分布（概览「统计」子页） */
+@ObjectType('StatusCount')
+export class StatusCountModel {
+  @Field(() => Int) status!: number;
+  @Field(() => Int) count!: number;
+}
+
+/** 命中规则排行（name 为空 = 规则已被删除，仅剩 id） */
+@ObjectType('RuleHitCount')
+export class RuleHitCountModel {
+  @Field() ruleId!: string;
+  @Field() name!: string;
+  @Field(() => Int) count!: number;
+}
+
 /** 状态码分布（2xx/3xx/4xx/5xx 计数；999=drop 封禁记录单列 blocked） */
 @ObjectType('StatusBuckets')
 export class StatusBucketsModel {
@@ -313,6 +335,12 @@ export class StatsModel {
   /** 按小时明细，最多 24 桶 */
   @Field(() => [HourlyBucketModel]) hourly!: HourlyBucketModel[];
   @Field(() => [PathCountModel]) topPaths!: PathCountModel[];
+  /** 请求方法分布（最多 8 项） */
+  @Field(() => [MethodCountModel]) byMethod!: MethodCountModel[];
+  /** 状态码精确分布（最多 10 项） */
+  @Field(() => [StatusCountModel]) byStatus!: StatusCountModel[];
+  /** 命中规则排行（最多 10 项） */
+  @Field(() => [RuleHitCountModel]) topRules!: RuleHitCountModel[];
 }
 
 @ObjectType('RulePage')

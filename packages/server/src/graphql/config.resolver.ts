@@ -217,6 +217,9 @@ export class ConfigResolver {
       series: s.series,
       hourly: s.hourly,
       topPaths: s.topPaths,
+      byMethod: s.byMethod,
+      byStatus: s.byStatus,
+      topRules: s.topRules,
     };
   }
 

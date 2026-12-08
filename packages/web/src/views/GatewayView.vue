@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { Plus, Refresh } from '@element-plus/icons-vue';
+import LucideIcon from '../components/LucideIcon.vue';
 import PageHeader from '../components/PageHeader.vue';
 import { gql } from '../api';
 import { fetchDnsRecords, fetchDnsZones, upsertDnsRecord, deleteDnsRecord } from '../api';
@@ -941,14 +941,14 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
 <template>
   <div>
     <PageHeader :title="t('gateway.title')" :subtitle="t('gateway.subtitle')">
-      <el-button :icon="Refresh" :loading="loading" @click="loadAll">{{ t('common.refresh') }}</el-button>
+      <el-button :loading="loading" @click="loadAll"><span class="btn-ico"><LucideIcon name="refresh-cw" :size="14" /></span>{{ t('common.refresh') }}</el-button>
     </PageHeader>
 
     <el-tabs v-model="tab" class="tabs">
       <!-- ============ 站点 ============ -->
       <el-tab-pane :label="t('gateway.tabSites')" name="sites">
         <div class="bar">
-          <el-button type="primary" :icon="Plus" @click="openCreateSite">{{ t('gateway.newSite') }}</el-button>
+          <el-button type="primary" @click="openCreateSite"><span class="btn-ico"><LucideIcon name="plus" :size="14" /></span>{{ t('gateway.newSite') }}</el-button>
           <el-button @click="quickOpen = true">{{ t('gateway.quickTitle') }}</el-button>
         </div>
 
@@ -1015,7 +1015,7 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
       <!-- ============ 证书 ============ -->
       <el-tab-pane :label="t('gateway.tabCerts')" name="certs">
         <div class="bar">
-          <el-button type="primary" :icon="Plus" @click="openCertDialog('acme')">{{ t('gateway.newCert') }}</el-button>
+          <el-button type="primary" @click="openCertDialog('acme')"><span class="btn-ico"><LucideIcon name="plus" :size="14" /></span>{{ t('gateway.newCert') }}</el-button>
           <el-button @click="openCertDialog('self')">{{ t('gateway.certSelfSigned') }}</el-button>
           <el-button @click="openCertDialog('upload')">{{ t('gateway.certUpload') }}</el-button>
           <el-button @click="openDns()">{{ t('gateway.dnsAccount') }}</el-button>
@@ -1072,7 +1072,7 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
       <!-- ============ 身份模块 ============ -->
       <el-tab-pane :label="t('gateway.tabModules')" name="modules">
         <div class="bar">
-          <el-button type="primary" :icon="Plus" @click="openMod()">{{ t('common.edit') }}</el-button>
+          <el-button type="primary" @click="openMod()"><span class="btn-ico"><LucideIcon name="plus" :size="14" /></span>{{ t('common.edit') }}</el-button>
         </div>
         <div class="table-card">
           <el-table :data="modules" v-loading="loading" size="small" style="width: 100%">
@@ -1121,7 +1121,7 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
       <!-- ============ DNS 账号（原 /gateway/dns 独立页下沉，F10.1） ============ -->
       <el-tab-pane :label="t('nav.gatewayDns')" name="dns">
         <div class="bar">
-          <el-button type="primary" :icon="Plus" @click="openDns()">{{ t('gateway.dnsAccount') }}</el-button>
+          <el-button type="primary" @click="openDns()"><span class="btn-ico"><LucideIcon name="plus" :size="14" /></span>{{ t('gateway.dnsAccount') }}</el-button>
         </div>
         <div v-if="accounts.length === 0" class="empty muted">{{ t('gateway.noDnsAccount') }}</div>
         <div class="dns-cards">
@@ -1158,7 +1158,7 @@ const certProviderLabel = computed(() => (p: string) => (p === 'letsencrypt' ? "
             >
               <el-option v-for="z in zones" :key="z.id" :label="z.name" :value="z.id" />
             </el-select>
-            <el-button type="primary" :icon="Plus" :disabled="!recZoneId" @click="openRecCreate">
+            <el-button type="primary" :disabled="!recZoneId" @click="openRecCreate"><span class="btn-ico"><LucideIcon name="plus" :size="14" /></span>
               {{ t('dns.newRecord') }}
             </el-button>
             <span class="pill">{{ t('dns.total', { n: records.length }) }}</span>

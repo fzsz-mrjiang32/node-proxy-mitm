@@ -705,7 +705,8 @@ export async function createTrafficInterceptRule(row: TrafficRow): Promise<Rule>
         enabled: true,
         priority: 5,
         matchMethod: '*',
-        matchPath: row.path.replace(/^\/+/, ''),
+        // v0.10.1：规则路径一律带前导斜杠（流量 path 本身不带，这里补上）
+        matchPath: `/${String(row.path ?? '').replace(/^\/+/, '')}`,
         action: 'drop',
         note: `由流量详情一键创建（${row.method} /${row.path}）`.slice(0, 500),
       },

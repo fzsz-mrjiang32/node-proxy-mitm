@@ -102,6 +102,7 @@ input ClearTrafficInput {
 }
 
 type Config {
+  banScope: String!
   bannedDefaultMethod: String!
   consoleEnabled: Boolean!
   consolePath: String!
@@ -203,11 +204,6 @@ input CreateStrategyTemplateInput {
   note: String
   raw: String!
   source: String
-}
-
-input StrategyLookupInput {
-  deviceId: String
-  raw: String
 }
 
 """
@@ -408,6 +404,11 @@ type LicenseInfo {
   url: String!
 }
 
+type MethodCount {
+  count: Int!
+  method: String!
+}
+
 type Mutation {
   addCrawlerPathMark(matchType: String!, note: String, path: String!): CrawlerPathMark!
   appendRewriteStep(mode: String = "append", ruleId: ID!, step: String!): Boolean!
@@ -558,8 +559,9 @@ type Query {
   generateStrategy(bumpRandomNum: Boolean, originalRaw: String!, overridesJson: String): StrategyGenerateResult!
   identityModules: [IdentityModule!]!
   ipIdentities(filter: IpIdentityFilterInput, keyword: String, onlyBound: Boolean, range: String, sort: IpIdentitySortInput, take: Int): [IpIdentity!]!
-  localMachineIps: [String!]!
   licenseInfo: LicenseInfo!
+  localMachineIps: [String!]!
+  lookupStrategyOwner(input: StrategyLookupInput): StrategyLookupResult!
   parseStrategy(raw: String!): StrategyParseResult!
   plugins: [Plugin!]!
   ports: [PortStatus!]!
@@ -571,7 +573,6 @@ type Query {
   sessions(limit: Int, offset: Int): SessionPage!
   sites: [Site!]!
   stats(range: Int): Stats!
-  lookupStrategyOwner(input: StrategyLookupInput): StrategyLookupResult!
   strategyCatalog: StrategyCatalog!
   strategyFromTraffic(trafficId: ID!): StrategyParseResult!
   strategyTemplate(id: ID!): StrategyTemplate!
@@ -672,6 +673,12 @@ input RuleGroupInput {
   name: String!
 }
 
+type RuleHitCount {
+  count: Int!
+  name: String!
+  ruleId: String!
+}
+
 type Session {
   accountKey: String!
   active: Boolean!
@@ -710,6 +717,7 @@ type Site {
   name: String!
   note: String
   orderNo: Int!
+  portBindings: String
   preserveHost: Boolean!
   protocols: String!
   publicUrls: [String!]!
@@ -740,6 +748,7 @@ input SiteInput {
   name: String!
   note: String
   orderNo: Int
+  portBindings: String
   preserveHost: Boolean!
   protocols: String!
   serverNames: String!
@@ -754,6 +763,8 @@ input SiteInput {
 
 type Stats {
   avgDurationMs: Float!
+  byMethod: [MethodCount!]!
+  byStatus: [StatusCount!]!
   errorRate: Float!
   errorRateReady: Boolean!
   hourly: [HourlyBucket!]!
@@ -766,6 +777,7 @@ type Stats {
   series: [StatsBucket!]!
   statusBuckets: StatusBuckets!
   topPaths: [PathCount!]!
+  topRules: [RuleHitCount!]!
   total: Int!
 }
 
@@ -781,6 +793,11 @@ type StatusBuckets {
   s4xx: Int!
   s5xx: Int!
   sBlocked: Int!
+}
+
+type StatusCount {
+  count: Int!
+  status: Int!
 }
 
 type StepPreview {
@@ -825,6 +842,11 @@ type StrategyIssue {
   level: String!
   message: String!
   path: String!
+}
+
+input StrategyLookupInput {
+  deviceId: String
+  raw: String
 }
 
 type StrategyLookupResult {
@@ -950,6 +972,7 @@ type TrafficPage {
 }
 
 input UpdateConfigInput {
+  banScope: String
   bannedDefaultMethod: String
   cookieSecure: Boolean
   corsOrigins: String
